@@ -58,6 +58,32 @@ If a release package is unavailable, follow the source build steps. Add Amem to 
 Open the local workspace, try a session search, and show me how to find the original message and start Amem next time.
 ```
 
+## Use cases after connecting MCP
+
+### Hand off a task to another agent
+
+You started a database migration in Claude Code and want Codex to finish it. Ask the new agent to find the earlier session, check what was verified, and identify the next unfinished step.
+
+> Use Amem to find the Claude Code session for this project's migration. Show me what was decided, which checks passed, and what's still open. Cite the source turns before we continue.
+
+### Recover the reasoning behind a decision
+
+Before removing an old config option, look up the discussion that led to keeping it. The agent can use `session_search` to find the conversation and `session_read` to read the matching turns and surrounding messages, where the original transcript is available.
+
+> Find why we kept the old config option. Show me the original messages and the conditions under which we agreed to remove it.
+
+### Keep a fix or working agreement for next time
+
+Save the steps that actually fixed a recurring issue, along with when they apply and how to verify the result. Keep repo-specific fixes in project memory. When you confirm a lesson applies across repos, save it as a global memory. Your general guidelines hold the collaboration preferences you want agents to follow across projects.
+
+> Save the fix we just verified as a memory for this project. Include the symptom, the steps that worked, and the check that confirmed the fix. Suggest a lesson I could reuse in other projects, and ask me before saving it globally.
+
+### Turn a finished task into a Wiki page
+
+Once a conversation has saved notes, Amem can use your configured language model to organize that session into a Markdown Wiki page with links back to the source. This works well for setup instructions, migration notes, and recurring troubleshooting.
+
+> Organize the saved notes from this migration into a Wiki page. Include the steps we verified, the rollback conditions, and the source links.
+
 ## Using Amem
 
 ### Start in the workspace
