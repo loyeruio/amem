@@ -25,6 +25,11 @@ const AGENT_NAMES = {
   cline: "Cline",
   pi: "Pi Agent",
   trae: "Trae",
+  openclaw: "OpenClaw",
+  hermes: "Hermes Agent",
+  zcode: "ZCode",
+  "mimo-code": "MiMo Code",
+  "minimax-code": "MiniMax Code",
 };
 
 const CATEGORIES = [

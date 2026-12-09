@@ -52,6 +52,9 @@ pub(super) fn transcript_timestamp(record: &Value) -> Option<i64> {
 }
 
 pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> std::io::Result<Vec<TranscriptTurn>> {
+    if super::external::supported(adapter) {
+        return super::external::read(path, adapter, session_id).map_err(std::io::Error::other);
+    }
     if adapter == super::cline::ADAPTER {
         return super::cline::read(path, session_id);
     }

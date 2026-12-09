@@ -17,7 +17,7 @@
 ## 能做什么
 
 - **一个二进制就能跑。** 原生 Rust，数据落到本机 SQLite（WAL）和 Markdown Wiki，省去 Docker、Postgres、Neo4j、Qdrant 和 Python 环境。实测 Windows x64 构建产物约 40 MiB。
-- **换工具，记忆接着用。** 自动发现 Claude Code、Codex、Cursor、Cline、Grok Build、DeepSeek Harness、WorkBuddy、CodeBuddy、Pi Agent、GitHub Copilot、Roo Code 的可读会话，以及 TRAE CN 的摘要，接入 MCP 就能查同一份记录。
+- **换工具，记忆接着用。** 自动发现 Claude Code、Codex、Cursor、Cline、Grok Build、DeepSeek Harness、WorkBuddy、CodeBuddy、Pi Agent、GitHub Copilot、Roo Code 的可读会话，以及 TRAE CN 的摘要，接入 MCP 就能查同一份记录。 也支持读取 OpenClaw、Hermes Agent、ZCode CLI、小米 MiMo Code 和 MiniMax Code 的本地原文。 [采集范围与 MCP 接入](./docs/ADAPTERS.md#additional-local-agents)
 - **一条批注，可以回到那轮对话。** 有原文的会话可以逐轮读，带出处的批注能跳回对应消息，发现有出入就直接改或删。
 - **在星图里看见召回。** WebGL 3D 星图会点亮本次查询经过的路径，记忆、关键词和 Wiki 的关联一眼可见。
 - **默认存在本机。** 会话和记忆默认留在自己电脑上。有多设备需求，再配对 Hub 同步。 [Hub 与 Edge 配置](./docs/HUB_EDGE.md)

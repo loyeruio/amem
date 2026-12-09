@@ -583,7 +583,8 @@ impl SqliteStore {
         if source.is_some() { return Ok(source); }
         Ok(conn.query_row(
             "SELECT 'claude-history',source_path FROM claude_history_sources WHERE session_id=?1
-             UNION ALL SELECT 'opencode',source_path FROM opencode_sources WHERE session_id=?1 AND active=1 LIMIT 1",
+             UNION ALL SELECT 'opencode',source_path FROM opencode_sources WHERE session_id=?1 AND active=1
+             UNION ALL SELECT adapter,source_path FROM external_session_sources WHERE session_id=?1 AND active=1 LIMIT 1",
             [session_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
     }
@@ -633,6 +634,27 @@ impl SqliteStore {
         )?)
     }
 
+    pub(crate) fn register_external_source(&self, session: &str, adapter: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO external_session_sources(session_id,adapter,source_path) VALUES(?1,?2,?3)
+             ON CONFLICT(session_id) DO UPDATE SET adapter=excluded.adapter,source_path=excluded.source_path,active=1
+             WHERE external_session_sources.active=0 OR external_session_sources.source_path!=excluded.source_path",
+            params![session, adapter, path],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_external_sessions(&self, path: &str, adapter: &str, ids: &[String]) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let ids = serde_json::to_string(ids)?;
+        Ok(conn.execute(
+            "UPDATE external_session_sources SET active=0
+             WHERE source_path=?1 AND adapter=?2 AND active=1 AND session_id NOT IN (SELECT value FROM json_each(?3))",
+            params![path, adapter, ids],
+        )?)
+    }
+
     pub(crate) fn annotation_sessions(&self, id: Option<&str>) -> Result<Vec<SessionSummary>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn.prepare(&format!(
@@ -641,6 +663,7 @@ impl SqliteStore {
                  SELECT DISTINCT session_id FROM ingest_cursors i WHERE parse_ok_count > 0
                    AND adapter_name != 'trae-summary' AND (adapter_name != 'cursor' OR {})
                  UNION SELECT session_id FROM opencode_sources WHERE active=1
+                 UNION SELECT session_id FROM external_session_sources WHERE active=1
              ) available ON available.session_id=s.session_id
              WHERE {} AND (?1 IS NULL OR s.session_id=?1)
              ORDER BY s.last_active_at DESC,s.session_id",

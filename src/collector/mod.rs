@@ -2,6 +2,7 @@ pub mod adapters;
 mod antigravity;
 pub(crate) mod claude_history;
 mod cline;
+pub(crate) mod external;
 pub(crate) mod copilot;
 pub(crate) mod gemini;
 pub(crate) mod grok_build;

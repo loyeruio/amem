@@ -44,6 +44,7 @@ fn claude_archive(root: &std::path::Path) -> bool {
 
 fn source_candidate(adapter: &str, root: &std::path::Path, path: &std::path::Path) -> bool {
     if adapter == "opencode" { return root == path; }
+    if super::external::supported(adapter) { return super::external::candidate(adapter, root, path); }
     if adapter == super::antigravity::ADAPTER {
         return path.starts_with(root) && super::antigravity::conversation_id(path).is_some();
     }
@@ -89,10 +90,11 @@ fn is_log_candidate(path: &std::path::Path) -> bool {
     )
 }
 
-fn walk_history_dir(dir: &std::path::Path, kiro: bool, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+fn walk_history_dir(dir: &std::path::Path, adapter: &str, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let kiro = adapter == super::kiro::ADAPTER;
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -108,9 +110,10 @@ fn walk_history_dir(dir: &std::path::Path, kiro: bool, out: &mut Vec<(std::time:
                 name.as_ref(),
                 "tool-results" | "file-history" | "attachments" | "debug-logs" | "node_modules"
             ) {
-                walk_history_dir(&path, kiro, out);
+                walk_history_dir(&path, adapter, out);
             }
-        } else if ft.is_file() && if kiro { super::kiro::is_transcript(&path) } else { is_log_candidate(&path) } {
+        } else if ft.is_file() && (if kiro { super::kiro::is_transcript(&path) } else { is_log_candidate(&path) }
+            || super::external::supported(adapter) && super::external::database(adapter, &path)) {
             let mtime = fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -124,7 +127,7 @@ fn collect_initial_history_files(watch_entries: &[(String, PathBuf)]) -> Vec<Pat
     for (adapter, root) in watch_entries {
         let mut candidates = Vec::new();
         if root.is_dir() {
-            walk_history_dir(root, adapter == super::kiro::ADAPTER, &mut candidates);
+            walk_history_dir(root, adapter, &mut candidates);
         } else if let Ok(time) = root.metadata().and_then(|meta| meta.modified()) {
             candidates.push((time, root.clone()));
         }
@@ -351,7 +354,7 @@ pub fn spawn_passive_collector(
         let mut history_queue: std::collections::VecDeque<PathBuf> = history.into();
         let mut history_total = history_queue.len();
         let mut history_done = 0usize;
-        let mut opencode_revisions = HashMap::new();
+        let mut native_revisions: HashMap<PathBuf, _> = HashMap::new();
         if history_total > 0 {
             info!(
                 total = history_total,
@@ -419,9 +422,27 @@ pub fn spawn_passive_collector(
                             }
                         }
                         let files = collect_initial_history_files(&new_roots);
-                        ready.extend(watch_entries.iter().filter(|(adapter, path)| personal && adapter == "opencode" && path.is_file())
-                            .filter(|(_, path)| !new_roots.iter().any(|(_, new_path)| new_path == path))
-                            .map(|(_, path)| path.clone()));
+                        if personal {
+                            ready.extend(watch_entries.iter()
+                                .filter(|(adapter, path)| (adapter == "opencode" || super::external::supported(adapter)) && path.is_file())
+                                .filter(|(_, path)| !new_roots.iter().any(|(_, new_path)| new_path == path))
+                                .map(|(_, path)| path.clone()));
+                            // SQLite may only change its WAL while an agent is running.
+                            ready.extend(native_revisions.keys().filter(|path| path.is_file()).cloned());
+                            let removed: Vec<_> = native_revisions.keys().filter(|path| !path.is_file()).cloned().collect();
+                            for path in removed {
+                                native_revisions.remove(&path);
+                                if let Some((adapter, _)) = watch_entries.iter().find(|(adapter, root)| {
+                                    super::external::supported(adapter) && source_candidate(adapter, root, &path)
+                                }) {
+                                    if let Err(error) = store.reconcile_external_sessions(&path.to_string_lossy(), adapter, &[]) {
+                                        warn!(%error, "could not refresh removed session source");
+                                    }
+                                }
+                            }
+                            ready.sort_unstable();
+                            ready.dedup();
+                        }
                         history_total += files.len();
                         history_queue.extend(files);
                     }
@@ -446,6 +467,7 @@ pub fn spawn_passive_collector(
                 continue;
             }
             for path in paths {
+                let path = super::external::database_for_wal(&path).unwrap_or(path);
                 if !path.is_file() {
                     continue;
                 }
@@ -455,25 +477,33 @@ pub fn spawn_passive_collector(
                 else {
                     continue;
                 };
-                if matches!(adapter.as_str(), "claude-history" | "opencode") {
+                let external = super::external::supported(adapter);
+                if matches!(adapter.as_str(), "claude-history" | "opencode") || external {
                     if personal {
+                        if external && !root.canonicalize().ok().zip(path.canonicalize().ok())
+                            .is_some_and(|(root, path)| path.starts_with(root))
+                        {
+                            continue;
+                        }
                         let history_store = store.clone();
                         let history_path = path.clone();
                         let opencode = adapter == "opencode";
-                        let revision = opencode.then(|| super::opencode::source_revision(&path));
-                        if revision.is_some() && opencode_revisions.get(&path) == revision.as_ref() {
+                        let revision = (opencode || external).then(|| super::opencode::source_revision(&path));
+                        if revision.is_some() && native_revisions.get(&path) == revision.as_ref() {
                             continue;
                         }
+                        let history_adapter = adapter.clone();
                         match tokio::task::spawn_blocking(move || {
-                            if opencode { super::opencode::index_file(&history_store, &history_path) }
+                            if external { super::external::index(&history_store, &history_path, &history_adapter) }
+                            else if opencode { super::opencode::index_file(&history_store, &history_path) }
                             else { super::claude_history::index_file(&history_store, &history_path) }
                         }).await {
                             Ok(Ok(count)) => {
                                 if let Some(revision) = revision {
-                                    opencode_revisions.insert(path, revision);
+                                    native_revisions.insert(path, revision);
                                 }
                                 if count > 0 {
-                                    let agent = if opencode { "opencode" } else { "claude-code" };
+                                    let agent = if external || opencode { adapter } else { "claude-code" };
                                     telemetry.publish("session_updated", serde_json::json!({"agent_product": agent}));
                                 }
                             }

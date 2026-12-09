@@ -45,7 +45,7 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                         "Local reads work without an Amem language model. Save only with the user's approval. ",
                         "Run model-backed organization only for a specific session the user asks to process, then check its job status.",
                     ),
-                    "serverInfo": { "name": "amem", "version": "0.1.0" }
+                    "serverInfo": { "name": "amem", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
             "tools/list" => json!({

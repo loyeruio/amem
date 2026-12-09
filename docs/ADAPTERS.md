@@ -20,7 +20,7 @@ Pi 在 `agent_end` 后汇总用户和助手消息，在 `session_before_compact`
 
 ## 文件适配器
 
-在 `collector.sources` 中配置 `adapter` 和 `path`。Daemon 会递归监听启动时已经存在的目录。当前默认来源是 Codex 的 `~/.codex/sessions`、Claude Code 的 `~/.claude/projects` 和 DeepSeek Harness 的 `~/.dsh/history`。
+在 `collector.sources` 中配置 `adapter` 和 `path`。Daemon 会监听来源目录，并定期检查尚未创建的来源是否出现。常见默认来源包括 Codex 的 `~/.codex/sessions`、Claude Code 的 `~/.claude/projects` 和 DeepSeek Harness 的 `~/.dsh/history`。
 
 [增量解析入口](../src/collector/adapters.rs) 接收宿主名称、文件路径和上一轮游标，返回会话 ID、宿主名称、工作区、正文片段和下一轮游标。普通文件按原始字节记游标，`.zstd` 按解压后的字节记游标。解析阶段适合识别记录类型、提取可见会话文本和工作区，并让已有质量门禁处理工具回执、系统上下文和寒暄。
 
@@ -29,3 +29,21 @@ DeepSeek Harness 的常驻配置可监听 `~/.dsh/sessions`。原生日志用 `s
 DeepSeek Harness 的异常结束和 WorkBuddy 的登录提示进入会话进展，便于在项目问答中定位卡点。采集器只保留简短状态说明，原始诊断不进入待提炼正文。
 
 为新格式准备脱敏的最小样例，涵盖会话元数据、用户和助手消息、工具回执、空记录和一次追加写入。验证从上次游标追加读取时，旧消息不会重复进入提炼。宿主升级后，通过工作台「连接设置」和 `amem status` 核对解析活动和告警，再对照实际会话来源。
+
+## Additional local agents
+
+Amem Personal adds read-only transcript sources for OpenClaw (SQLite and legacy JSONL), Hermes Agent (SQLite), ZCode CLI and MiMo Code (SQLite), and MiniMax Code (native JSONL). Use `session_search` to find a conversation and `session_read` for its original turns. These imports and searches run without an Amem model. Use the session's organize action to generate annotations.
+
+For MCP, register the command `amem` with the single argument `mcp` as a local stdio server. OpenClaw and ZCode expose the setup in their MCP settings. Hermes reads `mcp_servers`, MiMo Code reads `mcp` in `mimocode.jsonc`, and MiniMax Code reads `mcpServers` in the project's `.mcp.json`. The table below lists the source paths and links to each client's setup. Use the absolute binary path when the client has a different `PATH`. Use **Personal settings → Harness directories** for source paths outside the defaults.
+
+这些来源由个人版默认发现并只读索引。可以直接在工作台浏览原文，或通过 MCP 的 `session_search` 查找会话，再用 `session_read` 读取相关轮次。导入历史原文无需模型，生成批注时可以按会话手动整理。
+
+| Agent | 本地会话 | 在该 Agent 中接入 Amem |
+| --- | --- | --- |
+| OpenClaw | `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite` 和旧版 `sessions/*.jsonl`。识别 `OPENCLAW_STATE_DIR`。 | 控制台 Settings → MCP → Add server → Stdio。命令 `amem`，参数 `mcp`。 [官方文档](https://docs.openclaw.ai/tools/mcp) |
+| Hermes Agent | `~/.hermes/state.db`，Windows 也识别 `%LOCALAPPDATA%/hermes/state.db`。识别 `HERMES_HOME` 和默认目录下的 `profiles/*/state.db`。 | 在当前 Profile 的 `config.yaml` 加入 `mcp_servers.amem`，填写 `command: amem` 与 `args: [mcp]`。 [官方文档](https://hermesagent.com/docs/user-guide/features/mcp) |
+| ZCode CLI | `~/.zcode/cli/db/db.sqlite`，可通过 `ZCODE_SESSION_DB_PATH` 指定其他兼容库。 | 在 ZCode 的 MCP 设置选择本地命令。命令 `amem`，参数 `mcp`。 [官方文档](https://zcode.z.ai/cn/docs/mcp-services) |
+| 小米 MiMo Code | Linux 默认 `~/.local/share/mimocode/mimocode.db`，Windows 使用 `%LOCALAPPDATA%/mimocode`，macOS 使用 `~/Library/Application Support/mimocode`。识别 `MIMOCODE_HOME/data` 和渠道库。 | 在 `mimocode.jsonc` 的 `mcp` 下添加 `"amem": {"type":"local","command":["amem","mcp"],"enabled":true}`。 [上游配置示例](https://github.com/XiaomiMiMo/MiMo-Code/issues/2400) |
+| MiniMax Code | `~/.minimax/v2/sessions/YYYY/MM/DD/<session>/messages.jsonl`。识别 `MINIMAX_DATA_DIR`、`MAVIS_DATA_DIR` 和 `MINIMAX_PROFILE`。工作台显示对话正文，部分会话文件没有项目路径。 | 在当前项目的 `.mcp.json` 中设置 `{"mcpServers":{"amem":{"command":"amem","args":["mcp"]}}}`。 [上游配置说明](https://github.com/MiniMax-AI/minimax-code/blob/main/packages/local-runtime-v2/docs/project-mcp.md) |
+
+如果 Agent 找不到命令，把 `amem` 改为实际二进制的绝对路径。Amem 需要在能读取源会话的系统上运行。Agent 宿主和 Amem 分属 Windows、WSL、容器或远程主机时，分别检查进程可执行路径和数据位置。自定义路径可在「个人设置 → Harness 目录」填写，适配器分别为 `openclaw`、`hermes`、`zcode`、`mimo-code`、`minimax-code`。云端专有会话格式需要独立适配。

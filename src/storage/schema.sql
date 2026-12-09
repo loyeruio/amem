@@ -84,6 +84,14 @@ CREATE TABLE IF NOT EXISTS opencode_sources (
     active INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS external_session_sources (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    adapter TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_external_session_sources_path ON external_session_sources(source_path);
+
 CREATE INDEX IF NOT EXISTS idx_ingest_cursors_session ON ingest_cursors(session_id);
 
 CREATE TABLE IF NOT EXISTS llm_response_cache (

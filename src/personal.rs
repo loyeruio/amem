@@ -215,7 +215,7 @@ pub(crate) struct Settings {
     personal_context: PersonalContext,
 }
 
-const SOURCE_CATALOG_VERSION: u32 = 4;
+const SOURCE_CATALOG_VERSION: u32 = 5;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Models {
@@ -267,6 +267,7 @@ impl Settings {
                 .map(source_key).collect();
             for source in config::CollectorConfig::default().sources.into_iter()
                 .filter(|source| matches!(source.adapter.as_str(), "cline" | "trae-summary")
+                    || crate::collector::external::supported(&source.adapter)
                     || self.source_catalog_version < 3 && source.adapter == "kiro"
                     || self.source_catalog_version < 2 && source.adapter == "antigravity"
                     || self.source_catalog_version == 0

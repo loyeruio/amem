@@ -21,7 +21,8 @@ const emptyMemories = [];
 const harnessNames = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", workbuddy: "WorkBuddy",
   pi: "Pi Agent", dsh: "DeepSeek Harness", "deepseek-harness": "DeepSeek Harness", doubao: "Doubao",
   "grok-build": "Grok Build", qoder: "Qoder", "gemini-cli": "Gemini CLI", antigravity: "Google Antigravity", kiro: "Kiro",
-  trae: "TRAE", copilot: "Copilot", cline: "Cline", codebuddy: "CodeBuddy", opencode: "OpenCode" };
+  trae: "TRAE", copilot: "Copilot", cline: "Cline", codebuddy: "CodeBuddy", opencode: "OpenCode",
+  openclaw: "OpenClaw", hermes: "Hermes Agent", zcode: "ZCode", "mimo-code": "MiMo Code", "minimax-code": "MiniMax Code" };
 const harnessLabel = (value) => harnessNames[value?.toLowerCase()] ?? value;
 const sessionPath = (id) => "/v1/memory/chain/" + encodeURIComponent(id);
 const projectName = (session) => session.project_label || session.workspace_path?.split(/[\\/]/).filter(Boolean).at(-1);

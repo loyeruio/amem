@@ -17,7 +17,7 @@
 ## What you get
 
 - **One Rust binary.** The local workspace uses SQLite in WAL mode and a Markdown Wiki, without Docker, Postgres, Neo4j, Qdrant, or Python. The tested Windows x64 build takes about 40 MiB on disk.
-- **One memory across your tools.** Amem finds supported session files for Claude Code, Codex, Cursor, Cline, Grok Build, DeepSeek Harness, WorkBuddy, CodeBuddy, Pi Agent, GitHub Copilot, Roo Code, and TRAE CN (summaries), then makes them searchable through MCP.
+- **One memory across your tools.** Amem finds supported session files for Claude Code, Codex, Cursor, Cline, Grok Build, DeepSeek Harness, WorkBuddy, CodeBuddy, Pi Agent, GitHub Copilot, Roo Code, and TRAE CN (summaries), then makes them searchable through MCP. Amem also indexes OpenClaw, Hermes Agent, ZCode CLI, MiMo Code, and MiniMax Code transcripts. [Source formats and MCP setup](./docs/ADAPTERS.md#additional-local-agents)
 - **The conversation behind the memory.** Read the original transcript when available, jump from a linked note to its exact turn, and edit or delete a note when it needs correcting.
 - **A 3D map of what came back.** The WebGL star map lights up the recall path and shows how the matching memories, keywords, and Wiki pages connect.
 - **Local by default.** Sessions and memories stay on this machine by default. Pair with a Hub to sync across your devices when you need it. [Hub and Edge setup](./docs/HUB_EDGE.md)

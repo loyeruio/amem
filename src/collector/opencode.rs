@@ -16,13 +16,13 @@ pub(super) fn source_revision(path: &Path) -> [Option<(u64, SystemTime)>; 2] {
     })
 }
 
-fn open(path: &Path) -> Result<Connection> {
+pub(super) fn open(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_millis(500))?;
     Ok(conn)
 }
 
-fn read_messages(db: &Connection, id: &str) -> Result<Vec<TranscriptTurn>> {
+pub(super) fn read_messages(db: &Connection, id: &str) -> Result<Vec<TranscriptTurn>> {
     let mut stmt = db.prepare(
         "SELECT m.id,m.time_created,json_extract(m.data,'$.role'),json_extract(p.data,'$.text')
          FROM message m JOIN part p ON p.message_id=m.id AND p.session_id=m.session_id
