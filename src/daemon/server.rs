@@ -1,0 +1,1013 @@
+use crate::daemon::desk;
+use crate::collector::extractor::{process, Window};
+use crate::collector::watcher::{queue_depth, spawn_passive_collector};
+use crate::config::{db_path, load_or_create_token, now_ts, AppConfig};
+use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
+use crate::embedding::reranker::RerankerClient;
+use crate::engine::compressor::{
+    build_compact_code, extract_fallback_keywords, format_compact_line, is_valuable_signal,
+};
+use crate::engine::consolidator::{embed_pending_cues, run_consolidation, run_consolidation_with_progress};
+use crate::engine::graph::NeuronGraph;
+use crate::engine::preferences::PreferenceTopic;
+use crate::daemon::telemetry::{graph_snapshot, wiki_graph, TelemetryEvent, TelemetryHub};
+use crate::engine::spreading::duplex_recall;
+use crate::hub::edge::{self, EdgeLink};
+use crate::protocol::types::*;
+use crate::quality::{omit_context, redact};
+use crate::storage::sqlite::{MemoryInput, SqliteStore};
+use crate::wiki::parser::extract_section;
+use crate::wiki::watcher::{spawn_wiki_watcher, sync_wiki_directory};
+use anyhow::Result;
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{body::Bytes, Extension, Json, Router};
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::fs;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio_stream::wrappers::{BroadcastStream, LinesStream};
+use tokio_stream::StreamExt;
+use tracing::{info, warn};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: AppConfig,
+    pub token: String,
+    pub store: SqliteStore,
+    pub graph: Arc<RwLock<NeuronGraph>>,
+    pub embedder: Arc<EmbeddingClient>,
+    pub reranker: Arc<RerankerClient>,
+    pub llm: Arc<LlmClient>,
+    pub telemetry: TelemetryHub,
+}
+
+pub async fn run_daemon(cfg: AppConfig) -> Result<()> {
+    run_local(cfg, None, None).await
+}
+
+pub async fn run_edge_daemon(cfg: AppConfig, link: EdgeLink) -> Result<()> {
+    run_local(cfg, Some(link), None).await
+}
+
+async fn maintain_personal_search_index(state: AppState) {
+    if !state.embedder.is_configured() {
+        return;
+    }
+    loop {
+        let delay = match embed_pending_cues(&state.store, &state.graph, &state.embedder, 24).await {
+            Ok(count) if count > 0 => Duration::from_millis(400),
+            Ok(_) if state.store.take_pending_cues(1, state.embedder.index()).is_ok_and(|pending| !pending.is_empty()) => Duration::from_secs(8),
+            Ok(_) => Duration::from_secs(90),
+            Err(error) => {
+                warn!(%error, "personal cue indexing postponed");
+                Duration::from_secs(90)
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: Option<crate::personal::Runtime>) -> Result<()> {
+    let token = load_or_create_token()?;
+    let store = SqliteStore::open(&db_path())?;
+    let sync = link.map(|link| edge::setup(&link).map(|(replication, allowed)| (link, replication, allowed))).transpose()?;
+    let embedder = Arc::new(EmbeddingClient::new(cfg.embedding.clone()));
+    let reranker = Arc::new(RerankerClient::new(cfg.reranker.clone()));
+    let prompts = personal.as_ref().map(|runtime| runtime.prompts.clone()).unwrap_or_default();
+    let llm = Arc::new(LlmClient::new(cfg.llm.clone()).with_prompts(prompts.clone()));
+    let initial_snap = store.load_graph_snapshot(embedder.index())?;
+    let graph = Arc::new(RwLock::new(NeuronGraph::from_snapshot(initial_snap)));
+
+    // Initial Wiki directory sync on boot
+    let synced = sync_wiki_directory(&cfg, &store, &graph)?;
+    info!("initial wiki sync completed ({} pages updated)", synced);
+
+    let state = AppState {
+        cfg: cfg.clone(),
+        token,
+        store: store.clone(),
+        graph: graph.clone(),
+        embedder: embedder.clone(),
+        reranker: reranker.clone(),
+        llm: llm.clone(),
+        telemetry: TelemetryHub::default(),
+    };
+
+    // Spawn background observers (Wiki watcher + Passive Agent Log Collector)
+    spawn_wiki_watcher(cfg.clone(), store.clone(), graph.clone());
+    let collector_policy = sync.as_ref().map(|(_, _, allowed)| allowed.clone());
+    spawn_passive_collector(
+        cfg.clone(),
+        store.clone(),
+        graph.clone(),
+        collector_policy,
+        state.telemetry.clone(),
+        personal.is_some(),
+        prompts,
+    );
+    if let Some((link, replication, allowed)) = sync {
+        tokio::spawn(edge::sync(link, replication, allowed, state.clone(), personal.is_none()));
+    }
+
+    // Personal search keeps its vector index up to date independently of Wiki organization.
+    let bg_state = state.clone();
+    let personal_mode = personal.is_some();
+    tokio::spawn(async move {
+        if personal_mode {
+            return maintain_personal_search_index(bg_state).await;
+        }
+        let interval = Duration::from_secs(bg_state.cfg.daemon.compact_interval_secs.max(60));
+        let mut tick = tokio::time::interval(interval);
+        let mut ticks = 0u64;
+        loop {
+            tick.tick().await;
+            ticks += 1;
+            let do_distill = ticks % 4 == 0;
+            if let Ok(result) = run_consolidation(
+                &bg_state.cfg,
+                &bg_state.store,
+                &bg_state.graph,
+                &bg_state.embedder,
+                &bg_state.llm,
+                true,
+                do_distill,
+            )
+            .await
+            {
+                bg_state.telemetry.publish(
+                    "consolidation",
+                    serde_json::json!({"scheduled": true, "result": &result}),
+                );
+                if result.distilled_wikis > 0 {
+                    bg_state.telemetry.publish(
+                        "wiki_distilled",
+                        serde_json::json!({"scheduled": true, "distilled_wikis": result.distilled_wikis}),
+                    );
+                }
+            }
+        }
+    });
+
+    let app = Router::new()
+        .route("/v1/health", get(handle_health))
+        .route("/v1/recall", post(handle_recall))
+        .route("/v1/recall/traces", get(handle_recall_traces))
+        .route("/v1/graph/trace/latest", get(handle_latest_trace))
+        .route("/v1/graph/snapshot", get(handle_graph_snapshot))
+        .route("/v1/wiki/graph", get(handle_wiki_graph))
+        .route("/v1/events/stream", get(handle_event_stream))
+        .route("/v1/pi/rpc", post(handle_pi_rpc))
+        .route("/v1/pi/sessions", get(handle_pi_sessions))
+        .route("/v1/chat", post(desk::chat))
+        .route("/v1/memory/history/:id", get(desk::history))
+        .route("/v1/remember", post(handle_remember))
+        .route("/v1/memories/:id", get(handle_editable_memory).patch(handle_update_memory).delete(handle_delete_memory))
+        .route("/v1/reinforce", post(handle_reinforce))
+        .route("/v1/sessions", get(handle_list_sessions))
+        .route("/v1/sessions/:id", get(handle_peek_session))
+        .route("/v1/sessions/:id/turns", get(super::transcript::read))
+        .route("/v1/wiki", get(handle_list_wikis))
+        .route("/v1/wiki/sync", post(handle_sync_wiki))
+        .route("/v1/wiki-library", get(super::wiki_browser::library))
+        .route("/v1/wiki-document", get(super::wiki_browser::document))
+        .route("/v1/wiki/*slug", get(handle_read_wiki).patch(crate::wiki::editor::update).delete(crate::wiki::editor::delete))
+        .route("/v1/consolidate", post(handle_consolidate))
+        .route("/v1/ingest/hook", post(handle_hook_ingest));
+
+    let addr = format!("{}:{}", cfg.daemon.host, cfg.daemon.port);
+    let listener = tokio::net::TcpListener::bind((cfg.daemon.host.as_str(), cfg.daemon.port)).await?;
+    info!("amem daemon listening on http://{}", addr);
+    if let Some(runtime) = personal {
+        let socket = listener.local_addr()?;
+        let app = app
+            .route("/v1/memory/chain", get(crate::personal::overview))
+            .route("/v1/memory/chain/:id", get(crate::personal::session))
+            .route("/v1/sessions/:id/transcript", get(crate::personal::transcript))
+            .route("/v1/sessions/:id/annotations", post(crate::personal::annotate_turn))
+            .merge(crate::personal::annotations::routes())
+            .merge(crate::personal::insights::routes())
+            .with_state(state.clone())
+            .merge(crate::personal::routes(runtime.clone()))
+            .layer(Extension(runtime.annotations.clone()))
+            .layer(Extension(runtime.insights.clone()))
+            .layer(Extension(runtime.clone()))
+            .layer(middleware::from_fn_with_state(
+                crate::personal::Access::new(socket, state.token.clone()),
+                crate::personal::guard,
+            ));
+        println!("Amem Personal  http://{socket}");
+        tokio::select! {
+            result = axum::serve(listener, app) => result?,
+            _ = runtime.reload.notified() => {},
+            result = tokio::signal::ctrl_c() => result?,
+        }
+    } else {
+        let app = app.route("/v1/memory/chain", get(desk::overview))
+            .route("/v1/memory/chain/:id", get(desk::session))
+            .layer(middleware::from_fn_with_state(state.clone(), auth_guard)).with_state(state);
+        axum::serve(listener, app).await?;
+    }
+    Ok(())
+}
+
+pub fn hub_data_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/chat", post(desk::chat))
+        .route("/v1/memory/chain", get(desk::overview))
+        .route("/v1/memory/chain/:id", get(desk::session))
+        .route("/v1/memory/history/:id", get(desk::history))
+        .route("/v1/health", get(handle_health))
+        .route("/v1/recall", post(handle_recall))
+        .route("/v1/recall/traces", get(handle_recall_traces))
+        .route("/v1/events/stream", get(handle_event_stream))
+        .route("/v1/remember", post(handle_remember))
+        .route("/v1/memories/:id", get(handle_editable_memory).patch(handle_update_memory).delete(handle_delete_memory))
+        .route("/v1/reinforce", post(handle_reinforce))
+        .route("/v1/sessions", get(handle_list_sessions))
+        .route("/v1/sessions/:id", get(handle_peek_session))
+        .route("/v1/wiki", get(handle_list_wikis))
+        .route("/v1/wiki-library", get(super::wiki_browser::library))
+        .route("/v1/wiki-document", get(super::wiki_browser::document))
+        .route("/v1/wiki/*slug", get(handle_read_wiki).patch(crate::wiki::editor::update).delete(crate::wiki::editor::delete))
+        .route("/v1/consolidate", post(handle_consolidate))
+}
+
+async fn handle_pi_sessions() -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let output = tokio::time::timeout(Duration::from_secs(8), Command::new("node")
+        .arg("list-sessions.js")
+        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/pi"))
+        .kill_on_drop(true)
+        .output()).await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "Pi history timed out".into()))?
+        .map_err(|error| internal_err(error.into()))?;
+    if !output.status.success() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Pi history is unavailable".into()));
+    }
+    serde_json::from_slice(&output.stdout).map(Json).map_err(|error| internal_err(error.into()))
+}
+
+async fn auth_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, StatusCode> {
+    let expected = format!("Bearer {}", state.token);
+    let ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == expected)
+        .unwrap_or(false);
+    if !ok {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
+}
+
+async fn handle_health(
+    State(state): State<AppState>,
+    personal: Option<Extension<crate::personal::annotations::Jobs>>,
+) -> std::result::Result<Json<HealthResponse>, (StatusCode, String)> {
+    let mut health = state.store.health_stats().map_err(internal_err)?;
+    health.collector_sources = state.store.collector_source_health(&state.cfg.collector).map_err(internal_err)?;
+    if state.cfg.collector.enabled {
+        health.collector_pending_windows = queue_depth(personal.is_some()).ok();
+    }
+    Ok(Json(health))
+}
+
+async fn handle_recall(
+    State(state): State<AppState>,
+    Json(req): Json<RecallRequest>,
+) -> std::result::Result<Json<DuplexRecallResponse>, (StatusCode, String)> {
+    let (response, _) = observed_recall(&state, &req).await.map_err(internal_err)?;
+    Ok(Json(response))
+}
+
+pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Result<(DuplexRecallResponse, String)> {
+    let started = Instant::now();
+    let mut scoped = None;
+    if req.workspace_path.as_deref().is_none_or(|path| path.trim().is_empty()) {
+        if let Some(session) = req.session_id.as_deref() {
+            if let Some(workspace) = state.store.session_workspace(session)? {
+                scoped = Some(RecallRequest { workspace_path: Some(workspace), ..req.clone() });
+            }
+        }
+    }
+    let req = scoped.as_ref().unwrap_or(req);
+    let observer = state.telemetry.begin_recall(req);
+    let trace_id = observer.trace_id.clone();
+    if let Some(outcome) = super::continuation::recall(state, req, trace_id.clone())? {
+        observer.finish(outcome.trace);
+        return Ok((outcome.response, trace_id));
+    }
+    if let Some((project, activity)) = desk::project_activity(
+        state, &req.query, &[], req.workspace_path.as_deref(), req.session_id.as_deref(),
+    )? {
+        let sessions: Vec<_> = project.sessions.into_iter().map(|item| {
+            let mut session = item.session;
+            session.mission = redact(super::continuation::task_mission(&session.mission)).chars().take(360).collect();
+            let progress = super::continuation::recorded_progress(&session.rolling_digest);
+            session.rolling_digest = crate::quality::session_digest(progress)
+                .map(|text| text.chars().take(720).collect())
+                .or_else(|| item.latest_memory.as_deref().and_then(crate::quality::session_digest)
+                    .map(|text| format!("关联的索引证据（会话进展摘要缺失）：{}", text.chars().take(400).collect::<String>())))
+                .unwrap_or_default();
+            session
+        }).collect();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        observer.finish(RecallTrace {
+            trace_id: trace_id.clone(), created_at: now_ts(), query: req.query.clone(),
+            source_agent: req.source_agent.clone(), session_id: req.session_id.clone(),
+            workspace_path: req.workspace_path.clone(), latency_ms, degraded_mode: false,
+            seeds: Vec::new(), waves: Vec::new(), rerank: Vec::new(), memory_hits: Vec::new(),
+            wiki_hits: Vec::new(), continuity_sessions: sessions.clone(), continuation: None,
+        });
+        return Ok((DuplexRecallResponse {
+            memory_hits: Vec::new(), wiki_hits: Vec::new(), peer_sessions: Vec::new(),
+            continuity_sessions: sessions, project_activity: Some(activity),
+            session_excerpts: Vec::new(),
+            progress_tail: None,
+            continuation: None, latency_ms, degraded_mode: false,
+        }, trace_id));
+    }
+    let mut outcome = duplex_recall(
+        &state.store,
+        &state.graph,
+        &state.embedder,
+        &state.reranker,
+        &state.cfg.spreading,
+        req,
+        trace_id.clone(),
+        |stage| observer.report(stage),
+    )
+    .await?;
+    if req.include_session_excerpt {
+        outcome.response.session_excerpts = recall_session_excerpts(state, req, &outcome.response.memory_hits)?;
+    }
+    if super::continuation::seeks_later_evidence(&req.query) {
+        if let Some(anchor) = outcome.response.memory_hits.iter().find(|hit| hit.scope == "project") {
+            let candidates = outcome.response.memory_hits.iter().filter(|hit| hit.scope == "project")
+                .take(12).map(|hit| hit.memory_id.as_str()).collect::<Vec<_>>();
+            outcome.response.progress_tail = state.store.progress_tail(&anchor.memory_id, &req.query, &candidates, now_ts())?;
+        }
+    }
+    if req.include_session_excerpt || outcome.response.progress_tail.is_some() {
+        outcome.response.latency_ms = started.elapsed().as_millis() as u64;
+        outcome.trace.latency_ms = outcome.response.latency_ms;
+    }
+    observer.finish(outcome.trace);
+    Ok((outcome.response, trace_id))
+}
+
+fn recall_session_excerpts(state: &AppState, req: &RecallRequest, hits: &[MemoryHit]) -> Result<Vec<SessionSummary>> {
+    let scoped_workspace = crate::config::workspace_hash(req.workspace_path.as_deref());
+    let hits = hits.iter()
+        .filter(|hit| !hit.triggered_by.iter().any(|reason| reason == "user_preference"))
+        .filter(|hit| hit.source_session_id.is_some())
+        .take(6).collect::<Vec<_>>();
+    if hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut origins = state.store.recall_origins(hits.iter().map(|hit| hit.memory_id.as_str()))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut excerpts = Vec::new();
+    for hit in hits {
+        let Some(mut session) = origins.remove(&hit.memory_id).and_then(|origin| origin.session).map(|item| item.session) else {
+            continue;
+        };
+        if scoped_workspace.as_ref().is_some_and(|scope| {
+            crate::config::workspace_hash(session.workspace_path.as_deref()).as_ref() != Some(scope)
+        }) || (scoped_workspace.is_none() && session.workspace_path.is_some() && hit.scope != "project")
+            || req.session_id.as_deref() == Some(session.session_id.as_str())
+            || !seen.insert(session.session_id.clone())
+        {
+            continue;
+        }
+        session.mission = redact(super::continuation::task_mission(&session.mission)).chars().take(180).collect();
+        session.rolling_digest = crate::quality::session_digest(super::continuation::recorded_progress(&session.rolling_digest))
+            .map(|text| text.chars().take(300).collect()).unwrap_or_default();
+        if session.rolling_digest.is_empty() {
+            continue;
+        }
+        excerpts.push(session);
+        if excerpts.len() == 3 { break; }
+    }
+    Ok(excerpts)
+}
+
+async fn handle_recall_traces(State(state): State<AppState>) -> Json<Vec<RecallTrace>> {
+    Json(state.telemetry.latest_traces())
+}
+
+#[derive(Deserialize)]
+struct GraphQuery {
+    #[serde(default = "default_graph_scope")]
+    scope: String,
+    #[serde(default, alias = "workspace_path")]
+    workspace: Option<String>,
+    #[serde(default = "default_graph_limit")]
+    limit: usize,
+    focus: Option<String>,
+}
+
+fn default_graph_scope() -> String {
+    "all".to_string()
+}
+
+fn default_graph_limit() -> usize {
+    400
+}
+
+async fn handle_latest_trace(State(state): State<AppState>) -> Json<Option<RecallTrace>> {
+    Json(state.telemetry.latest_traces().into_iter().next())
+}
+
+async fn handle_graph_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<GraphQuery>,
+) -> std::result::Result<Json<GraphSnapshotResponse>, (StatusCode, String)> {
+    if !matches!(query.scope.as_str(), "all" | "hippocampus" | "neocortex" | "wiki") {
+        return Err((StatusCode::BAD_REQUEST, "invalid graph scope".to_string()));
+    }
+    let mut snapshot = {
+        let graph = state.graph.read().expect("graph read lock poisoned");
+        graph_snapshot(&graph, &query.scope, query.workspace.as_deref(), query.limit, query.focus.as_deref())
+    };
+    snapshot.links = state.store.snapshot_links(&snapshot.nodes).map_err(internal_err)?;
+    Ok(Json(snapshot))
+}
+
+async fn handle_wiki_graph(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<GraphSnapshotResponse>, (StatusCode, String)> {
+    let mut snapshot = {
+        let graph = state.graph.read().expect("graph read lock poisoned");
+        graph_snapshot(&graph, "all", None, 500, None)
+    };
+    snapshot.links = state.store.snapshot_links(&snapshot.nodes).map_err(internal_err)?;
+    Ok(Json(wiki_graph(snapshot)))
+}
+
+async fn handle_event_stream(
+    State(state): State<AppState>,
+) -> Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>> {
+    let (progress, receiver) = state.telemetry.subscribe();
+    let stream = BroadcastStream::new(receiver).map(|event| {
+        event.unwrap_or_else(|_| TelemetryEvent::new("recall_desync", serde_json::json!({})))
+    });
+    let connected = tokio_stream::once(TelemetryEvent::new("connected", serde_json::json!({})));
+    let events = connected.chain(tokio_stream::iter(progress)).chain(stream).map(|event| {
+        let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+        Ok(Event::default().event(event.kind).data(data))
+    });
+    Sse::new(events).keep_alive(axum::response::sse::KeepAlive::default())
+}
+
+#[derive(Deserialize)]
+struct PiRpcRequest {
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    persist: bool,
+    session_id: Option<String>,
+    command: Option<serde_json::Value>,
+}
+
+type PiStdin = Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>;
+static PI_STDIN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, PiStdin>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+struct PiChildGuard {
+    id: String,
+    child: Arc<std::sync::Mutex<tokio::process::Child>>,
+}
+
+impl Drop for PiChildGuard {
+    fn drop(&mut self) {
+        if let Ok(mut processes) = PI_STDIN.lock() {
+            processes.remove(&self.id);
+        }
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+async fn handle_pi_rpc(State(state): State<AppState>, Json(req): Json<PiRpcRequest>) -> std::result::Result<Response, (StatusCode, String)> {
+    if let Some(session_id) = req.session_id {
+        let command = req.command.ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "missing Pi RPC command".to_string())
+        })?;
+        let stdin = PI_STDIN
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Pi registry poisoned".to_string()))?
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "Pi RPC session not found".to_string()))?;
+        let mut line = serde_json::to_string(&command)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        line.push('\n');
+        let mut stdin = stdin.lock().await;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        return Ok(Json(serde_json::json!({"accepted": true})).into_response());
+    }
+
+    let harness_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/pi");
+    let mut command = Command::new("node");
+    state.llm.configure_pi(&mut command);
+    let mut child = command
+        .arg("pio.js")
+        .args(req.args)
+        .env("AMEM_DATA_DIR", crate::config::data_dir())
+        .env("AMEM_DAEMON_URL", format!("http://{}:{}", state.cfg.daemon.host, state.cfg.daemon.port))
+        .env("AMEM_PI_PERSIST_SESSION", if req.persist { "1" } else { "0" })
+        .current_dir(harness_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Pi stdin unavailable".to_string())
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Pi stdout unavailable".to_string())
+    })?;
+    let session_id = ulid::Ulid::new().to_string();
+    PI_STDIN
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Pi registry poisoned".to_string()))?
+        .insert(session_id.clone(), Arc::new(tokio::sync::Mutex::new(stdin)));
+    let guard = PiChildGuard {
+        id: session_id.clone(),
+        child: Arc::new(std::sync::Mutex::new(child)),
+    };
+    let stream = LinesStream::new(BufReader::new(stdout).lines()).map(move |line| {
+        let _keep_alive = &guard;
+        line.map(|mut line| {
+            line.push('\n');
+            Bytes::from(line)
+        })
+    });
+    let process_start = tokio_stream::once(Ok::<Bytes, std::io::Error>(Bytes::from(format!(
+        "{{\"type\":\"process_start\",\"session_id\":\"{session_id}\"}}\n"
+    ))));
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-amem-pi-session", session_id)
+        .body(axum::body::Body::from_stream(process_start.chain(stream)))
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
+pub(crate) async fn reload_graph_async(state: &AppState) -> anyhow::Result<()> {
+    let store = state.store.clone();
+    let index = state.embedder.index().clone();
+    let next_graph = tokio::task::spawn_blocking(move || -> anyhow::Result<NeuronGraph> {
+        let snap = store.load_graph_snapshot(&index)?;
+        Ok(NeuronGraph::from_snapshot(snap))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("graph reload task failed: {e}"))??;
+    *state.graph.write().expect("graph write lock poisoned") = next_graph;
+    Ok(())
+}
+
+async fn handle_remember(
+    State(state): State<AppState>,
+    Json(req): Json<RememberRequest>,
+) -> std::result::Result<Json<RememberResponse>, (StatusCode, String)> {
+    remember(&state, req).map(Json)
+}
+
+pub(crate) fn remember(state: &AppState, req: RememberRequest) -> std::result::Result<RememberResponse, (StatusCode, String)> {
+    remember_with_policy(state, req, false)
+}
+
+pub(crate) fn preference_value(content: &str) -> Option<String> {
+    let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    ((4..=175).contains(&content.chars().count()) && redact(&content) == content
+        && ![" | C:", " | G:", " | W:"].iter().any(|marker| content.contains(marker)))
+        .then_some(content)
+}
+
+pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, only_if_unset: bool) -> std::result::Result<RememberResponse, (StatusCode, String)> {
+    let topic = req.preference_topic.as_deref().map(|key| {
+        PreferenceTopic::from_key(key).ok_or((StatusCode::BAD_REQUEST, "请选择写作、评审、排查、协作或开发环境偏好。".to_string()))
+    }).transpose()?;
+    if let Some(topic) = topic {
+        req.content = preference_value(&req.content)
+            .ok_or((StatusCode::BAD_REQUEST, "请用 4–175 个字说明长期偏好，避免包含凭据或记忆字段标记。".into()))?;
+        req.scope = "global".into();
+        req.domain = "pref".into();
+        req.mem_type = "rule".into();
+        req.ingest_mode = "explicit".into();
+        if req.source_session_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+            req.source_session_id = Some(format!("preference:{}", ulid::Ulid::new()));
+        }
+        req.context = Some(topic.cue().into());
+        req.gotcha = None;
+        req.workspace_path = None;
+        req.importance = 0.75;
+        req.keywords = vec![topic.cue().into()];
+    }
+    let mut kws = req.keywords.clone();
+    if kws.is_empty() {
+        kws = extract_fallback_keywords(&req.content, 5);
+    }
+    let code = build_compact_code(&req.scope, &req.domain, req.importance, &req.mem_type);
+    let line = format_compact_line(
+        &code,
+        &req.content,
+        req.context.as_deref(),
+        req.gotcha.as_deref(),
+        None,
+    );
+
+    let outcome = if let Some(topic) = topic {
+        state.store.write_personal_preference(topic, &MemoryInput {
+            compact_code: &code, compact_line: &line, raw_content: &req.content,
+            scope: &req.scope, workspace_path: None, source_agent: &req.source_agent,
+            source_session_id: req.source_session_id.as_deref(), ingest_mode: &req.ingest_mode,
+            importance: req.importance, keywords: &kws,
+        }, only_if_unset).map_err(internal_err)?
+            .ok_or((StatusCode::CONFLICT, "已有生效偏好，需要用户明确更新。".into()))?
+    } else {
+        state.store.insert_memory_with_cues(
+            &code,
+            &line,
+            &req.content,
+            &req.scope,
+            req.workspace_path.as_deref(),
+            &req.source_agent,
+            req.source_session_id.as_deref(),
+            &req.ingest_mode,
+            req.importance,
+            &kws,
+        ).map_err(internal_err)?
+    };
+
+    if !outcome.deduplicated {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let bg = state.clone();
+            handle.spawn(async move {
+                let _ = reload_graph_async(&bg).await;
+            });
+        } else {
+            let snap = state
+                .store
+                .load_graph_snapshot(state.embedder.index())
+                .map_err(internal_err)?;
+            *state.graph.write().expect("graph write lock poisoned") =
+                NeuronGraph::from_snapshot(snap);
+        }
+    }
+
+    let queued = outcome.pending_cues.len();
+    if queued > 0 && state.embedder.is_configured() {
+        let store = state.store.clone();
+        let graph = state.graph.clone();
+        let embedder = state.embedder.clone();
+        tokio::spawn(async move {
+            let _ = embed_pending_cues(&store, &graph, &embedder, 32).await;
+        });
+    }
+
+    let response = RememberResponse {
+        memory_id: outcome.memory_id,
+        compact_code: code,
+        compact_line: line,
+        deduplicated: outcome.deduplicated,
+        queued_embeddings: queued,
+    };
+    state.telemetry.publish(
+        "memory_ingested",
+        serde_json::json!({
+            "source": "remember",
+            "memory_id": response.memory_id,
+            "deduplicated": response.deduplicated,
+            "queued_embeddings": response.queued_embeddings,
+        }),
+    );
+    Ok(response)
+}
+
+
+#[derive(Deserialize)]
+struct UpdateMemoryRequest {
+    compact_line: Option<String>,
+    scope: Option<String>,
+    status: Option<String>,
+    importance: Option<f32>,
+    edit: Option<MemoryEdit>,
+    undo: Option<MemoryDeletion>,
+}
+
+async fn handle_editable_memory(
+    State(state): State<AppState>, AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.store.editable_memory(&id).map_err(internal_err)?
+        .map(|item| Json(serde_json::json!(item)))
+        .ok_or((StatusCode::NOT_FOUND, "Memory not found".into()))
+}
+
+async fn handle_update_memory(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateMemoryRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let updated = if let Some(edit) = req.edit {
+        if edit.text.trim().is_empty() || edit.text.chars().count() > 4000
+            || [&edit.context, &edit.gotcha].into_iter().flatten().any(|text| text.chars().count() > 400) {
+            return Err((StatusCode::BAD_REQUEST, "Invalid memory text length".into()));
+        }
+        if !state.store.edit_memory_content(&id, edit).map_err(internal_err)? {
+            return Err((StatusCode::CONFLICT, "This memory changed. Reopen it and try again.".into()));
+        }
+        true
+    } else if let Some(undo) = req.undo {
+        if !matches!(undo.previous_status.as_str(), "active" | "compacted" | "consolidated")
+            || !state.store.undo_memory_delete(&id, undo).map_err(internal_err)? {
+            return Err((StatusCode::CONFLICT, "This memory is no longer available to undo.".into()));
+        }
+        true
+    } else {
+        state.store.update_memory(
+            &id,
+            req.compact_line.as_deref(),
+            req.scope.as_deref(),
+            req.status.as_deref(),
+            req.importance,
+        ).map_err(internal_err)?
+    };
+    if !updated {
+        return Err((StatusCode::NOT_FOUND, format!("memory not found: {id}")));
+    }
+    reload_graph_async(&state).await.map_err(internal_err)?;
+    state.telemetry.publish(
+        "memory_updated",
+        serde_json::json!({ "memory_id": id }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "memory_id": id })))
+}
+
+async fn handle_delete_memory(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let Some(undo) = state.store.archive_memory(&id).map_err(internal_err)? else {
+        return Err((StatusCode::NOT_FOUND, format!("memory not found or already archived: {id}")));
+    };
+    reload_graph_async(&state).await.map_err(internal_err)?;
+    state.telemetry.publish(
+        "memory_deleted",
+        serde_json::json!({ "memory_id": id }),
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "memory_id": id, "status": "archived", "undo": undo })))
+}
+
+async fn handle_reinforce(
+    State(state): State<AppState>,
+    Json(req): Json<ReinforceRequest>,
+) -> std::result::Result<Json<ReinforceResponse>, (StatusCode, String)> {
+    let positive = req.signal != "negative";
+    let (updated_edges, new_base_activation) = state
+        .store
+        .apply_hebbian_reinforce(
+            &req.target_type,
+            &req.target_id,
+            positive,
+            &req.source_agent,
+            req.session_id.as_deref(),
+        )
+        .map_err(internal_err)?;
+    reload_graph_async(&state).await.map_err(internal_err)?;
+    state.telemetry.publish(
+        "reinforce",
+        serde_json::json!({
+            "target_type": req.target_type,
+            "target_id": req.target_id,
+            "signal": req.signal,
+            "updated_edges": updated_edges,
+            "new_base_activation": new_base_activation,
+        }),
+    );
+    Ok(Json(ReinforceResponse {
+        ok: true,
+        updated_edges,
+        new_base_activation,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SessionListQuery {
+    workspace_path: Option<String>,
+}
+
+async fn handle_list_sessions(
+    State(state): State<AppState>,
+    Query(q): Query<SessionListQuery>,
+) -> std::result::Result<Json<Vec<SessionSummary>>, (StatusCode, String)> {
+    state
+        .store
+        .list_sessions(q.workspace_path.as_deref(), None, 20)
+        .map(Json)
+        .map_err(internal_err)
+}
+
+async fn handle_peek_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> std::result::Result<Json<SessionDetailResponse>, (StatusCode, String)> {
+    match state.store.get_session_detail(&id).map_err(internal_err)? {
+        Some(detail) => Ok(Json(detail)),
+        None => Err((StatusCode::NOT_FOUND, format!("session not found: {}", id))),
+    }
+}
+
+async fn handle_list_wikis(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Vec<WikiHit>>, (StatusCode, String)> {
+    state
+        .store
+        .list_wiki_pages()
+        .map(Json)
+        .map_err(internal_err)
+}
+
+#[derive(Deserialize)]
+struct WikiReadQuery {
+    section: Option<String>,
+}
+
+async fn handle_read_wiki(
+    State(state): State<AppState>,
+    AxumPath(slug): AxumPath<String>,
+    Query(q): Query<WikiReadQuery>,
+) -> std::result::Result<Json<WikiReadResponse>, (StatusCode, String)> {
+    let clean_slug = slug.trim_start_matches('/').trim_end_matches(".md");
+    let row = state
+        .store
+        .get_wiki_by_slug(clean_slug)
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("wiki not found: {}", clean_slug)))?;
+
+    let full_path = state.cfg.resolved_wiki_dir().join(&row.rel_path);
+    let raw = fs::read_to_string(&full_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let revision = crate::config::sha256_hex(&raw);
+    let content = match q.section.as_deref() {
+        Some(sec) => extract_section(&raw, sec).unwrap_or(raw),
+        None => raw,
+    };
+
+    Ok(Json(WikiReadResponse {
+        slug: row.slug,
+        title: row.title,
+        section: q.section,
+        headings: row.headings,
+        content,
+        revision,
+    }))
+}
+
+async fn handle_sync_wiki(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let updated = sync_wiki_directory(&state.cfg, &state.store, &state.graph).map_err(internal_err)?;
+    state.telemetry.publish("wiki", serde_json::json!({ "updated_pages": updated }));
+    Ok(Json(serde_json::json!({ "updated_pages": updated })))
+}
+
+async fn handle_consolidate(
+    State(state): State<AppState>,
+    Json(req): Json<ConsolidateRequest>,
+) -> std::result::Result<Json<ConsolidateResponse>, (StatusCode, String)> {
+    Ok(Json(execute_consolidation(&state, req, None).await.map_err(internal_err)?))
+}
+
+pub(crate) async fn execute_consolidation(
+    state: &AppState,
+    req: ConsolidateRequest,
+    progress: Option<&(dyn Fn(&crate::wiki::distiller::WikiProgress) + Sync)>,
+) -> Result<ConsolidateResponse> {
+    let result = run_consolidation_with_progress(
+        &state.cfg,
+        &state.store,
+        &state.graph,
+        &state.embedder,
+        &state.llm,
+        req.compact,
+        req.distill,
+        progress,
+    )
+    .await?;
+    state.telemetry.publish(
+        "consolidation",
+        serde_json::json!({"scheduled": false, "result": &result}),
+    );
+    if result.distilled_wikis > 0 {
+        state.telemetry.publish(
+            "wiki_distilled",
+            serde_json::json!({"scheduled": false, "distilled_wikis": result.distilled_wikis}),
+        );
+    }
+    Ok(result)
+}
+
+async fn handle_hook_ingest(
+    State(state): State<AppState>,
+    Json(req): Json<HookIngestRequest>,
+) -> std::result::Result<Json<HookIngestResponse>, (StatusCode, String)> {
+    let payload = omit_context(&req.payload);
+    let relevant = is_valuable_signal(payload);
+    let prompts = state.llm.prompt_source();
+    let should_extract = relevant || (prompts.read().uses_custom_extraction() && !crate::quality::is_noise(payload));
+    let digest = relevant.then(|| {
+        let progress = payload.rsplit_once("\n\nAssistant: ").map(|(_, text)| text)
+            .or_else(|| payload.strip_prefix("Assistant: "))
+            .unwrap_or(payload);
+        redact(progress).chars().take(500).collect::<String>()
+    });
+    let user_prompts = payload.split("\n\nUser: ").last()
+        .map(|text| text.strip_prefix("User: ").unwrap_or(text))
+        .and_then(|text| text.split_once("\n\nAssistant: ").map(|(user, _)| user));
+    let continuation_only = user_prompts.is_some_and(|user| {
+        state.telemetry.is_continuation_turn(&req.agent_product, &req.session_id, user)
+    });
+    let mission = req.mission.as_deref().filter(|text| !text.trim().is_empty())
+        .or_else(|| (!continuation_only && payload.starts_with("User: ")).then_some(user_prompts).flatten())
+        .map(|text| redact(text).chars().take(240).collect::<String>());
+    state
+        .store
+        .upsert_session(
+            &req.session_id,
+            &req.agent_product,
+            req.workspace_path.as_deref(),
+            mission.as_deref(),
+            digest.as_deref(),
+            "active",
+        )
+        .map_err(internal_err)?;
+
+    let mut created = 0;
+    let dedicated = if should_extract && (state.cfg.collector.extraction_llm.is_some()
+        || state.cfg.collector.remote_extraction_ca_file.is_some()) {
+        Some(LlmClient::for_extraction(&state.cfg).map_err(internal_err)?.with_prompts(prompts))
+    } else {
+        None
+    };
+    let extractor = dedicated.as_ref().unwrap_or(&state.llm);
+    if should_extract && extractor.can_extract_sessions() {
+        let mut window = Window::new(req.session_id.clone(), req.agent_product.clone(), req.workspace_path.clone());
+        window.append(vec![payload.to_owned()]);
+        match process(extractor, &state.embedder, &state.store, &window, None).await {
+            Ok(count) => created = count,
+            Err(error) => warn!(agent = %req.agent_product, %error, "hook extraction rejected"),
+        }
+        if created != 0 {
+            reload_graph_async(&state).await.map_err(internal_err)?;
+        }
+    }
+
+    state.telemetry.publish(
+        "memory_ingested",
+        serde_json::json!({
+            "source": "hook",
+            "agent_product": req.agent_product,
+            "session_id": req.session_id,
+            "memories_created": created,
+        }),
+    );
+    state.telemetry.publish(
+        "session_updated",
+        serde_json::json!({
+            "agent_product": req.agent_product,
+            "session_id": req.session_id,
+            "memories_created": created,
+        }),
+    );
+    Ok(Json(HookIngestResponse { accepted: true, memories_created: created }))
+}
+
+fn internal_err(e: anyhow::Error) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}

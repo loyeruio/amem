@@ -1,0 +1,662 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import * as Menu from "@radix-ui/react-dropdown-menu";
+import { ArrowDown, ArrowUpRight, BookOpen, ChevronDown, Crosshair, Folder, History, ListFilter, MoreHorizontal, Network, PanelRight, Plus, Search, Settings2, Sparkles, X } from "../icons.js";
+import { daemonRequest, streamDaemonEvents } from "../api.js";
+import { useT } from "../i18n/index.js";
+import { ConversationText, CopyButton } from "./ChatContent.jsx";
+import MemoryCard from "./MemoryCard.jsx";
+import ContentActions, { ContentNotice } from "./ContentActions.jsx";
+import AnnotationActions from "./AnnotationActions.jsx";
+import SessionWikiActions from "./SessionWikiActions.jsx";
+import TurnNote from "./TurnNote.jsx";
+import { WikiDocument, WikiPages, useWikiLibrary } from "./WikiBrowser.jsx";
+import { cleanText, memoryLabel } from "./memoryText.js";
+import OptionMenu from "./OptionMenu.jsx";
+import SegmentedControl from "./SegmentedControl.jsx";
+import WorkspacePanel, { SidebarToggle, useResizableWidth, useWorkspaceSidebar, WorkspaceScrim } from "./WorkspacePanel.jsx";
+
+const emptyIndex = { agents: [], sessions: [], next_offset: null };
+const emptyMemories = [];
+const harnessNames = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", workbuddy: "WorkBuddy",
+  pi: "Pi Agent", dsh: "DeepSeek Harness", "deepseek-harness": "DeepSeek Harness", antigravity: "Antigravity", doubao: "Doubao",
+  "grok-build": "Grok Build", trae: "TRAE", copilot: "Copilot", cline: "Cline", codebuddy: "CodeBuddy", opencode: "OpenCode" };
+const harnessLabel = (value) => harnessNames[value?.toLowerCase()] ?? value;
+const sessionPath = (id) => "/v1/memory/chain/" + encodeURIComponent(id);
+const projectName = (session) => session.project_label || session.workspace_path?.split(/[\\/]/).filter(Boolean).at(-1);
+const evidenceTarget = (id) => "memory-source-" + id;
+const turnTarget = (turn) => "session-turn-" + turn;
+
+function scrollTranscript(scroll, top) {
+  const distance = Math.abs(scroll.scrollTop - Math.min(top, scroll.scrollHeight - scroll.clientHeight));
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  scroll.scrollTo({ top, behavior: reduceMotion || distance > scroll.clientHeight ? "instant" : "smooth" });
+}
+
+function receivedExcerpt({ line, text }) {
+  if (!text || text === line) return "";
+  const boundary = "\n\n来源摘录\n";
+  const index = text.indexOf(boundary);
+  return index < 0 ? text : text.slice(index + boundary.length);
+}
+
+function SessionTranscript({ session, transcript, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, waiting, indexError, formatTurnTime, onAddNote }) {
+  const { t } = useT();
+  if (!session) return <div className="transcript-empty" role="status">
+    <h1>{t(waiting ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No conversations to display")}</h1>
+    {!waiting && !indexError && <p>{t("Indexed conversations appear here as your harnesses are collected.")}</p>}
+  </div>;
+
+  const turns = transcript ?? [];
+  const remaining = memories.filter((entry) => references.get(entry.id) === evidenceTarget(entry.id));
+  const referenced = new Set(references.values());
+  const roles = { user: "User", assistant: "Assistant", agent_handoff: "Agent handoff", tool: "Tool output", system: "System" };
+  return <div className="transcript-track">
+    {pendingTranscript && <p className="transcript-muted" role="status">{t("Reading original conversation…")}</p>}
+    {turns.length ? <>
+      {from > 0 && <button type="button" className="secondary-button transcript-earlier" onClick={onEarlier}>{t("Show earlier turns")} · {from}</button>}
+      {turns.slice(from).map((turn) => {
+      const id = turnTarget(turn.turn_index);
+      const entry = <ConversationText text={turn.text} />;
+      const date = new Date((turn.timestamp ?? NaN) * 1000);
+      const hasTime = Number.isFinite(date.getTime());
+      const hasActions = onAddNote && ["user", "assistant", "agent_handoff"].includes(turn.role);
+      return <article className="transcript-entry" key={id} id={id} tabIndex={-1}
+        data-role={turn.role} data-referenced={referenced.has(id)} data-highlighted={highlighted === id}
+        onDoubleClick={hasActions ? (event) => {
+          if (event.target.closest("a, button, input, textarea, select, summary, [role='button'], [contenteditable='true']")) return;
+          onAddNote(turn, event.currentTarget, new DOMRect(event.clientX, event.clientY, 0, 0));
+        } : undefined}>
+        <div className="transcript-message">
+          <header className="transcript-role">
+            {turn.role === "assistant" && <span className="transcript-avatar" aria-hidden="true"><Sparkles size={15} /></span>}
+            <span>{t(turn.role === "user" ? "You" : roles[turn.role] ?? "Conversation")}</span>
+            <small>{t("Turn #{0}", [turn.turn_index])}</small>
+          </header>
+          <div className="transcript-body">
+            {turn.role === "tool" ? <details className="transcript-tool"><summary>{t("View tool output")}</summary>{entry}</details> : entry}
+          </div>
+          {(hasTime || hasActions) && <footer className="turn-actions">
+            {hasTime && <time dateTime={date.toISOString()}>{formatTurnTime(turn.timestamp)}</time>}
+            {hasActions && <span className="turn-controls">
+              <CopyButton text={turn.text} label={t("Copy message")} />
+              <span className="action-tooltip turn-note-tooltip">
+                <button type="button" className="icon-button" aria-label={t("Add memory note")} aria-describedby={id + "-note-tip"}
+                  aria-haspopup="dialog" onClick={(event) => onAddNote(turn, event.currentTarget)}><Plus size={15} /></button>
+                <span className="action-tooltip-text" id={id + "-note-tip"} role="tooltip">{t("Add memory note")}</span>
+              </span>
+            </span>}
+          </footer>}
+        </div>
+      </article>;
+    })}</> : !pendingTranscript && <>
+      <div className="transcript-mode"><BookOpen size={14} />{t(session.agent_product === "trae" ? "Local TRAE summary" : "Indexed conversation")}</div>
+      {unavailable && <p className="transcript-muted">{t(session.agent_product === "trae"
+        ? "TRAE saved this summary. The original conversation is available in TRAE."
+        : "The original log is unavailable. Showing the indexed record.")}</p>}
+      {cleanText(session.mission) && <article className="transcript-entry">
+        <header className="transcript-role"><span>{t(session.agent_product === "trae" ? "Task summary" : "Original task")}</span></header>
+        <ConversationText text={cleanText(session.mission)} />
+      </article>}
+      {cleanText(session.rolling_digest) && <article className="transcript-entry">
+        <header className="transcript-role"><span>{t("Recorded progress")}</span></header>
+        <ConversationText text={cleanText(session.rolling_digest)} />
+      </article>}
+      {!session.mission && !session.rolling_digest && !remaining.length && <p className="transcript-muted">{t("No conversation content has been indexed yet.")}</p>}
+    </>}
+    {!pendingTranscript && !!remaining.length && <details className="transcript-evidence" open={!turns.length}>
+      <summary>{t("Indexed evidence")}</summary>
+      {remaining.map((memory) => {
+        const id = evidenceTarget(memory.id);
+        const quote = cleanText(quotes[memory.id] ?? memory.source_evidence);
+        return <article className="transcript-entry transcript-quote" id={id} key={id} tabIndex={-1}
+          data-referenced="true" data-highlighted={highlighted === id}>
+          <header className="transcript-role"><span>{t(quote ? "Source excerpt" : "Indexed memory")}</span></header>
+          <blockquote><ConversationText text={quote} verbatim /></blockquote>
+        </article>;
+      })}
+    </details>}
+    {waiting && <p className="transcript-muted" role="status">{t("Loading conversations…")}</p>}
+  </div>;
+}
+
+export default function HubChat({ active, hub, personal, tokenRevision, onOpenGraph, onOpenSettings, onAskAboutSession, sourceFocus }) {
+  const { t, language, setLanguage } = useT();
+  const sidebar = useWorkspaceSidebar();
+  const left = useResizableWidth("amem-left-pane-w", 256, 210, 400);
+  const right = useResizableWidth("amem-right-pane-w", 348, 290, 520);
+  const [rightOpen, setRightOpen] = useState(!sidebar.narrow);
+  const [filter, setFilter] = useState("active");
+  const [harness, setHarness] = useState("");
+  const [query, setQuery] = useState("");
+  const [indexedOnly, setIndexedOnly] = useState(false);
+  const [overview, setOverview] = useState(emptyIndex);
+  const [loading, setLoading] = useState(true);
+  const [indexError, setIndexError] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [selectedId, setSelectedId] = useState(null);
+  const [externalSessionId, setExternalSessionId] = useState(null);
+  const [chain, setChain] = useState(null);
+  const [raw, setRaw] = useState(null);
+  const [visibleTurns, setVisibleTurns] = useState(44);
+  const [pendingJump, setPendingJump] = useState(null);
+  const [quotes, setQuotes] = useState({});
+  const quoteLookups = useRef(new Set());
+  const [chainFailed, setChainFailed] = useState(false);
+  const [pageFailure, setPageFailure] = useState(null);
+  const [highlighted, setHighlighted] = useState(null);
+  const [awayFromLatest, setAwayFromLatest] = useState(false);
+  const [machines, setMachines] = useState({});
+  const [wikiReader, setWikiReader] = useState(null);
+  const [contentChange, setContentChange] = useState(null);
+  const [annotationOpen, setAnnotationOpen] = useState(null);
+  const [noteTarget, setNoteTarget] = useState(null);
+  const noteDrafts = useRef(new Map());
+  const actionTrigger = useRef(null);
+  const annotationToSettings = useRef(false);
+  const transcriptView = useRef(null);
+  const annotationList = useRef(null);
+  const annotationTail = useRef(null);
+  const detailToggle = useRef(null);
+  const positionedTranscript = useRef(null);
+  const earlierAnchor = useRef(null);
+  const requestedSource = useRef(null);
+  const previousNarrow = useRef(sidebar.narrow);
+  const timeFormat = useMemo(() => new Intl.DateTimeFormat(language, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  }), [language]);
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    let refresh;
+    let reconnect;
+    const connect = () => streamDaemonEvents({ signal: controller.signal, onEvent: ({ kind }) => {
+      if (!["session_updated", "memory_updated", "memory_deleted", "wiki_updated", "wiki_deleted"].includes(kind) || refresh) return;
+      refresh = setTimeout(() => {
+        refresh = undefined;
+        setRevision((value) => value + 1);
+      }, 500);
+    } }).catch(() => {}).finally(() => {
+      if (!controller.signal.aborted) reconnect = setTimeout(connect, 3000);
+    });
+    connect();
+    return () => { controller.abort(); clearTimeout(refresh); clearTimeout(reconnect); };
+  }, [active, tokenRevision]);
+
+  const indexParams = new URLSearchParams({ q: query.trim() });
+  if (harness) indexParams.set("agent", harness);
+  const indexKey = indexParams.toString();
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    setLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const result = await daemonRequest("/v1/memory/chain?" + indexKey, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setOverview(result);
+        setIndexError(false);
+      } catch {
+        if (!controller.signal.aborted) setIndexError(true);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, 125);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [active, indexKey, revision, tokenRevision]);
+
+  useEffect(() => {
+    if (!hub || !active) return;
+    const controller = new AbortController();
+    daemonRequest("/v1/machines", { signal: controller.signal }).then((result) => {
+      if (!controller.signal.aborted) setMachines(Object.fromEntries(result.map((entry) => [entry.machine_id, entry.name])));
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [hub, active, tokenRevision]);
+
+  const listed = useMemo(() => (overview.sessions ?? []).filter((session) => !indexedOnly || session.memory_count > 0),
+    [indexedOnly, overview.sessions]);
+  const selected = listed.find((entry) => entry.session_id === selectedId)
+    ?? listed.find((entry) => cleanText(entry.mission) || cleanText(entry.rolling_digest) || entry.memory_count > 0)
+    ?? listed[0];
+  const sessionId = externalSessionId ?? selected?.session_id;
+  const projectWiki = wikiReader?.scope === "project";
+  const wikiQuery = projectWiki ? { slug: wikiReader.anchor }
+    : wikiReader ? { session_id: wikiReader.anchor } : filter === "wiki" && sessionId ? { session_id: sessionId } : null;
+  const wikiLibrary = useWikiLibrary(active ? wikiQuery : null, revision, tokenRevision);
+  const currentChain = chain?.session?.session_id === sessionId ? chain : null;
+  const morePages = currentChain?.next_offset != null;
+  const pageFailed = currentChain != null && pageFailure === currentChain;
+  const selectedSession = currentChain?.session ?? (selected?.session_id === sessionId ? selected : null);
+  const memories = currentChain?.memories ?? emptyMemories;
+  const annotations = useMemo(() => memories.filter((memory) => filter === "all" ||
+    (!memory.replaced_by && !["compacted", "archived"].includes(memory.status))),
+  [memories, filter]);
+  const transcript = raw && raw.id === sessionId ? raw.turns : null;
+  const transcriptAvailable = currentChain?.transcript_available === true;
+  const from = Math.max(0, (transcript?.length ?? 0) - visibleTurns);
+  const pendingTranscript = transcriptAvailable && raw?.id !== sessionId;
+
+  useEffect(() => {
+    if (!selectedId && sessionId) setSelectedId(sessionId);
+  }, [selectedId, sessionId]);
+
+  useEffect(() => {
+    if (previousNarrow.current === sidebar.narrow) return;
+    previousNarrow.current = sidebar.narrow;
+    setRightOpen(!sidebar.narrow);
+  }, [sidebar.narrow]);
+
+  useEffect(() => {
+    if (!active || !sessionId) return;
+    const controller = new AbortController();
+    setChainFailed(false);
+    daemonRequest(sessionPath(sessionId), { signal: controller.signal }).then((result) => {
+      if (!controller.signal.aborted) setChain({ ...result, revision });
+    }).catch(() => { if (!controller.signal.aborted) setChainFailed(true); });
+    return () => controller.abort();
+  }, [sessionId, active, tokenRevision, revision]);
+
+  useLayoutEffect(() => {
+    if (annotationList.current) annotationList.current.scrollTop = 0;
+  }, [sessionId, filter]);
+
+  useEffect(() => {
+    const root = annotationList.current;
+    const tail = annotationTail.current;
+    if (!active || !rightOpen || wikiReader || filter === "wiki" || !root || !tail || !morePages || pageFailed || currentChain.revision !== revision) return;
+    const controller = new AbortController();
+    const observer = new IntersectionObserver(async ([entry]) => {
+      if (!entry.isIntersecting || controller.signal.aborted) return;
+      observer.disconnect();
+      try {
+        const result = await daemonRequest(`${sessionPath(sessionId)}?offset=${currentChain.next_offset}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setChain((previous) => {
+          if (previous !== currentChain) return previous;
+          const merged = new Map(previous.memories.map((memory) => [memory.id, memory]));
+          for (const memory of result.memories) merged.set(memory.id, memory);
+          return { ...result, revision, memories: [...merged.values()] };
+        });
+      } catch {
+        if (!controller.signal.aborted) setPageFailure(currentChain);
+      }
+    }, { root, rootMargin: "0px 0px 100px 0px" });
+    observer.observe(tail);
+    return () => { observer.disconnect(); controller.abort(); };
+  }, [active, rightOpen, wikiReader, filter, sessionId, currentChain, morePages, pageFailed, revision]);
+
+  useEffect(() => {
+    if (!active || hub || !sessionId || !transcriptAvailable) return;
+    const controller = new AbortController();
+    // Optional Edge transcript provider. Older installations still render their indexed record.
+    daemonRequest("/v1/sessions/" + encodeURIComponent(sessionId) + "/transcript", { signal: controller.signal })
+      .then((result) => {
+        const turns = Array.isArray(result) ? result : result?.turns;
+        if (!controller.signal.aborted && Array.isArray(turns)) {
+          setRaw({ id: sessionId, turns: turns.filter((turn) => Number.isInteger(turn.turn_index) && typeof turn.text === "string") });
+        }
+      }).catch(() => { if (!controller.signal.aborted) setRaw({ id: sessionId, turns: [] }); });
+    return () => controller.abort();
+  }, [hub, active, sessionId, tokenRevision, transcriptAvailable]);
+
+  useEffect(() => {
+    if (!active || !sessionId || !memories.length || wikiReader || (transcriptAvailable && filter === "wiki")) return;
+    const controller = new AbortController();
+    const pending = memories.filter((memory) => !memory.source_evidence && !quoteLookups.current.has(memory.id) &&
+      /^(?:history-[a-f\d]{64}|[0-7][0-9A-HJKMNP-TV-Z]{25})$/iu.test(memory.id));
+    async function collect() {
+      for (let i = 0; i < pending.length && !controller.signal.aborted; i += 4) {
+        const results = {};
+        const fetched = [];
+        await Promise.all(pending.slice(i, i + 4).map(async ({ id }) => {
+          try {
+            const quote = receivedExcerpt(await daemonRequest("/v1/memory/history/" + encodeURIComponent(id), { signal: controller.signal }));
+            fetched.push(id);
+            if (quote) results[id] = quote;
+          } catch {}
+        }));
+        if (controller.signal.aborted) return;
+        for (const id of fetched) quoteLookups.current.add(id);
+        if (Object.keys(results).length) setQuotes((previous) => ({ ...previous, ...results }));
+      }
+    }
+    collect();
+    return () => controller.abort();
+  }, [active, sessionId, memories, tokenRevision, wikiReader, transcriptAvailable, filter]);
+
+  const references = useMemo(() => {
+    const turns = transcript ?? [];
+    return new Map(memories.map((memory) => {
+      const quote = cleanText(quotes[memory.id] ?? memory.source_evidence);
+      const matches = quote ? turns.filter((entry) => entry.text.includes(quote)) : [];
+      const turn = matches.find((entry) => entry.turn_index === memory.source_turn_index)?.turn_index
+        ?? (matches.length === 1 ? matches[0].turn_index : undefined);
+      return [memory.id, turn === undefined ? (quote ? evidenceTarget(memory.id) : null) : turnTarget(turn)];
+    }));
+  }, [memories, quotes, transcript]);
+
+  useLayoutEffect(() => {
+    positionedTranscript.current = null;
+    earlierAnchor.current = null;
+    setHighlighted(null);
+    setVisibleTurns(44);
+    setPendingJump(null);
+    setAwayFromLatest(false);
+  }, [sessionId]);
+
+  useLayoutEffect(() => {
+    const scroll = transcriptView.current;
+    if (!active || wikiReader || !transcript?.length || !scroll) return;
+    if (earlierAnchor.current) {
+      const { height, top } = earlierAnchor.current;
+      scroll.scrollTop = top + scroll.scrollHeight - height;
+      earlierAnchor.current = null;
+    } else if (positionedTranscript.current !== sessionId) {
+      scroll.scrollTop = scroll.scrollHeight;
+      positionedTranscript.current = sessionId;
+    }
+  }, [active, transcript, sessionId, from, wikiReader]);
+
+  function revealSource(target) {
+    if (!target) return;
+    const element = document.getElementById(target);
+    if (!element) {
+      const index = transcript?.findIndex((turn) => turnTarget(turn.turn_index) === target) ?? -1;
+      if (index >= 0 && index < from) {
+        setVisibleTurns(transcript.length - index + 12);
+        setPendingJump(target);
+      }
+      return;
+    }
+    const excerpt = element.closest(".transcript-evidence");
+    if (excerpt) excerpt.open = true;
+    const scroll = transcriptView.current;
+    if (!scroll) return;
+    const top = element.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
+    scrollTranscript(scroll, top - Math.min(scroll.clientHeight * 0.16, 72));
+    setHighlighted(target);
+    requestAnimationFrame(() => element.focus({ preventScroll: true }));
+    if (sidebar.narrow) {
+      setRightOpen(false);
+    }
+  }
+  useLayoutEffect(() => {
+    if (pendingJump && document.getElementById(pendingJump)) {
+      revealSource(pendingJump);
+      setPendingJump(null);
+    }
+  }, [pendingJump, from]);
+
+  function backToLatest() {
+    const scroll = transcriptView.current;
+    const excerpt = scroll.querySelector(".transcript-evidence");
+    if (excerpt && transcript?.length) excerpt.open = false;
+    setHighlighted(null);
+    scrollTranscript(scroll, scroll.scrollHeight);
+  }
+
+  const titleFor = (session) => cleanText(session.native_title) || memoryLabel(cleanText(session.mission) || cleanText(session.rolling_digest) ||
+    cleanText(session.latest_memory) || projectName(session) || t("{0} conversation", [harnessLabel(session.agent_product) || "AMEM"]));
+  const fmt = (timestamp) => timestamp ? timeFormat.format(timestamp * 1000) : "";
+  const machineName = (session) => session.origin_machine_id
+    ? machines[session.origin_machine_id] ?? session.origin_machine_id.slice(0, 12)
+    : hub ? "Hub" : t("Local");
+  const projects = Map.groupBy(listed, (session) => projectName(session) || t("Unassigned"));
+  const harnesses = (overview.agents ?? []).filter(({ agent }) => !personal || agent.trim().toLowerCase() !== "mcp");
+  const harnessOptions = [{ value: "", label: t("All Harnesses") }, ...harnesses.map(({ agent, session_count }) => ({
+    value: agent, label: harnessLabel(agent), meta: session_count,
+  }))];
+  if (harness && !harnessOptions.some((option) => option.value === harness)) harnessOptions.push({ value: harness, label: harnessLabel(harness) });
+
+  const selectSession = (id, outsideList = false) => {
+    setSelectedId(id);
+    setExternalSessionId(outsideList ? id : null);
+    setWikiReader(null);
+    setFilter("active");
+    sidebar.closeOverlay();
+  };
+  const openWiki = (slug, scope = "session") => {
+    requestedSource.current = null;
+    setWikiReader({ scope, anchor: scope === "project" ? slug : sessionId, slug });
+    if (scope === "session") setFilter("wiki");
+    sidebar.closeOverlay();
+    setRightOpen(!sidebar.narrow);
+  };
+  const openWikiSource = (source) => {
+    selectSession(source.session_id, true);
+    setFilter("wiki");
+    if (source.turn_index != null) requestedSource.current = { sessionId: source.session_id, turnIndex: source.turn_index };
+  };
+  const onContentChange = (change) => {
+    setContentChange(change);
+    setRevision((value) => value + 1);
+    if (change.kind === "wiki" && change.deleting && wikiReader?.slug === change.id) {
+      const next = wikiLibrary?.data?.pages.find((page) => page.slug !== change.id)?.slug;
+      setWikiReader(next ? { ...wikiReader, slug: next, anchor: projectWiki ? next : wikiReader.anchor } : null);
+    }
+  };
+  useEffect(() => {
+    if (!sourceFocus) return;
+    requestedSource.current = null;
+    if (sourceFocus.wikiSlug) {
+      openWiki(sourceFocus.wikiSlug, "project");
+      return;
+    }
+    if (!sourceFocus.sessionId) return;
+    requestedSource.current = sourceFocus;
+    if (sourceFocus.sessionId !== sessionId || wikiReader) selectSession(sourceFocus.sessionId, true);
+  }, [sourceFocus]);
+  useEffect(() => {
+    const source = requestedSource.current;
+    if (!active || wikiReader || !source || source.sessionId !== sessionId || (Number.isInteger(source.turnIndex) && pendingTranscript)) return;
+    const target = transcript?.some((turn) => turn.turn_index === source.turnIndex)
+      ? turnTarget(source.turnIndex) : references.get(source.memoryId);
+    if (!target) return;
+    requestedSource.current = null;
+    revealSource(target);
+  }, [active, references, transcript, sessionId, sourceFocus, pendingTranscript, wikiReader]);
+
+  const status = { compacted: "Compacted", consolidated: "In Wiki", archived: "Archived" };
+  const overlay = sidebar.narrow && (sidebar.open || rightOpen);
+
+  async function loadMoreSessions() {
+    const params = new URLSearchParams(indexKey);
+    params.set("offset", overview.next_offset);
+    try {
+      const result = await daemonRequest("/v1/memory/chain?" + params);
+      setOverview((previous) => ({ ...result, sessions: [...new Map([...previous.sessions, ...result.sessions].map((entry) => [entry.session_id, entry])).values()] }));
+    } catch { setIndexError(true); }
+  }
+
+  return <section className="pi-workbench memory-desk transcript-desk" data-sidebar={sidebar.open} data-personal={personal}
+    data-tools={rightOpen} data-resizing={left.resizing === true || right.resizing === true ? "true" : undefined}
+    data-snap={left.resizing === "snap" || right.resizing === "snap" ? "true" : undefined}
+    style={{ "--sidebar-width": left.width + "px", "--tools-width": right.width + "px" }}>
+    <WorkspacePanel id="memory-sessions" side="left" open={sidebar.open} modal={sidebar.narrow} resize={left}
+      singleToggle={personal} onOpenChange={personal ? sidebar.setOpen : undefined}
+      label={t("Conversation sidebar")} className="pi-sidebar" triggerRef={sidebar.triggerRef} onClose={sidebar.close}
+      title={<div className="sidebar-brand"><strong>Amem</strong><small>{t(hub ? "Hub workspace" : "Local workspace")}</small></div>}>
+      <label className="session-search"><Search size={16} /><input aria-label={t("Search conversations")} placeholder={t("Search conversations")} value={query} onChange={(event) => { setExternalSessionId(null); setQuery(event.target.value); }} /></label>
+      <div className="session-filters">
+        <OptionMenu label={t("Filter harnesses")} className="agent-filter" value={harness} options={harnessOptions} onChange={(next) => { setExternalSessionId(null); setHarness(next); }} />
+        <button type="button" className="icon-button indexed-filter" aria-label={t("With memories only")} title={t("With memories only")}
+          aria-pressed={indexedOnly} onClick={() => setIndexedOnly((value) => !value)}><ListFilter size={17} /></button>
+      </div>
+      <div className="sidebar-title transcript-sidebar-title"><h2>{t("Projects")}</h2>
+        <button type="button" className="icon-button" title={t("Refresh conversations")} aria-label={t("Refresh conversations")} onClick={() => setRevision((value) => value + 1)}><History size={15} /></button>
+      </div>
+      <div className="session-list desk-sessions">
+        {[...projects].map(([project, entries]) => <details className="project-group" key={project} open>
+          <summary><Folder size={15} /><span>{project}</span><ChevronDown size={13} /></summary>
+          <div>{entries.map((session) => <button className="session-item" key={session.session_id} title={titleFor(session)}
+            aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
+            <span className="session-item-title">{titleFor(session)}</span>
+            <small className="session-item-meta"><span className="agent-badge" data-agent={session.agent_product}>{harnessLabel(session.agent_product)}</span>
+              <span className="session-machine">{machineName(session)}</span><time>{fmt(session.last_active_at)}</time></small>
+          </button>)}</div>
+        </details>)}
+        {!listed.length && <p className="panel-empty">{t(loading ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No matching conversations")}</p>}
+        {overview.next_offset != null && <button type="button" className="text-button" onClick={loadMoreSessions}>{t("Load earlier conversations")}</button>}
+      </div>
+      {(!personal || (indexError && onOpenSettings)) && <div className="sidebar-footer transcript-footer">
+        {indexError && onOpenSettings && <button type="button" className="text-button" onClick={onOpenSettings}><Settings2 size={15} />{t("Connection settings")}</button>}
+        {!personal && <button type="button" className="locale-toggle" aria-label={t("Switch interface language")} onClick={() => setLanguage(language === "en" ? "zh-CN" : "en")}>
+          <span data-current={language === "en"}>EN</span><span aria-hidden="true">/</span><span data-current={language === "zh-CN"}>中文</span>
+        </button>}
+      </div>}
+    </WorkspacePanel>
+    <WorkspaceScrim visible={overlay} onClick={() => {
+      if (sidebar.open) sidebar.close(); else setRightOpen(false);
+      requestAnimationFrame(() => (sidebar.open ? sidebar.triggerRef : detailToggle).current?.focus());
+    }} />
+    <div className="pi-conversation transcript-main" inert={overlay}>
+      <header className="conversation-header transcript-top">
+        <div className="conversation-title"><SidebarToggle id="memory-sessions" open={sidebar.open} triggerRef={sidebar.triggerRef}
+          onClick={() => { if (sidebar.narrow) setRightOpen(false); sidebar.toggle(); }} />
+          <div className="transcript-title">
+            <strong>{wikiReader ? wikiLibrary?.data?.project || t("In Wiki") : selectedSession ? titleFor(selectedSession) : t("Conversations")}</strong>
+            {wikiReader ? <small className="transcript-meta">{wikiLibrary?.data?.project && t("In Wiki")}</small>
+              : selectedSession && <small className="transcript-meta">{[harnessLabel(selectedSession.agent_product), projectName(selectedSession), fmt(selectedSession.last_active_at)].filter(Boolean).map((part, index) => <span key={index}>{part}</span>)}</small>}
+          </div>
+        </div>
+        <div className="conversation-header-actions">
+          {wikiReader && <button type="button" className="text-button" onClick={() => setWikiReader(null)}>{t("Back to conversation")}</button>}
+          {!wikiReader && personal && selectedSession && <Menu.Root modal={false}>
+            <Menu.Trigger asChild>
+              <button ref={actionTrigger} type="button" className="icon-button conversation-actions-trigger"
+                aria-label={t("Conversation actions")} title={t("Conversation actions")}><MoreHorizontal size={22} weight="bold" /></button>
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Content className="option-list conversation-actions-menu" align="end" sideOffset={6}
+                onCloseAutoFocus={(event) => { if (annotationOpen) event.preventDefault(); }}>
+                <Menu.Item className="option-item" onSelect={() => { annotationToSettings.current = false; setAnnotationOpen("annotations"); }}>
+                  <Sparkles size={15} />{t("Annotate this conversation")}
+                </Menu.Item>
+                <Menu.Item className="option-item" onSelect={() => { annotationToSettings.current = false; setAnnotationOpen("wiki"); }}>
+                  <BookOpen size={15} />{t("Organize this conversation’s Wiki")}
+                </Menu.Item>
+              </Menu.Content>
+            </Menu.Portal>
+          </Menu.Root>}
+          <button type="button" className="tool-toggle" ref={detailToggle} aria-label={t(wikiReader ? "In Wiki" : "Conversation details")} aria-controls="desk-detail" aria-expanded={rightOpen}
+            onClick={() => { sidebar.closeOverlay(); setRightOpen(!rightOpen); }}><PanelRight size={18} /></button>
+        </div>
+      </header>
+      {wikiReader && <WikiDocument key={wikiReader.slug} slug={wikiReader.slug} revision={revision} tokenRevision={tokenRevision}
+        onOpenSource={openWikiSource} onContentChange={onContentChange} harnessLabel={harnessLabel} />}
+      {!wikiReader && highlighted && <div className="transcript-location">
+        <span role="status"><Crosshair size={16} />{highlighted.startsWith("session-turn-")
+          ? t("Viewing turn #{0}", [highlighted.slice("session-turn-".length)]) : t("Viewing saved excerpt")}</span>
+        <button className="text-button" type="button" onClick={backToLatest}>{t("Back to latest")}<ArrowDown size={14} /></button>
+      </div>}
+      <div className="transcript-scroll" hidden={!!wikiReader} ref={transcriptView} onScroll={(event) => {
+        const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+        setAwayFromLatest(scrollHeight - scrollTop - clientHeight > 150);
+      }}>
+        <SessionTranscript key={sessionId} session={selectedSession} transcript={transcript} from={from} onEarlier={() => {
+          const scroll = transcriptView.current;
+          earlierAnchor.current = { height: scroll.scrollHeight, top: scroll.scrollTop };
+          setVisibleTurns((count) => count + 44);
+        }}
+          pendingTranscript={pendingTranscript} unavailable={personal && !pendingTranscript && !transcript?.length} memories={memories} quotes={quotes}
+          references={references} highlighted={highlighted} waiting={selected ? !currentChain && !chainFailed : loading} indexError={indexError}
+          formatTurnTime={fmt}
+          onAddNote={personal && selectedSession ? (turn, trigger, anchor = trigger.getBoundingClientRect()) => {
+            setNoteTarget((current) => current?.sessionId === sessionId && current.turn.turn_index === turn.turn_index
+              ? current
+              : { turn, trigger, anchor, sessionId, title: titleFor(selectedSession), project: projectName(selectedSession) });
+          } : undefined} />
+      </div>
+      {!wikiReader && awayFromLatest && !highlighted && !!transcript?.length && <button type="button" className="transcript-latest secondary-button" onClick={backToLatest}><ArrowDown size={14} />{t("Back to latest")}</button>}
+    </div>
+    <WorkspacePanel id="desk-detail" side="right" open={rightOpen} modal={sidebar.narrow} resize={right}
+      singleToggle={personal} onOpenChange={personal ? setRightOpen : undefined}
+      label={t(wikiReader ? "In Wiki" : "Conversation details")} className="transcript-panel" triggerRef={detailToggle} onClose={() => setRightOpen(false)}
+      title={<h2 className="memory-notes-title"><BookOpen size={15} />{t(wikiReader ? "In Wiki" : "Memory notes")}</h2>}>
+      {contentChange && <ContentNotice key={`${contentChange.id}:${contentChange.deleting}`} change={contentChange} onRestore={onContentChange} onDismiss={() => setContentChange(null)} />}
+      <div className="annotations-pane">
+        {!wikiReader && (
+          <div className="annotation-controls">
+            <SegmentedControl label={t("Filter memories")} value={filter} items={[
+              { value: "active", label: t("Active") }, { value: "wiki", label: t("In Wiki") }, { value: "all", label: t("All") },
+            ]} onChange={setFilter} />
+          </div>
+        )}
+        {wikiReader || filter === "wiki" ? <WikiPages library={wikiLibrary} selected={wikiReader?.slug} onSelect={(slug) => {
+          if (wikiReader) {
+            setWikiReader({ ...wikiReader, slug });
+            if (sidebar.narrow) setRightOpen(false);
+          } else openWiki(slug);
+        }} /> : <>
+          <div className="annotation-list" ref={annotationList}>
+            {annotations.map((memory) => {
+              const target = references.get(memory.id);
+              const turn = target?.startsWith("session-turn-") ? target.slice("session-turn-".length) : null;
+              return <article className="annotation-item" key={memory.id} data-highlighted={!!target && highlighted === target}>
+                <header><time>{fmt(memory.created_at)}</time>
+                  {memory.replaced_by ? <small>{t("Superseded")}</small> : status[memory.status] && <small>{t(status[memory.status])}</small>}
+                  {target && <button className="origin-link" type="button" aria-current={highlighted === target ? "location" : undefined}
+                    title={t(turn !== null ? "Jump to the original message" : "Open the saved evidence excerpt")}
+                    onClick={() => revealSource(target)}>{turn !== null ? t("Go to turn #{0}", [turn]) : t("View excerpt")}<ArrowUpRight size={13} /></button>}
+                  <ContentActions kind="memory" id={memory.id} title={memoryLabel(memory.line)} onChange={onContentChange} />
+                </header>
+                <MemoryCard id={memory.id} value={memory.line} compact noteText={memory.note_text}
+                  sourceText={cleanText(quotes[memory.id] ?? memory.source_evidence)} />
+                <footer>
+                  {memory.wiki_slug && <button type="button" className="text-button" onClick={() => openWiki(memory.wiki_slug)}><BookOpen size={14} />{t("Open Wiki")}</button>}
+                  {memory.replacement_session && <button type="button" className="text-button" onClick={() => {
+                    requestedSource.current = { sessionId: memory.replacement_session, memoryId: memory.replaced_by };
+                    selectSession(memory.replacement_session, true);
+                  }}>{t("View replacement")}</button>}
+                  <button type="button" className="icon-button" aria-label={t("Show in graph")} title={t("Show in graph")} onClick={() => onOpenGraph({ nodeId: "memory:" + memory.id })}><Network size={15} /></button>
+                </footer>
+              </article>;
+            })}
+            {!annotations.length && !pageFailed && <p className="panel-empty" role="status">{t(chainFailed ? "Memory notes are temporarily unavailable" : morePages || (sessionId && !currentChain) ? "Loading memory notes…" : "No memory notes in this view")}</p>}
+            {morePages && <div ref={annotationTail} className="annotation-page-tail" aria-hidden="true" />}
+            {pageFailed && <div className="annotation-page-error"><button type="button" className="text-button" onClick={() => setPageFailure(null)}>{t("Retry loading notes")}</button></div>}
+          </div>
+          {selectedSession && onAskAboutSession && <button type="button" className="ask-about-session text-button" onClick={() => onAskAboutSession({ id: sessionId, title: titleFor(selectedSession) })}><ArrowUpRight size={15} />{t("Ask about this conversation")}</button>}
+        </>}
+      </div>
+    </WorkspacePanel>
+    {active && noteTarget && <TurnNote key={noteTarget.sessionId + ":" + noteTarget.turn.turn_index}
+      target={noteTarget} drafts={noteDrafts} onClose={() => setNoteTarget((current) => current === noteTarget ? null : current)} onSaved={() => {
+        setRevision((value) => value + 1);
+        if (sessionId === noteTarget.sessionId) {
+          setFilter("active");
+          setWikiReader(null);
+          setRightOpen(true);
+        }
+      }} />}
+    {personal && annotationOpen && selectedSession && <Dialog.Root open onOpenChange={(open) => { if (!open) setAnnotationOpen(null); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="modal-backdrop" />
+        <Dialog.Content className="settings-modal settings-dialog session-annotation-dialog" onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (!annotationToSettings.current) actionTrigger.current?.focus();
+        }}>
+          <header>
+            <div><Dialog.Title>{t(annotationOpen === "wiki" ? "Organize this conversation’s Wiki" : "Annotate this conversation")}</Dialog.Title>
+              <Dialog.Description>{titleFor(selectedSession)}</Dialog.Description></div>
+            <Dialog.Close className="icon-button" aria-label={t("Close")}><X size={17} /></Dialog.Close>
+          </header>
+          {annotationOpen === "wiki" ? <SessionWikiActions key={sessionId} sessionId={sessionId}
+            onOpenWiki={(slug) => { setAnnotationOpen(null); openWiki(slug); }} onOpenModels={() => {
+              annotationToSettings.current = true;
+              setAnnotationOpen(null);
+              onOpenSettings?.("models");
+            }} /> : <AnnotationActions key={sessionId} sessionId={sessionId} available={transcriptAvailable} review
+            onDismiss={() => setAnnotationOpen(null)} onOpenModels={() => {
+              annotationToSettings.current = true;
+              setAnnotationOpen(null);
+              onOpenSettings?.("models");
+            }} />}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>}
+  </section>;
+}

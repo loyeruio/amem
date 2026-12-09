@@ -1,0 +1,37 @@
+# Credentials and live data
+config.yaml
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.db*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+daemon.token
+personal-settings.json
+hub-data/
+collector-queue/
+collector-live-queue/
+annotation-checkpoints/
+.amem/
+.amem-personal/
+/harness/pi/agent/
+
+# Build and release output
+target/
+node_modules/
+dist/
+/dist-release/
+/npm/vendor/
+*.zip
+*.tar.gz
+*.tgz
+*.exe
+__pycache__/
+
+# Local workbench setup and source indexes
+/.gitnexus/
+/docs/LOCAL_PREVIEW_WINDOWS.md

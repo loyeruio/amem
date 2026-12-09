@@ -1,0 +1,76 @@
+# 用户本机文件存放目录（Wiki Markdown、本地附件等只留用户本机，不上传到远程服务器）
+# storage:
+#   local_vault_dir: "~/Documents/amem-vault"  # Windows: "D:/MyVault/amem"
+
+daemon:
+  host: "127.0.0.1"
+  port: 47319
+  compact_interval_secs: 1800
+  distill_interval_secs: 7200
+
+collector:
+  enabled: true
+  idle_flush_secs: 90
+  # 默认使用本机回环模型提炼会话。省略 extraction_llm 时沿用 llm 配置。
+  # extraction_llm:
+  #   enabled: true
+  #   base_url: "http://127.0.0.1:11434/v1"
+  #   model: "your-local-model"
+  #   timeout_ms: 120000
+  # 使用公司 HTTPS 接口提炼时，设置独立的 extraction_llm 和公司 CA 文件。
+  # remote_extraction_ca_file: "D:/amem/model-ca.crt"
+  sources:
+    - adapter: "codex"
+      path: "~/.codex/sessions"
+    - adapter: "claude-code"
+      path: "~/.claude/projects"
+    - adapter: "dsh"
+      path: "~/.dsh/history"
+    - adapter: "grok-build"
+      path: "~/.grok/agent-host-daemon/projects"
+
+embedding:
+  enabled: false
+  model: "Qwen/Qwen3-VL-Embedding-8B"
+  base_url: "https://api.siliconflow.cn/v1"
+  api_key: ""
+  api_key_env: "AMEM_EMBEDDING_API_KEY"
+  dimensions: 4096
+  # Set true when the provider accepts a dimensions parameter to choose the output size.
+  request_dimensions: false
+  batch_size: 128
+  timeout_ms: 2000
+  synonym_threshold: 0.86
+
+reranker:
+  enabled: false
+  model: "Qwen/Qwen3-VL-Reranker-8B"
+  base_url: "https://api.siliconflow.cn/v1"
+  api_key: ""
+  api_key_env: "AMEM_RERANKER_API_KEY"
+  timeout_ms: 500
+  candidate_multiplier: 3
+  rerank_weight: 0.7
+  coarse_weight: 0.3
+
+llm:
+  enabled: false
+  model: "your-chat-model"
+  base_url: "https://api.example.com/v1"
+  api_key: ""
+  api_key_env: "AMEM_LLM_API_KEY"
+  max_tokens: 8000
+  temperature: 0.2
+  timeout_ms: 20000
+
+wiki:
+  dir: "~/.amem/wiki"
+  watch_fs: true
+  distill_min_cluster: 3
+
+spreading:
+  max_hops: 2
+  gamma: 0.60
+  fan_out_alpha: 0.50
+  actr_beta: 0.15
+  firing_threshold: 0.35

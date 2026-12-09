@@ -1,0 +1,19 @@
+{
+  "name": "@placeholder/amem",
+  "version": "0.1.0",
+  "description": "Install the Amem local memory workspace and MCP server.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OWNER/REPO.git",
+    "directory": "npm"
+  },
+  "engines": { "node": ">=20" },
+  "os": ["linux", "darwin", "win32"],
+  "cpu": ["x64", "arm64"],
+  "bin": { "amem": "bin/amem.js" },
+  "files": ["bin/", "scripts/"],
+  "scripts": { "postinstall": "node scripts/postinstall.js" },
+  "publishConfig": { "access": "public" },
+  "_releaseNote": "Replace @placeholder with your npm scope before publishing. CI fills the GitHub repository URL."
+}

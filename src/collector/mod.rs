@@ -1,0 +1,9 @@
+pub mod adapters;
+pub(crate) mod copilot;
+pub(crate) mod grok_build;
+pub(crate) mod trae;
+pub(crate) mod memory_gate;
+pub(crate) mod extractor;
+pub(crate) mod history;
+pub(crate) mod queue;
+pub mod watcher;

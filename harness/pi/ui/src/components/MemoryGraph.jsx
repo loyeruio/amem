@@ -1,0 +1,621 @@
+import { tr, useT } from "../i18n/index.js";
+import { useEffect, useMemo, useRef, useState } from "react";
+import ForceGraph3D from "3d-force-graph";
+import { forceCollide, forceX, forceY, forceZ } from "d3-force-3d";
+import { ACESFilmicToneMapping, BufferGeometry, Color, Float32BufferAttribute, MOUSE, Plane, Points, PointsMaterial, Raycaster, Vector2, Vector3 } from "three";
+import { createStarmap, mergeTopology } from "./starmapScene.js";
+import { harnessStyle } from "./starmapPaths.js";
+import { chainDistances, frameMs, maxPullPixels, pullWeight, springStrength } from "./starmapMotion.js";
+
+const idleOrbitDelay = 1500;
+const idleOrbitSpeed = 0.50;
+
+function starField() {
+  let seed = 1183;
+  const random = () => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const stars = [];
+  const colors = [];
+  for (let index = 0; index < 1400; index += 1) {
+    const height = random() * 2 - 1;
+    const angle = random() * 2 * Math.PI;
+    const radius = 1400 + random() * 600;
+    const horizontal = Math.sqrt(1 - height * height) * radius;
+    stars.push(Math.cos(angle) * horizontal, height * radius, Math.sin(angle) * horizontal);
+    const glow = 0.16 + random() * 0.5;
+    colors.push(glow * 0.5, glow * 0.73, glow);
+  }
+  const geometry = new BufferGeometry().setAttribute("position", new Float32BufferAttribute(stars, 3))
+    .setAttribute("color", new Float32BufferAttribute(colors, 3));
+  return new Points(geometry, new PointsMaterial({
+    size: 1.15, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.63, depthWrite: false,
+  }));
+}
+
+function projectedLabels(element) {
+  const items = new Map();
+  const point = new Vector3();
+  let order = [];
+  return {
+    update(topology, hovered, selected, hits) {
+      const wanted = new Set([hovered, selected, ...[...hits].slice(0, 8)].filter((id) => topology.nodes.has(id)));
+      order = [...wanted];
+      for (const [id, label] of items) {
+        if (!wanted.has(id)) { label.remove(); items.delete(id); }
+      }
+      for (const id of wanted) {
+        let label = items.get(id);
+        if (!label) {
+          label = document.createElement("span");
+          label.className = "star-label";
+          items.set(id, label);
+        }
+        const node = topology.nodes.get(id);
+        label.textContent = node.starLabel || node.label || id;
+        label.dataset.priority = id === hovered || id === selected ? "focused" : "hit";
+        element.append(label);
+      }
+    },
+    draw(graph, topology) {
+      const width = graph.width();
+      const height = graph.height();
+      const boxes = [];
+      for (const id of order) {
+        const label = items.get(id);
+        const node = topology.nodes.get(id);
+        if (!node || !Number.isFinite(node.x)) { label.style.visibility = "hidden"; continue; }
+        point.set(node.x, node.y, node.z).project(graph.camera());
+        const x = (point.x + 1) * width / 2;
+        const y = (1 - point.y) * height / 2 - 11;
+        const half = Math.min(112, label.textContent.length * 6 + 9);
+        const box = { left: x - half, right: x + half, top: y - 25, bottom: y };
+        const overlaps = boxes.some((other) => box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top);
+        const visible = point.z >= -1 && point.z <= 1 && x > 8 && x < width - 8 && y > 28 && y < height
+          && (label.dataset.priority === "focused" || !overlaps);
+        label.style.visibility = visible ? "visible" : "hidden";
+        if (!visible) continue;
+        label.style.transform = `translate(${Math.round(Math.max(half, Math.min(width - half, x)))}px,${Math.round(y)}px) translate(-50%, -100%)`;
+        boxes.push(box);
+      }
+    },
+  };
+}
+
+function fitVisibleStars(graph, nodes, duration, resetView, { minDistance = 240, padding = 1.45 } = {}) {
+  const visible = [...nodes].filter((node) => [node.x, node.y, node.z].every(Number.isFinite));
+  if (!visible.length) return;
+  const camera = graph.camera();
+  const forward = resetView ? new Vector3(-255, -170, -430).normalize() : camera.getWorldDirection(new Vector3());
+  const right = new Vector3().crossVectors(forward, camera.up).normalize();
+  const up = new Vector3().crossVectors(right, forward).normalize();
+  const positions = visible.map((node) => {
+    const point = new Vector3(node.x, node.y, node.z);
+    return { x: point.dot(right), y: point.dot(up), depth: point.dot(forward), margin: node.starSize * 1.5 };
+  });
+  const mid = (key) => {
+    const coordinates = positions.map((point) => point[key]);
+    return (Math.min(...coordinates) + Math.max(...coordinates)) / 2;
+  };
+  const centerX = mid("x");
+  const centerY = mid("y");
+  const centerDepth = mid("depth");
+  const halfHeight = Math.tan(camera.fov * Math.PI / 360) / padding;
+  const halfWidth = halfHeight * graph.width() / graph.height();
+  const distance = Math.max(minDistance, ...positions.map(({ x, y, depth, margin }) => Math.max(
+    (Math.abs(x - centerX) + margin) / halfWidth,
+    (Math.abs(y - centerY) + margin) / halfHeight,
+  ) - depth + centerDepth));
+  const center = right.multiplyScalar(centerX).addScaledVector(up, centerY).addScaledVector(forward, centerDepth);
+  graph.cameraPosition(center.clone().addScaledVector(forward, -distance), center, duration);
+}
+
+export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelect, resetKey, colorByMachine, machineColors, onUse2D, layoutRef, active = true, intro = false }) {
+  useT();
+  const container = useRef(null);
+  const labelLayer = useRef(null);
+  const runtime = useRef(null);
+  const lastReset = useRef(resetKey);
+  const props = useRef(null);
+  const [error, setError] = useState(false);
+  const [activeHarnesses, setActiveHarnesses] = useState([]);
+  const shownHarnesses = useMemo(() => {
+    const sources = new Map(data.nodes.map((node) => [node.id, node.source_agent]));
+    const styles = new Map();
+    for (const { source, target, edge_type } of data.links) {
+      if (edge_type === "co_occur") continue;
+      const style = harnessStyle(sources.get(source) || sources.get(target));
+      if (style) styles.set(style.id, style);
+    }
+    return [...styles.values()].sort((a, b) => a.label.localeCompare(b.label));
+  }, [data]);
+  const canvasLabel = tr("三维记忆星图：左键拖动节点，拖动空白旋转，滚轮缩放。");
+  props.current = { active, highlight, selectedNode, onNodeSelect, colorByMachine, machineColors };
+
+  useEffect(() => {
+    const mount = container.current;
+    const labels = labelLayer.current;
+    const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const motion = !motionPreference.matches;
+    let graph;
+    let hovered = null;
+    let lastFocused = null;
+    let topology;
+    let dirtyColors = true;
+    let positionsDirty = true;
+    let userMoved = false;
+    let framed = false;
+    let initialFit = false;
+    let framedRecall = "";
+    let legendKey = "";
+    let orbitGesture = false;
+    let orbitAfter = 0;
+    const starmap = createStarmap();
+    const tips = projectedLabels(labels);
+
+    const pauseOrbit = () => {
+      orbitAfter = performance.now() + idleOrbitDelay;
+      graph.controls().autoRotate = false;
+    };
+
+    const frameGraph = (resetView = false) => {
+      if (topology?.nodes.size && graph.width() > 0 && graph.height() > 0) {
+        pauseOrbit();
+        fitVisibleStars(graph, topology.nodes.values(), motion ? 500 : 0, resetView);
+        framed = true;
+      }
+    };
+
+    const frameRecall = () => {
+      if (!graph.width() || !graph.height()) return;
+      const nodes = [...props.current.highlight.nodeColors.keys()].map((id) => topology?.nodes.get(id)).filter(Boolean);
+      if (nodes.length) {
+        pauseOrbit();
+        fitVisibleStars(graph, nodes, motion ? 650 : 0, false, { minDistance: 240, padding: 1.45 });
+      }
+    };
+
+    const focusCamera = (node) => {
+      if (!node || !Number.isFinite(node.x)) return;
+      pauseOrbit();
+      const target = new Vector3(node.x, node.y, node.z);
+      const direction = graph.camera().position.clone().sub(graph.controls().target);
+      if (!direction.lengthSq()) direction.set(1, 0.7, 1);
+      direction.setLength(Math.max(142, node.starSize * 41, direction.length() * 0.42)).add(target);
+      graph.cameraPosition(direction, target, motion ? 480 : 0);
+      lastFocused = node.id;
+      userMoved = true;
+    };
+
+    try {
+      graph = new ForceGraph3D(mount, { controlType: "orbit", rendererConfig: { antialias: true, alpha: false, powerPreference: "high-performance" } })
+        .width(mount.clientWidth).height(mount.clientHeight)
+        .backgroundColor("#090c13")
+        .showNavInfo(false)
+        .enableNodeDrag(false)
+        .nodeVisibility(false)
+        .linkVisibility(false)
+        .warmupTicks(0)
+        .cooldownTicks(70)
+        .cooldownTime(2800)
+        .d3AlphaDecay(0.032)
+        .d3VelocityDecay(0.28)
+        .onEngineTick(() => {
+          positionsDirty = true;
+          if (!initialFit && !userMoved && topology?.nodes.size && graph.width() && graph.height()) {
+            initialFit = true;
+            frameGraph(true);
+          }
+        })
+        .onEngineStop(() => {
+          positionsDirty = true;
+          if (!userMoved) {
+            if (framedRecall) frameRecall();
+            else frameGraph(!framed);
+          }
+        });
+      graph.cameraPosition({ x: 255, y: 170, z: 430 }, { x: 0, y: 0, z: 0 });
+      graph.d3Force("charge").strength(-180).distanceMax(380);
+      graph.d3Force("link")
+        .distance((edge) => ({ contains: 58, synonym: 50, wikilink: 74, distilled_to: 78 })[edge.kind] ?? 62)
+        .strength((edge) => edge.liveOnly ? 0.1 : edge.kind === "contains" ? 0.4 : 0.28);
+      graph.d3Force("center", null);
+      graph.d3Force("toward-x", forceX(0).strength(0.055));
+      graph.d3Force("toward-y", forceY((node) => node.layer === "neocortex" ? 44 : -8).strength(0.055));
+      graph.d3Force("toward-z", forceZ(0).strength(0.055));
+      graph.d3Force("separation", forceCollide((node) => node.starSize + 1.8).strength(0.45));
+
+      const controls = graph.controls();
+      controls.enableDamping = true;
+      controls.autoRotate = false;
+      controls.autoRotateSpeed = idleOrbitSpeed;
+      if (intro) controls.enableZoom = controls.enablePan = false;
+      controls.dampingFactor = 0.14;
+      controls.rotateSpeed = 0.78;
+      controls.zoomSpeed = 0.9;
+      controls.panSpeed = 0.85;
+      controls.mouseButtons.MIDDLE = MOUSE.ROTATE;
+      controls.addEventListener("start", () => {
+        orbitGesture = true;
+        userMoved = true;
+        pauseOrbit();
+      });
+      controls.addEventListener("end", () => {
+        orbitGesture = false;
+        pauseOrbit();
+      });
+
+      const renderer = graph.renderer();
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
+      renderer.toneMapping = ACESFilmicToneMapping;
+      graph.scene().background = new Color("#090c13");
+      starmap.configure(renderer);
+      graph.scene().add(starField(), starmap.group);
+
+      const canvas = renderer.domElement;
+      canvas.tabIndex = 0;
+      canvas.setAttribute("aria-label", tr("三维记忆星图：左键拖动节点，拖动空白旋转，滚轮缩放。"));
+      controls.listenToKeyEvents(canvas);
+    } catch {
+      graph?._destructor();
+      starmap.dispose();
+      mount.replaceChildren();
+      setError(true);
+      return;
+    }
+
+    const canvas = graph.renderer().domElement;
+    const raycaster = new Raycaster();
+    const pointer = new Vector2();
+    let downPos = null;
+    let drag = null;
+    let spring = null;
+    const coordinates = ["x", "y", "z"];
+    const pins = ["fx", "fy", "fz"];
+    const readPoint = (node) => coordinates.map((key) => node[key]);
+    const paintPoint = (node, values) => {
+      coordinates.forEach((key, index) => { node[key] = node[pins[index]] = values[index]; });
+      node.vx = node.vy = node.vz = 0;
+    };
+    const springEntry = (node, distance) => {
+      const rest = readPoint(node);
+      return { node, rest, originalPins: [node.fx, node.fy, node.fz], point: [...rest], target: [...rest],
+        velocity: [0, 0, 0], weight: pullWeight(distance), stiffness: springStrength(distance) };
+    };
+    const stopSpring = () => {
+      if (!spring) return;
+      for (const { node, rest, originalPins } of spring.entries) {
+        paintPoint(node, rest);
+        [node.fx, node.fy, node.fz] = originalPins;
+      }
+      spring = null;
+      positionsDirty = true;
+    };
+    const animateSpring = (now) => {
+      if (!spring?.moving) return;
+      const dt = spring.last ? Math.min(1.5, (now - spring.last) / frameMs) : 1;
+      const damping = 0.79 ** dt;
+      let moving = false;
+      for (const { node, point, target, velocity, stiffness } of spring.entries) {
+        let active = false;
+        for (let axis = 0; axis < 3; axis++) {
+          velocity[axis] = (velocity[axis] + (target[axis] - point[axis]) * stiffness * dt) * damping;
+          point[axis] += velocity[axis] * dt;
+          if (Math.abs(target[axis] - point[axis]) > spring.tolerance || Math.abs(velocity[axis]) > spring.tolerance) active = true;
+        }
+        if (!active) {
+          point.splice(0, 3, ...target);
+          velocity.fill(0);
+        }
+        paintPoint(node, point);
+        moving ||= active;
+      }
+      positionsDirty = true;
+      spring.moving = moving;
+      spring.last = moving ? now : 0;
+      if (!moving && !spring.dragging) stopSpring();
+    };
+    let lastHoverCheck = 0;
+    const dragPlane = new Plane();
+    const planePoint = new Vector3();
+    const dragOffset = new Vector3();
+    const dragNormal = new Vector3();
+
+    const setPointerRay = (event) => {
+      const bounds = canvas.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return null;
+      pointer.set(
+        ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
+        1 - ((event.clientY - bounds.top) / bounds.height) * 2,
+      );
+      raycaster.setFromCamera(pointer, graph.camera());
+      return true;
+    };
+
+    const pickAt = (event) => setPointerRay(event) ? starmap.pick(raycaster, graph.camera(), graph.height()) : null;
+
+    const finishDrag = (cancelled = false) => {
+      if (!drag) return;
+      const current = drag;
+      drag = null;
+      graph.controls().enabled = current.controlsEnabled;
+      const { node, originalPins } = current;
+      if (current.moved) {
+        if (spring) {
+          for (const entry of spring.entries) {
+            for (let axis = 0; axis < 3; axis++) {
+              if (!cancelled) entry.velocity[axis] += (entry.target[axis] - entry.rest[axis]) * 0.1;
+              entry.target[axis] = entry.rest[axis];
+            }
+          }
+          const anchor = springEntry(node, 1);
+          anchor.originalPins = originalPins;
+          if (cancelled) {
+            anchor.rest = current.origin;
+            anchor.target = [...anchor.rest];
+          } else {
+            anchor.velocity = current.pull.map((value) => -value * 0.04);
+          }
+          spring.entries.push(anchor);
+          spring.dragging = false;
+          spring.moving = true;
+        } else {
+          if (cancelled) paintPoint(node, current.origin);
+          [node.fx, node.fy, node.fz] = originalPins;
+          node.vx = node.vy = node.vz = 0;
+          positionsDirty = true;
+        }
+      }
+      canvas.style.cursor = hovered ? "pointer" : "grab";
+      if (canvas.hasPointerCapture(current.pointerId)) canvas.releasePointerCapture(current.pointerId);
+    };
+
+    const onPointerDown = (event) => {
+      pauseOrbit();
+      if (event.button !== 0 || !event.isPrimary || drag) return;
+      downPos = { x: event.clientX, y: event.clientY };
+      if (event.pointerType !== "mouse" || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+      stopSpring();
+      const node = pickAt(event);
+      if (!node || ![node.x, node.y, node.z].every(Number.isFinite)) return;
+      const origin = new Vector3(node.x, node.y, node.z);
+      graph.camera().getWorldDirection(dragNormal);
+      dragPlane.setFromNormalAndCoplanarPoint(dragNormal, origin);
+      if (!raycaster.ray.intersectPlane(dragPlane, planePoint)) return;
+      dragOffset.copy(origin).sub(planePoint);
+      drag = { node, pointerId: event.pointerId, moved: false, controlsEnabled: graph.controls().enabled,
+        originalPins: [node.fx, node.fy, node.fz], origin: readPoint(node) };
+      graph.controls().enabled = false;
+      canvas.setPointerCapture(event.pointerId);
+      event.stopImmediatePropagation();
+    };
+    const onPointerMove = (event) => {
+      pauseOrbit();
+      if (drag?.pointerId === event.pointerId) {
+        if (Math.hypot(event.clientX - downPos.x, event.clientY - downPos.y) <= 5 && !drag.moved) return;
+        if (!setPointerRay(event) || !raycaster.ray.intersectPlane(dragPlane, planePoint)) return;
+        planePoint.add(dragOffset);
+        const { node, origin } = drag;
+        if (!drag.moved && motion) {
+          const camera = graph.camera();
+          const depth = -new Vector3(...origin).applyMatrix4(camera.matrixWorldInverse).z;
+          const unitsPerPixel = 2 * depth * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, graph.height());
+          const entries = [];
+          for (const [id, distance] of chainDistances(node.id, topology.links, topology.nodes)) {
+            const neighbor = topology.nodes.get(id);
+            if (!readPoint(neighbor).every(Number.isFinite)) continue;
+            const entry = springEntry(neighbor, distance);
+            paintPoint(neighbor, entry.rest);
+            entries.push(entry);
+          }
+          spring = { entries, limit: maxPullPixels * unitsPerPixel, tolerance: 0.1 * unitsPerPixel,
+            last: 0, dragging: true, moving: true };
+        }
+        drag.moved = true;
+        userMoved = true;
+        const point = planePoint.toArray();
+        paintPoint(node, point);
+        if (spring) {
+          const delta = point.map((value, axis) => value - origin[axis]);
+          const scale = Math.min(1, spring.limit / Math.max(0.001, Math.hypot(...delta)));
+          drag.pull = delta.map((value) => value * scale);
+          for (const entry of spring.entries) {
+            for (let axis = 0; axis < 3; axis++) entry.target[axis] = entry.rest[axis] + drag.pull[axis] * entry.weight;
+          }
+          spring.moving = true;
+        }
+        if (hovered !== node.id) { hovered = node.id; dirtyColors = true; }
+        canvas.style.cursor = "grabbing";
+        positionsDirty = true;
+        return;
+      }
+      if (event.buttons) return;
+      const now = performance.now();
+      if (now - lastHoverCheck < 35) return;
+      lastHoverCheck = now;
+      const hit = pickAt(event);
+      const nextId = hit?.id ?? null;
+      if (nextId !== hovered) {
+        hovered = nextId;
+        canvas.style.cursor = hovered ? "pointer" : "grab";
+        dirtyColors = true;
+      }
+    };
+    const onPointerUp = (event) => {
+      if (drag && drag.pointerId !== event.pointerId) return;
+      if (!downPos) return;
+      const dist = Math.hypot(event.clientX - downPos.x, event.clientY - downPos.y);
+      const original = drag?.node;
+      const moved = drag?.moved;
+      finishDrag();
+      downPos = null;
+      if (moved || dist > 5) return;
+      const hit = original ?? pickAt(event);
+      if (hit) {
+        focusCamera(hit);
+        props.current.onNodeSelect(hit);
+        dirtyColors = true;
+      }
+    };
+    const onDblClick = (event) => {
+      if (!topology) return;
+      if (pickAt(event)) return;
+      hovered = null;
+      dirtyColors = true;
+      props.current.onNodeSelect(null);
+      frameGraph(true);
+    };
+    const onPointerLeave = () => {
+      pauseOrbit();
+      if (hovered) {
+        hovered = null;
+        canvas.style.cursor = "grab";
+        dirtyColors = true;
+      }
+    };
+
+    const onPointerCancel = (event) => {
+      if (drag?.pointerId !== event.pointerId) return;
+      finishDrag(true);
+      downPos = null;
+    };
+    canvas.addEventListener("pointerdown", onPointerDown, true);
+    canvas.addEventListener("pointercancel", onPointerCancel);
+    canvas.addEventListener("lostpointercapture", onPointerCancel);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("dblclick", onDblClick);
+    canvas.addEventListener("pointerleave", onPointerLeave);
+    canvas.addEventListener("keydown", pauseOrbit, true);
+
+    let resizeFrame;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (!width || !height) return;
+      graph.width(width).height(height);
+      if (framed && !userMoved) {
+        cancelAnimationFrame(resizeFrame);
+        resizeFrame = requestAnimationFrame(() => frameGraph());
+      }
+    });
+    observer.observe(mount);
+
+    let frame;
+    const controls = graph.controls();
+    const draw = (now) => {
+      const allowMotion = props.current.active && !document.hidden && !motionPreference.matches;
+      starmap.updateStarBreathing(now, allowMotion);
+      if (topology) {
+        animateSpring(now);
+        if (dirtyColors) {
+          const { highlight, selectedNode, colorByMachine, machineColors } = props.current;
+          const selected = selectedNode?.id;
+          const legend = starmap.updateColors(topology, hovered, selected, highlight, colorByMachine, machineColors);
+          const nextLegend = legend.map(({ id }) => id).join("|");
+          if (legendKey !== nextLegend) {
+            legendKey = nextLegend;
+            setActiveHarnesses(legend);
+          }
+          tips.update(topology, hovered, selected, highlight.hits);
+          const traces = new Set([...highlight.paths.values()].flatMap((path) => [...path.colors.keys()]));
+          const recall = [...traces].sort().join("|");
+          if (recall && recall !== framedRecall) {
+            userMoved = false;
+            frameRecall();
+          }
+          framedRecall = recall;
+          dirtyColors = false;
+          positionsDirty = true;
+        }
+        if (positionsDirty) {
+          starmap.syncPositions();
+          positionsDirty = false;
+        }
+        starmap.drawPulses(now, motion);
+        tips.draw(graph, topology);
+      }
+      controls.autoRotate = Boolean(framed && allowMotion
+        && !orbitGesture && !drag && !spring?.moving && !hovered && !props.current.selectedNode && now >= orbitAfter);
+      frame = requestAnimationFrame(draw);
+    };
+    frame = requestAnimationFrame(draw);
+
+    runtime.current = {
+      graph,
+      frameGraph,
+      update(nextData) {
+        topology = mergeTopology(nextData, topology);
+        if (layoutRef) layoutRef.current = topology.nodes;
+        if (drag && topology.changed) {
+          finishDrag(true);
+          downPos = null;
+        }
+        if (hovered && !topology.nodes.has(hovered)) hovered = null;
+        if (topology.changed) {
+          stopSpring();
+          starmap.rebuild(topology);
+          graph.cooldownTicks(topology.nodes.size > 1500 ? 24 : topology.nodes.size > 600 ? 48 : 70);
+          graph.graphData({ nodes: [...topology.nodes.values()], links: [...topology.links.values()] });
+          positionsDirty = true;
+        }
+        dirtyColors = true;
+      },
+      updateFocus(id) {
+        dirtyColors = true;
+        if (!id) lastFocused = null;
+        else if (lastFocused !== id) focusCamera(topology?.nodes.get(id));
+      },
+      redraw() { dirtyColors = true; },
+    };
+
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(resizeFrame);
+      cancelAnimationFrame(frame);
+      finishDrag();
+      stopSpring();
+      canvas.removeEventListener("pointerdown", onPointerDown, true);
+      canvas.removeEventListener("pointercancel", onPointerCancel);
+      canvas.removeEventListener("lostpointercapture", onPointerCancel);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("dblclick", onDblClick);
+      canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("keydown", pauseOrbit, true);
+      graph.controls().stopListenToKeyEvents();
+      graph.scene().remove(starmap.group);
+      starmap.dispose();
+      graph._destructor();
+      mount.replaceChildren();
+      labels.replaceChildren();
+      runtime.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const g = runtime.current?.graph;
+    if (!g) return;
+    if (active) g.resumeAnimation?.();
+    else g.pauseAnimation?.();
+  }, [active]);
+  useEffect(() => { runtime.current?.update(data); }, [data]);
+  useEffect(() => { runtime.current?.updateFocus(selectedNode?.id); }, [selectedNode?.id]);
+  useEffect(() => { runtime.current?.redraw(); }, [highlight, colorByMachine, machineColors]);
+  useEffect(() => { runtime.current?.graph.renderer().domElement.setAttribute("aria-label", canvasLabel); }, [canvasLabel]);
+  useEffect(() => {
+    if (lastReset.current === resetKey) return;
+    lastReset.current = resetKey;
+    runtime.current?.frameGraph(true);
+  }, [resetKey]);
+
+  return <div className={intro ? "memory-graph" : "memory-graph graph-mode-enter"} aria-label={tr("三维记忆图")}>
+    <div className="starmap-canvas" ref={container} />
+    <div className="starmap-labels" ref={labelLayer} aria-hidden="true" />
+    {!intro && shownHarnesses.length > 0 && <div className="layer-legend harness-legend" role="group" aria-label={tr("Harness line colors")}>
+      <strong>{tr("Harness line colors")}</strong>
+      {shownHarnesses.map(({ id, label, color }) => <span key={id} data-highlighted={activeHarnesses.some((source) => source.id === id)}><i style={{ backgroundColor: color }} />{label}</span>)}
+    </div>}
+    {error && <div className="graph-loading graph-fallback" role="status">{tr("三维渲染不可用")}<button className="secondary-button" onClick={onUse2D}>{tr("切换二维")}</button></div>}
+  </div>;
+}

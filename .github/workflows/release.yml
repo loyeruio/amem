@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux_x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows_x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos_aarch64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos_x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: harness/pi/ui/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check release version
+        shell: python
+        run: |
+          import json, os, tomllib
+          from pathlib import Path
+          crate = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          package = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))["version"]
+          if crate != package or os.environ["GITHUB_REF_NAME"] != f"v{crate}":
+              raise SystemExit("The Git tag, Cargo.toml, and npm/package.json must have the same version.")
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup target add ${{ matrix.target }} --toolchain stable
+      - run: npm ci
+        working-directory: harness/pi/ui
+      - run: npm run build
+        working-directory: harness/pi/ui
+      - run: cargo +stable test --locked --target ${{ matrix.target }}
+      - run: cargo +stable build --locked --release --target ${{ matrix.target }}
+      - name: Package the binary and confirm it starts
+        shell: bash
+        run: |
+          target="${{ matrix.target }}"
+          platform="${{ matrix.platform }}"
+          binary="target/$target/release/amem"
+          if [[ "$platform" == windows_* ]]; then binary="$binary.exe"; fi
+          test "$("$binary" --version)" = "amem ${GITHUB_REF_NAME#v}"
+          python scripts/package-personal.py "$target" "$platform"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amem-${{ matrix.platform }}
+          path: dist-release/
+          if-no-files-found: error
+
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: amem-*
+          path: release/
+          merge-multiple: true
+      - name: Assemble and verify release checksums
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os
+          root = Path("release")
+          entries = [json.loads(path.read_text()) for path in root.glob("metadata-*.json")]
+          expected = {"linux_x86_64", "windows_x86_64", "macos_aarch64", "macos_x86_64"}
+          if len(entries) != 4 or {entry["platform"] for entry in entries} != expected:
+              raise SystemExit("Missing or duplicate platform artifacts.")
+          sums = {}
+          for entry in entries:
+              for name in (entry["file"], entry["archive"]):
+                  with (root / name).open("rb") as artifact:
+                      actual = hashlib.file_digest(artifact, "sha256").hexdigest()
+                  if (root / f"{name}.sha256").read_text().strip() != f"{actual}  {name}":
+                      raise SystemExit(f"SHA-256 mismatch for {name}")
+                  if name in sums:
+                      raise SystemExit(f"Duplicate asset {name}")
+                  sums[name] = actual
+          (root / "SHA256SUMS.txt").write_text(
+              "".join(f"{digest}  {name}\n" for name, digest in sorted(sums.items())), encoding="utf-8")
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          manifest = {"version": version, "artifacts": {
+              entry.pop("platform"): entry for entry in entries
+          }}
+          (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "Amem $GITHUB_REF_NAME" \
+            release/amem-* release/SHA256SUMS.txt release/manifest.json
+
+  npm-release:
+    needs: github-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - name: Publish the npm installer when configured
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        working-directory: npm
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "No NPM_TOKEN configured. Skipping npm publication."
+            exit 0
+          fi
+          name="$(node -p 'require("./package.json").name')"
+          if [[ "$name" == @placeholder/* ]]; then
+            echo "::error::Set your npm scope in npm/package.json before publishing npm."
+            exit 1
+          fi
+          npm pkg set "repository.url=git+https://github.com/${GITHUB_REPOSITORY}.git"
+          cp ../LICENSE ../README.md .
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            npm publish --access public --tag next
+          else
+            npm publish --access public
+          fi

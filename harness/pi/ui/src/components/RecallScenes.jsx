@@ -1,0 +1,194 @@
+import { useEffect, useMemo, useState } from "react";
+import { ArrowUpRight, BookOpen, ChevronDown } from "../icons.js";
+import { daemonRequest } from "../api.js";
+import { useT } from "../i18n/index.js";
+import { memoryLabel } from "./memoryText.js";
+import ContentActions from "./ContentActions.jsx";
+import { WikiNodePreview } from "./WikiBrowser.jsx";
+import { harnessStyle } from "./starmapPaths.js";
+
+const roles = { user: "You", assistant: "Assistant", agent_handoff: "Agent handoff" };
+
+function groupScenes(result) {
+  const sessions = new Map();
+  const notes = [];
+  for (const hit of result.memory_hits) {
+    const id = hit.source_session_id;
+    if (!id) {
+      notes.push(hit);
+      continue;
+    }
+    if (!sessions.has(id)) sessions.set(id, { id, hits: [] });
+    sessions.get(id).hits.push(hit);
+  }
+  for (const session of [...(result.session_excerpts ?? []), ...(result.continuity_sessions ?? [])]) {
+    const id = session.session_id;
+    if (!sessions.has(id)) sessions.set(id, { id, hits: [] });
+    sessions.get(id).session = session;
+  }
+  return { scenes: [...sessions.values()], notes, wiki: result.wiki_hits };
+}
+
+function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = true }) {
+  const { t, language } = useT();
+  const [indexed, setIndexed] = useState(null);
+  const [context, setContext] = useState(null);
+  const memoryId = scene.hits[0]?.memory_id;
+  const id = encodeURIComponent(scene.id);
+  useEffect(() => {
+    if (!open || indexed !== null) return;
+    const controller = new AbortController();
+    daemonRequest("/v1/memory/chain/" + id, { signal: controller.signal })
+      .then(({ session }) => { if (!controller.signal.aborted) setIndexed(session); })
+      .catch(() => { if (!controller.signal.aborted) setIndexed(false); });
+    return () => controller.abort();
+  }, [open, indexed, id]);
+  useEffect(() => {
+    if (!open || context !== null) return;
+    const controller = new AbortController();
+    const params = new URLSearchParams({ q: query });
+    if (memoryId) params.set("memory_id", memoryId);
+    daemonRequest("/v1/sessions/" + id + "/transcript?" + params, { signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setContext(result); })
+      .catch(() => { if (!controller.signal.aborted) setContext(false); });
+    return () => controller.abort();
+  }, [open, context, id, memoryId, query]);
+
+  const session = indexed || scene.session;
+  const evidence = [...new Set(scene.hits.map((hit) => memoryLabel(hit.compact_line)))];
+  const mission = session?.mission?.trim() && memoryLabel(session.mission);
+  const progress = session?.rolling_digest?.trim() && memoryLabel(session.rolling_digest);
+  const agent = harnessStyle(session?.agent_product ?? scene.hits[0]?.source_agent);
+  const path = session?.workspace_path ?? scene.hits[0]?.workspace_path;
+  const project = session?.project_label || path?.split(/[\\/]/).filter(Boolean).at(-1);
+  const title = session?.native_title || evidence[0] || mission ||
+    t("{0} conversation", [agent?.label ?? "Amem"]);
+  const hasAnchor = Number.isInteger(context?.anchor_turn);
+  const turns = hasAnchor ? context.turns : [];
+  const sourceDate = turns.find((turn) => turn.turn_index === context.anchor_turn)?.timestamp;
+  const date = sourceDate || session?.last_active_at;
+  return <article className="recall-scene" data-open={open}>
+    <button type="button" className="recall-scene-heading" onClick={onToggle} aria-expanded={open}>
+      <span className="recall-scene-meta">{agent?.label}{project && <> · {project}</>}</span>
+      <strong>{title}</strong>
+      <ChevronDown size={15} aria-hidden="true" />
+    </button>
+    {open && <div className="recall-scene-body">
+      {date > 0 && <p className="recall-scene-date">{t(sourceDate ? "Message from {0}" : "Last active {0}", [
+        new Intl.DateTimeFormat(language, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date * 1000),
+      ])}</p>}
+      {turns.length > 0 ? <section className="recall-excerpt">
+        <h3>{t("From the original conversation")}</h3>
+        {turns.map((turn) => <div className="recall-excerpt-turn" key={turn.turn_index} data-anchor={turn.turn_index === context.anchor_turn}>
+          <span>{t(roles[turn.role])}{turn.turn_index === context.anchor_turn && <> · {t(context.matched_by === "evidence" ? "Source message" : "Keyword match")}</>}</span>
+          <p>{turn.text}</p>
+        </div>)}
+      </section> : context === null ? <p className="recall-scene-status" role="status">{t("Reading original conversation…")}</p> :
+        <section className="recall-excerpt">
+          <h3>{t("From the conversation index")}</h3>
+          {mission && mission !== title && <p><b>{t("Original task")}</b> {mission}</p>}
+          {progress && <p><b>{t("Recorded progress")}</b> {progress}</p>}
+          {!mission && !progress && <p>{t(showNotes && evidence.length ? "The matching memory is available below." : "No conversation excerpt is available.")}</p>}
+        </section>}
+      {showNotes && evidence.length > 0 && <section className="recall-scene-notes">
+        <h3>{t("What Amem remembered")}</h3>
+        <ul>{evidence.slice(0, 3).map((line) => <li key={line}>{line}</li>)}</ul>
+      </section>}
+      <button type="button" className="recall-scene-link" onClick={() => onOpenSource({
+        sessionId: scene.id, memoryId, turnIndex: hasAnchor ? context.anchor_turn : undefined,
+      })}>{t(hasAnchor ? "Open at this message" : "View conversation")}<ArrowUpRight size={14} /></button>
+    </div>}
+  </article>;
+}
+
+export function StarContext({ node, graph, onClose, onOpenSource, onContentChange }) {
+  const { t } = useT();
+  const [details, setDetails] = useState(null);
+  const [expanded, setExpanded] = useState(undefined);
+  useEffect(() => {
+    if ((node.node_type === "memory" && !node.live_only) || (node.node_type === "wiki" && node.slug)) return;
+    const controller = new AbortController();
+    const params = new URLSearchParams({ scope: "all", limit: "32", focus: node.id });
+    daemonRequest("/v1/graph/snapshot?" + params, { signal: controller.signal }).then((result) => {
+      if (!controller.signal.aborted) setDetails(result);
+    }).catch(() => { if (!controller.signal.aborted) setDetails(false); });
+    return () => controller.abort();
+  }, [node.id, node.node_type, node.live_only, node.slug]);
+
+  const memory = node.node_type === "memory";
+  const cue = node.node_type === "cue";
+  const actual = details?.nodes?.find((entry) => entry.id === node.id) ?? node;
+  if (actual.node_type === "wiki" && actual.slug) {
+    return <WikiNodePreview node={actual} onClose={onClose} onOpenSource={onOpenSource}
+      onContentChange={onContentChange} revision={actual.label} />;
+  }
+  const title = memory ? memoryLabel(actual.label) : actual.label;
+  const neighbors = new Set();
+  for (const link of [...graph.links, ...(details?.links ?? [])]) {
+    if (link.edge_type !== (cue ? "contains" : "distilled_to")) continue;
+    if (link.source === node.id) neighbors.add(link.target);
+    if (link.target === node.id) neighbors.add(link.source);
+  }
+  const related = memory ? [actual] : [...new Map([...graph.nodes, ...(details?.nodes ?? [])]
+    .filter((entry) => neighbors.has(entry.id) && entry.node_type === "memory").map((entry) => [entry.id, entry])).values()];
+  const { scenes, notes } = groupScenes({ wiki_hits: [], memory_hits: related.map((entry) => ({
+    memory_id: entry.id.slice("memory:".length), source_session_id: entry.source_session_id,
+    source_agent: entry.source_agent, compact_line: entry.label,
+  })) });
+  const active = expanded === undefined ? (memory ? scenes[0]?.id : null) : expanded;
+
+  return <section className="recall-scenes star-context">
+    <button type="button" className="recall-scene-link" onClick={onClose}>← {t("Search results")}</button>
+    <header className="star-context-title">
+      <div className="content-actions-heading"><small>{t(memory ? "Saved memory" : cue ? "关键词" : "Wiki page")}</small>
+        {!cue && !actual.live_only && (memory || actual.slug) && <ContentActions kind={memory ? "memory" : "wiki"}
+          id={memory ? actual.id.slice("memory:".length) : actual.slug} title={title} onChange={onContentChange} />}
+      </div>
+      <h2>{title}</h2>
+    </header>
+    {scenes.length > 0 && <h2>{t(memory ? "Where it came from" : "Conversations behind this star")}</h2>}
+    {scenes.slice(0, 6).map((scene) => <RecallScene key={scene.id} scene={scene} query={cue ? title : ""} open={active === scene.id}
+      showNotes={!memory} onToggle={() => setExpanded(active === scene.id ? null : scene.id)} onOpenSource={onOpenSource} />)}
+    {!memory && notes.slice(0, 4).map((note) => <p className="star-context-note" key={note.memory_id}>{memoryLabel(note.compact_line)}</p>)}
+    {!scenes.length && (memory || !notes.length) && <p className="recall-scene-status" role="status">
+      {t((!memory || node.live_only) && details === null ? "Looking for the original context…" : "No source conversation is linked here.")}</p>}
+  </section>;
+}
+
+export default function RecallScenes({ request, running, failed, onOpenSource, onContentChange }) {
+  const { t } = useT();
+  const [expanded, setExpanded] = useState(undefined);
+  const result = request?.result;
+  const groups = useMemo(() => result && groupScenes(result), [result]);
+  if (running || failed) return <div className="recall-scenes-empty" role="status">
+    {t(running ? "Looking for the original context…" : "Search is temporarily unavailable. Try again.")}
+  </div>;
+  if (!groups) return <div className="recall-scenes-idle">
+    <p>{t("Search to see matching conversations and excerpts.")}</p>
+  </div>;
+  const { scenes, notes, wiki } = groups;
+  const active = expanded === undefined ? scenes[0]?.id : expanded;
+  if (!scenes.length && !notes.length && !wiki.length) return <div className="recall-scenes-empty" role="status">
+    <p>{t("No saved context for “{0}”.", [request.query])}</p>
+    <small>{t("Try a synonym or add a project name.")}</small>
+  </div>;
+  return <div className="recall-scenes">
+    {scenes.length > 0 && <h2>{t("Conversations matching “{0}”", [request.query])}</h2>}
+    {scenes.map((scene) => <RecallScene key={scene.id} scene={scene} query={request.query} open={active === scene.id}
+      onToggle={() => setExpanded(active === scene.id ? null : scene.id)} onOpenSource={onOpenSource} />)}
+    {notes.length > 0 && <section className="recall-scene-secondary">
+      <h2>{t("Other saved memories")}</h2>
+      {notes.map((note) => <div className="content-actions-heading" key={note.memory_id}>
+        <p>{memoryLabel(note.compact_line)}</p><ContentActions kind="memory" id={note.memory_id} title={memoryLabel(note.compact_line)} onChange={onContentChange} />
+      </div>)}
+    </section>}
+    {wiki.length > 0 && <section className="recall-scene-secondary">
+      <h2>{t("Related Wiki pages")}</h2>
+      {wiki.map((page) => <article key={page.wiki_id}>
+        <button type="button" className="recall-scene-link" onClick={() => onOpenSource({ wikiSlug: page.slug })}>
+          <BookOpen size={14} />{page.title}<ArrowUpRight size={13} /></button>
+        {page.compact_summary && <p>{memoryLabel(page.compact_summary)}</p>}
+      </article>)}
+    </section>}
+  </div>;
+}

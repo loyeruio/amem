@@ -1,0 +1,40 @@
+[package]
+name = "amem"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Local-first cross-agent duplex memory system (Hippocampus spreading activation + Neocortex LLM Wiki)"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+directories = "5"
+hex = "0.4"
+jieba-rs = "0.10"
+notify = "6"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync", "io-util"] }
+toml_edit = { version = "0.22", default-features = false, features = ["parse", "display"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "1"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

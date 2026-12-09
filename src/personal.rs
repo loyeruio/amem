@@ -1,0 +1,924 @@
+use crate::collector::adapters;
+use crate::config::{self, ApiKey, AppConfig, CollectorSource};
+use crate::daemon::server::{self, AppState};
+use crate::daemon::transcript::{is_dialogue, load_visible, local_source};
+use crate::hub::edge;
+use crate::prompts::{PromptInstructions, PromptSource, PromptUpdate, MAX_PROMPT_CHARS};
+use crate::protocol::types::{PersonalContext, PersonalContextUpdate, PERSONAL_CONTEXT_PATH, PERSONAL_PROMPTS_PATH};
+use anyhow::{ensure, Context, Result};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+pub(crate) mod annotations;
+pub(crate) mod insights;
+
+include!(concat!(env!("OUT_DIR"), "/ui.rs"));
+
+type Api<T> = std::result::Result<T, (StatusCode, &'static str)>;
+const SETTINGS: &str = "personal-settings.json";
+pub(crate) const MAX_PERSONAL_CONTEXT_CHARS: usize = 1_500;
+
+#[derive(Clone)]
+pub(crate) struct Runtime {
+    pub(crate) reload: Arc<Notify>,
+    pub(crate) annotations: annotations::Jobs,
+    pub(crate) insights: insights::Jobs,
+    pub(crate) prompts: PromptSource,
+    pub(crate) personal_context: Arc<RwLock<PersonalContext>>,
+    pending: Arc<Mutex<Option<Change>>>,
+    edit: Arc<tokio::sync::Mutex<()>>,
+    cfg: AppConfig,
+}
+
+enum Change {
+    Reload,
+    Move(PathBuf),
+}
+
+impl Runtime {
+    async fn begin_edit(&self) -> Api<tokio::sync::MutexGuard<'_, ()>> {
+        let lock = self.edit.lock().await;
+        if self.pending.lock().map_err(|_| failed())?.is_some() {
+            return Err((StatusCode::CONFLICT, "Amem is applying a previous change"));
+        }
+        Ok(lock)
+    }
+
+    fn schedule(&self, change: Change) -> Api<()> {
+        let mut pending = self.pending.lock().map_err(|_| failed())?;
+        if pending.is_some() {
+            return Err((StatusCode::CONFLICT, "Amem is applying a previous change"));
+        }
+        *pending = Some(change);
+        let signal = self.reload.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            signal.notify_one();
+        });
+        Ok(())
+    }
+}
+
+pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let path = config_path.clone().unwrap_or_else(config::config_path);
+            let mut cfg = config::load_config_from(&path)?;
+            // The personal HTTP policy is only available on loopback.
+            cfg.daemon.host = "127.0.0.1".into();
+            cfg.daemon.port = port.unwrap_or(cfg.daemon.port);
+            ensure!(cfg.daemon.port > 0, "the personal web port must be nonzero");
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let link = if config::data_dir().join("machine.key").exists() {
+                Some(edge::load()?)
+            } else {
+                None
+            };
+            if let Some(link) = &link {
+                if let Err(error) =
+                    executor.block_on(edge::fetch_model_defaults(link, &path, &mut cfg))
+                {
+                    tracing::warn!(%error, "using personal model settings");
+                }
+            }
+            let settings = load_settings()?;
+            settings.apply(&mut cfg);
+            cfg.validate()?;
+            config::ensure_layout(&cfg)?;
+            let runtime = Runtime {
+                reload: Arc::new(Notify::new()),
+                annotations: annotations::Jobs::default(),
+                insights: insights::Jobs::default(),
+                prompts: PromptSource::new(settings.prompts),
+                personal_context: Arc::new(RwLock::new(settings.personal_context)),
+                pending: Arc::new(Mutex::new(None)),
+                edit: Arc::new(tokio::sync::Mutex::new(())),
+                cfg: cfg.clone(),
+            };
+            let pending = runtime.pending.clone();
+            executor.block_on(server::run_local(cfg, link, Some(runtime)))?;
+            drop(executor);
+            let change = pending.lock().expect("restart state").take();
+            match change {
+                None => return Ok(()),
+                Some(Change::Reload) => {}
+                Some(Change::Move(path)) => {
+                    if let Err(error) = crate::cli::commands::cmd_data_migrate(&path) {
+                        tracing::warn!(%error, "data migration failed; reopening existing library");
+                    }
+                }
+            }
+        }
+    })
+    .await?
+}
+
+#[derive(Clone)]
+pub(crate) struct Access {
+    port: u16,
+    token: String,
+}
+
+impl Access {
+    pub(crate) fn new(address: SocketAddr, token: String) -> Self {
+        Self {
+            port: address.port(),
+            token,
+        }
+    }
+}
+
+pub(crate) async fn guard(State(access): State<Access>, req: Request, next: Next) -> Api<Response> {
+    let headers = req.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let valid_host = host
+        .parse::<axum::http::uri::Authority>()
+        .ok()
+        .is_some_and(|a| {
+            matches!(a.host(), "127.0.0.1" | "localhost")
+                && a.port_u16().unwrap_or(80) == access.port
+        });
+    if !valid_host {
+        return Err((StatusCode::FORBIDDEN, "Loopback host required"));
+    }
+    let api = req.uri().path().starts_with("/v1/");
+    if api {
+        if headers
+            .get(header::ORIGIN)
+            .is_some_and(|origin| origin.as_bytes() != format!("http://{host}").as_bytes())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Origin does not match the local workspace",
+            ));
+        }
+        let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+        if site.is_some_and(|site| site != "same-origin") {
+            return Err((StatusCode::FORBIDDEN, "Cross-site access denied"));
+        }
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if site != Some("same-origin") && bearer != Some(access.token.as_str()) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Open the local workspace or use the daemon bearer token",
+            ));
+        }
+        if !matches!(*req.method(), Method::GET | Method::HEAD)
+            && site.is_some()
+            && headers.get(header::ORIGIN).is_none()
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Browser writes require a same-origin request",
+            ));
+        }
+    }
+    Ok(next.run(req).await)
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Settings {
+    models: Models,
+    sources: Option<Vec<CollectorSource>>,
+    #[serde(default)]
+    pub(crate) prompts: PromptInstructions,
+    #[serde(default)]
+    personal_context: PersonalContext,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Models {
+    llm: Option<Model>,
+    embedding: Option<Model>,
+    reranker: Option<Model>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Model {
+    enabled: bool,
+    model: String,
+    base_url: String,
+    api_key: Option<String>,
+    timeout_ms: Option<u64>,
+    dimensions: Option<usize>,
+    request_dimensions: Option<bool>,
+}
+
+impl Settings {
+    fn apply(&self, cfg: &mut AppConfig) {
+        macro_rules! configure {
+            ($name:ident) => {
+                if let Some(model) = &self.models.$name {
+                    cfg.$name.enabled = model.enabled;
+                    cfg.$name.model.clone_from(&model.model);
+                    cfg.$name.base_url.clone_from(&model.base_url);
+                    if let Some(key) = model.api_key.as_deref() {
+                        cfg.$name.api_key = Some(ApiKey::from(key));
+                    }
+                    if let Some(timeout) = model.timeout_ms {
+                        cfg.$name.timeout_ms = timeout;
+                    }
+                }
+            };
+        }
+        configure!(llm);
+        configure!(embedding);
+        configure!(reranker);
+        if let Some(embedding) = &self.models.embedding {
+            cfg.embedding.dimensions = embedding.dimensions.unwrap_or(cfg.embedding.dimensions);
+            cfg.embedding.request_dimensions = embedding.request_dimensions.unwrap_or(cfg.embedding.request_dimensions);
+        }
+        if let Some(sources) = &self.sources {
+            cfg.collector.sources.clone_from(sources);
+        }
+    }
+}
+
+pub(crate) fn load_settings() -> Result<Settings> {
+    match fs::read(config::data_dir().join(SETTINGS)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).context("invalid personal settings")?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn save_settings(settings: &Settings) -> Result<()> {
+    let root = config::data_dir();
+    let temporary = root.join(format!(".settings-{}.tmp", ulid::Ulid::new()));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let result = (|| {
+        let mut file = options.open(&temporary)?;
+        serde_json::to_writer(&mut file, settings)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, root.join(SETTINGS))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn failed() -> (StatusCode, &'static str) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not update personal settings",
+    )
+}
+
+pub(crate) fn routes(runtime: Runtime) -> Router {
+    Router::new()
+        .route("/", get(|| async { static_file("index.html") }))
+        .route(
+            "/assets/*path",
+            get(|Path(path): Path<String>| async move { static_file(&format!("assets/{path}")) }),
+        )
+        .route(
+            "/v1/mode",
+            get(|| async { Json(json!({"mode":"personal","account":null})) }),
+        )
+        .route("/v1/personal/settings", get(settings))
+        .route(PERSONAL_CONTEXT_PATH, get(read_personal_context).put(save_personal_context))
+        .route(PERSONAL_PROMPTS_PATH, get(read_prompts).put(save_prompts))
+        .route("/v1/personal/models", put(models))
+        .route("/v1/collector/sources", put(sources))
+        .route("/v1/personal/pair", post(pair))
+        .route("/v1/personal/data", post(move_data))
+        .with_state(runtime)
+}
+
+fn static_file(path: &str) -> Response {
+    let Some((_, bytes)) = UI.iter().find(|(name, _)| *name == path) else {
+        return if path == "index.html" {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Build the frontend before compiling Amem. See the README.",
+            )
+                .into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
+    };
+    let mime = match path.rsplit('.').next().unwrap_or_default() {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    let cache = if path == "index.html" {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
+    (
+        [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, cache)],
+        *bytes,
+    )
+        .into_response()
+}
+
+async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
+    let prompts = runtime.prompts.read();
+    let context = runtime.personal_context.read().expect("personal context").clone();
+    let cfg = runtime.cfg;
+    let (hub, machine) = edge::binding_summary().unzip();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    macro_rules! model {
+        ($name:ident) => { json!({
+            "enabled": cfg.$name.enabled, "model": cfg.$name.model, "base_url": cfg.$name.base_url,
+            "timeout_ms": cfg.$name.timeout_ms, "configured": config::resolve_credentials(cfg.$name.api_key.as_ref(), &cfg.$name.api_key_env).is_configured()
+        }) };
+    }
+    let mut embedding = model!(embedding);
+    embedding["dimensions"] = json!(cfg.embedding.dimensions);
+    embedding["max_dimensions"] = json!(config::EMBEDDING_MAX_DIMENSIONS);
+    embedding["request_dimensions"] = json!(cfg.embedding.request_dimensions);
+    (
+        headers,
+        Json(json!({
+            "data_dir":config::data_dir(), "hub":hub, "machine_id":machine, "sources":cfg.collector.sources,
+            "prompts":prompts, "prompt_defaults":PromptInstructions::defaults(prompts.language), "prompt_limit":MAX_PROMPT_CHARS,
+            "personal_context":context, "personal_context_limit":MAX_PERSONAL_CONTEXT_CHARS,
+            "llm":model!(llm), "embedding":embedding, "reranker":model!(reranker)
+        })),
+    )
+}
+
+async fn read_personal_context(State(runtime): State<Runtime>) -> Api<impl IntoResponse> {
+    let context = runtime.personal_context.read().map_err(|_| failed())?.clone();
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(context)))
+}
+
+pub(crate) async fn save_personal_context_value(
+    runtime: &Runtime,
+    context: PersonalContext,
+) -> Api<PersonalContext> {
+    if [&context.profile, &context.guidelines].into_iter().any(|value| {
+        value.chars().count() > MAX_PERSONAL_CONTEXT_CHARS
+    }) {
+        return Err((StatusCode::BAD_REQUEST, "Personal context is too long"));
+    }
+    let _edit = runtime.begin_edit().await?;
+    let mut stored = load_settings().map_err(|_| failed())?;
+    stored.personal_context = context.clone();
+    save_settings(&stored).map_err(|_| failed())?;
+    *runtime.personal_context.write().map_err(|_| failed())? = context.clone();
+    Ok(context)
+}
+
+async fn save_personal_context(
+    State(runtime): State<Runtime>,
+    Json(input): Json<PersonalContextUpdate>,
+) -> Api<Json<PersonalContext>> {
+    if input.profile.is_none() && input.guidelines.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Supply a profile or general guidelines"));
+    }
+    let current = runtime.personal_context.read().map_err(|_| failed())?.clone();
+    let context = PersonalContext {
+        profile: input.profile.map_or_else(|| current.profile.clone(), |text| text.trim().to_owned()),
+        guidelines: input.guidelines.map_or_else(|| current.guidelines.clone(), |text| text.trim().to_owned()),
+    };
+    save_personal_context_value(&runtime, context).await.map(Json)
+}
+
+async fn read_prompts(State(runtime): State<Runtime>) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], Json(runtime.prompts.read()))
+}
+
+async fn save_prompts(
+    State(runtime): State<Runtime>,
+    Json(update): Json<PromptUpdate>,
+) -> Api<Json<PromptInstructions>> {
+    let _edit = runtime.begin_edit().await?;
+    let mut stored = load_settings().map_err(|_| failed())?;
+    let instructions = stored.prompts.clone().updated(update).ok_or((
+        StatusCode::BAD_REQUEST,
+        "Each prompt must be at most 8000 characters",
+    ))?;
+    if stored.prompts != instructions {
+        stored.prompts = instructions.clone();
+        save_settings(&stored).map_err(|_| failed())?;
+        runtime.prompts.replace(instructions.clone());
+    }
+    Ok(Json(instructions))
+}
+
+async fn models(State(runtime): State<Runtime>, Json(input): Json<Models>) -> Api<StatusCode> {
+    let _edit = runtime.begin_edit().await?;
+    let mut stored = load_settings().map_err(|_| failed())?;
+    for (previous, update) in [
+        (&mut stored.models.llm, input.llm),
+        (&mut stored.models.embedding, input.embedding),
+        (&mut stored.models.reranker, input.reranker),
+    ] {
+        if let Some(mut updated) = update {
+            if updated.api_key.is_none() {
+                updated.api_key = previous.as_ref().and_then(|model| model.api_key.clone());
+            }
+            if let Some(previous) = previous.as_ref() {
+                updated.dimensions = updated.dimensions.or(previous.dimensions);
+                updated.request_dimensions = updated.request_dimensions.or(previous.request_dimensions);
+            }
+            *previous = Some(updated);
+        }
+    }
+    let mut cfg = runtime.cfg.clone();
+    stored.apply(&mut cfg);
+    cfg.validate().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid model URL, name, timeout, or embedding dimensions",
+        )
+    })?;
+    save_settings(&stored).map_err(|_| failed())?;
+    runtime.schedule(Change::Reload)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn sources(
+    State(runtime): State<Runtime>,
+    Json(sources): Json<Vec<CollectorSource>>,
+) -> Api<StatusCode> {
+    if sources.len() > 100
+        || sources
+            .iter()
+            .any(|s| s.adapter.trim().is_empty() || s.path.trim().is_empty())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provide an adapter and local directory for each source",
+        ));
+    }
+    let _edit = runtime.begin_edit().await?;
+    let mut stored = load_settings().map_err(|_| failed())?;
+    stored.sources = Some(sources);
+    save_settings(&stored).map_err(|_| failed())?;
+    runtime.schedule(Change::Reload)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct Pair {
+    hub: String,
+    code: String,
+    #[serde(default)]
+    allow_insecure_http: bool,
+}
+
+async fn pair(State(runtime): State<Runtime>, Json(input): Json<Pair>) -> Api<StatusCode> {
+    if input.hub.len() > 1024 || input.code.len() != 36 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter a Hub URL and a valid pairing code",
+        ));
+    }
+    let _edit = runtime.begin_edit().await?;
+    edge::enroll(&input.hub, &input.code, input.allow_insecure_http)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Pairing failed. Check the Hub address and pairing code.",
+            )
+        })?;
+    runtime.schedule(Change::Reload)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct Move {
+    path: String,
+}
+
+async fn move_data(State(runtime): State<Runtime>, Json(input): Json<Move>) -> Api<StatusCode> {
+    let _edit = runtime.begin_edit().await?;
+    let path = config::expand_tilde(input.path.trim());
+    if !path.is_absolute()
+        || std::env::var_os("AMEM_PERSONAL_DATA_DIR").is_some()
+        || path.starts_with(config::data_dir())
+        || config::data_dir().starts_with(&path)
+        || (path.exists() && fs::read_dir(&path).map_or(true, |mut files| files.next().is_some()))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Choose a new, empty absolute directory and clear the AMEM_PERSONAL_DATA_DIR override",
+        ));
+    }
+    runtime.schedule(Change::Move(path))?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{guard, Access};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        middleware,
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn local_api_requires_a_same_origin_browser_or_a_bearer() {
+        let app = Router::new().route("/v1/check", get(|| async {})).layer(
+            middleware::from_fn_with_state(
+                Access::new("127.0.0.1:47319".parse().unwrap(), "test-token".into()),
+                guard,
+            ),
+        );
+        for (host, site, token, expected) in [
+            ("127.0.0.1:47319", Some("same-origin"), None, StatusCode::OK),
+            (
+                "127.0.0.1:47319",
+                None,
+                Some("Bearer test-token"),
+                StatusCode::OK,
+            ),
+            ("127.0.0.1:47319", None, None, StatusCode::UNAUTHORIZED),
+            (
+                "127.0.0.1:47319",
+                Some("cross-site"),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "example.invalid:47319",
+                Some("same-origin"),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = Request::builder().uri("/v1/check").header("host", host);
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            if let Some(token) = token {
+                request = request.header("authorization", token);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TranscriptQuery {
+    q: Option<String>,
+    memory_id: Option<String>,
+}
+
+pub(crate) async fn transcript(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<TranscriptQuery>,
+) -> Api<Json<Value>> {
+    if id.is_empty()
+        || id.len() > 2048
+        || query.q.as_ref().is_some_and(|q| q.len() > 512)
+        || query.memory_id.as_ref().is_some_and(|memory| memory.len() > 128)
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid session"));
+    }
+    let Some((adapter, canonical)) = local_source(&state, &id) else {
+        return Err((StatusCode::NOT_FOUND, "No local transcript"));
+    };
+    tokio::task::spawn_blocking(move || {
+        let turns = load_visible(&adapter, &canonical, &id)?;
+        if query.q.is_none() && query.memory_id.is_none() {
+            return Ok(Json(json!({ "turns": turns })));
+        }
+        let mut evidence = None;
+        if let Some(memory) = query.memory_id {
+            let mut origins = state.store.recall_origins(std::iter::once(memory.as_str()))
+                .map_err(|_| failed())?;
+            if origins.remove(&memory).and_then(|origin| origin.session)
+                .is_some_and(|session| session.session.session_id == id)
+            {
+                evidence = state.store.history_text(&memory).map_err(|_| failed())?.map(|text| text.text);
+            }
+        }
+        Ok(Json(transcript_scene(turns, query.q.as_deref().unwrap_or_default(), evidence.as_deref())))
+    })
+    .await
+    .map_err(|_| failed())?
+}
+
+fn transcript_scene(turns: Vec<adapters::TranscriptTurn>, query: &str, history: Option<&str>) -> Value {
+    let visible: Vec<_> = turns.into_iter()
+        .filter(|turn| matches!(turn.role.as_str(), "user" | "assistant" | "agent_handoff") && !turn.text.is_empty())
+        .collect();
+    let evidence = history.and_then(|text| text.split_once("\n\n来源摘录\n"))
+        .map(|(_, quote)| quote.trim()).filter(|text| !text.is_empty());
+    let evidence_match = evidence.and_then(|text| {
+        let mut matches = visible.iter().enumerate().filter_map(|(index, turn)| {
+            turn.text.find(text).map(|offset| (index, offset))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some((first, "evidence"))
+    });
+    let query = query.trim().to_lowercase();
+    let historical = history.filter(|text| text.starts_with("用户\n") || text.starts_with("助手\n"));
+    let in_history = |turn: &adapters::TranscriptTurn| historical.is_some_and(|text| {
+        turn.text.chars().take(12).count() == 12 && text.contains(turn.text.trim())
+    });
+    let term_match = || {
+        if query.is_empty() {
+            return None;
+        }
+        visible.iter().enumerate().filter_map(|(index, turn)| {
+            let lower = turn.text.to_lowercase();
+            let offset = lower.find(&query)?;
+            Some((index, lower[..offset].chars().count(), in_history(turn)))
+        }).min_by_key(|(index, _, belongs)| (!belongs, visible[*index].role != "user"))
+            .map(|(index, chars, _)| ((index, chars), "query"))
+    };
+    let evidence_match = evidence_match.map(|((index, offset), how)| {
+        ((index, visible[index].text[..offset].chars().count()), how)
+    });
+    let history_match = || visible.iter().position(in_history).map(|index| ((index, 0), "evidence"));
+    let Some(((anchor, offset), matched_by)) = evidence_match.or_else(term_match).or_else(history_match) else {
+        return json!({ "turns": [] });
+    };
+    let start = anchor.saturating_sub(1);
+    let end = (anchor + 2).min(visible.len());
+    let preview = visible[start..end].iter().enumerate().map(|(index, original)| {
+        let mut turn = original.clone();
+        let skip = if start + index == anchor {
+            offset.saturating_sub(120)
+        } else { 0 };
+        let mut text = turn.text.chars().skip(skip);
+        let excerpt: String = text.by_ref().take(460).collect();
+        turn.text = format!("{}{excerpt}{}", if skip > 0 { "…" } else { "" },
+            if text.next().is_some() { "…" } else { "" });
+        turn
+    }).collect::<Vec<_>>();
+    json!({ "turns": preview, "anchor_turn": visible[anchor].turn_index, "matched_by": matched_by })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AnnotateTurnRequest {
+    turn_index: usize,
+    source_signature: String,
+    text: String,
+}
+
+pub(crate) async fn annotate_turn(
+    State(state): State<AppState>, Path(id): Path<String>, Json(request): Json<AnnotateTurnRequest>,
+) -> Api<Json<Value>> {
+    let text = request.text.trim();
+    if id.is_empty() || id.len() > 2048 || request.turn_index == 0 || text.is_empty()
+        || text.chars().take(1201).count() > 1200 || request.source_signature.len() != 64
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid turn annotation"));
+    }
+    let text = crate::quality::redact(text).into_owned();
+    let (adapter, source) = local_source(&state, &id)
+        .ok_or((StatusCode::NOT_FOUND, "No local transcript"))?;
+    let store = state.store.clone();
+    let owner = id.clone();
+    let receipt = tokio::task::spawn_blocking(move || {
+        let turns = load_visible(&adapter, &source, &owner)?;
+        let turn = turns.iter().find(|turn| turn.turn_index == request.turn_index && is_dialogue(turn))
+            .ok_or((StatusCode::NOT_FOUND, "Conversation turn not found"))?;
+        if config::sha256_hex(&turn.text) != request.source_signature {
+            return Err((StatusCode::CONFLICT, "Conversation changed. Reopen the source turn and try again."));
+        }
+        let note = crate::storage::sqlite::TurnAnnotation {
+            turn_index: turn.turn_index, text, evidence: turn.text.chars().take(900).collect(),
+        };
+        store.save_turn_annotation(&owner, &note, &request.source_signature).map_err(|_| failed())?
+            .ok_or((StatusCode::NOT_FOUND, "Conversation not found"))
+    }).await.map_err(|_| failed())??;
+    if let Err(cause) = server::reload_graph_async(&state).await {
+        tracing::warn!(%cause, "turn annotation saved; graph refresh failed");
+    }
+    state.telemetry.publish("memory_ingested", json!({"memory_id":receipt.memory_id,"source":"turn_annotation"}));
+    state.telemetry.publish("session_updated", json!({"session_id":id}));
+    Ok(Json(json!(receipt)))
+}
+
+fn codex_titles(cfg: &AppConfig) -> HashMap<String, String> {
+    let mut homes = vec![config::home_dir().join(".codex")];
+    if let Some(home) = std::env::var_os("CODEX_HOME") {
+        homes.push(PathBuf::from(home));
+    }
+    for source in &cfg.collector.sources {
+        if source.adapter == "codex" {
+            let sessions = config::expand_tilde(&source.path);
+            if sessions.file_name().is_some_and(|name| name == "sessions") {
+                if let Some(home) = sessions.parent() {
+                    homes.push(home.to_path_buf());
+                }
+            }
+        }
+    }
+    let mut titles = HashMap::new();
+    for home in homes {
+        let Ok(index) = fs::File::open(home.join("session_index.jsonl")) else {
+            continue;
+        };
+        for line in BufReader::new(index.take(8 * 1024 * 1024))
+            .lines()
+            .map_while(Result::ok)
+        {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let (Some(id), Some(title)) = (value["id"].as_str(), value["thread_name"].as_str())
+            else {
+                continue;
+            };
+            if let Some(title) = native_title(title) {
+                titles.insert(id.to_owned(), title);
+            }
+        }
+    }
+    titles
+}
+
+fn native_title(text: &str) -> Option<String> {
+    let text = crate::quality::omit_context(text);
+    if text.starts_with("<task-notification") {
+        return None;
+    }
+    let text = crate::quality::redact(text);
+    (!text.trim().is_empty()).then(|| text.trim().chars().take(240).collect())
+}
+
+fn workbuddy_titles() -> HashMap<String, String> {
+    let path = config::home_dir().join(".workbuddy").join("workbuddy.db");
+    let Ok(db) =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return HashMap::new();
+    };
+    let Ok(mut stmt) = db.prepare("SELECT id, COALESCE(NULLIF(TRIM(custom_title), ''), title) FROM sessions WHERE deleted_at IS NULL") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return HashMap::new();
+    };
+    rows.filter_map(Result::ok)
+        .filter_map(|(id, title)| Some((id, native_title(title.as_deref()?)?)))
+        .collect()
+}
+
+fn title_for(
+    state: &AppState,
+    session: &Value,
+    codex: &HashMap<String, String>,
+    workbuddy: &HashMap<String, String>,
+) -> Option<String> {
+    static NATIVE_ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let id = session["session_id"].as_str()?;
+    if session["agent_product"].as_str()? == "codex" {
+        // Desktop can place a secondary rollout identifier after the thread UUID.
+        let uuid = NATIVE_ID.get_or_init(|| {
+            regex::Regex::new(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}").unwrap()
+        });
+        return uuid
+            .find_iter(id)
+            .find_map(|token| codex.get(token.as_str()).cloned());
+    }
+    if let Some(title) = id
+        .strip_prefix("workbuddy:")
+        .and_then(|id| workbuddy.get(id))
+    {
+        return Some(title.clone());
+    }
+    let (adapter, path) = local_source(state, id)?;
+    if adapter == "grok-build" {
+        return crate::collector::grok_build::title(&path).as_deref().and_then(native_title);
+    }
+    if adapter == "copilot" {
+        return crate::collector::copilot::title(&path).as_deref().and_then(native_title);
+    }
+    if adapter == "trae-summary" {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    for line in BufReader::new(file.take(96 * 1024))
+        .lines()
+        .take(96)
+        .map_while(Result::ok)
+    {
+        let Ok(row) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else {
+            continue;
+        };
+        let explicit = matches!(
+            row["type"].as_str(),
+            Some("custom-title" | "session-meta" | "session_meta" | "session" | "session_start")
+        );
+        if let Some(title) = row["sessionTitle"]
+            .as_str()
+            .or_else(|| row["customTitle"].as_str())
+            .or_else(|| {
+                row["aiTitle"]
+                    .as_str()
+                    .filter(|_| row["type"] == "ai-title")
+            })
+            .or_else(|| {
+                explicit
+                    .then(|| {
+                        row["title"]
+                            .as_str()
+                            .or_else(|| row["payload"]["title"].as_str())
+                    })
+                    .flatten()
+            })
+            .and_then(native_title)
+        {
+            return Some(title);
+        }
+    }
+    None
+}
+
+pub(crate) async fn overview(
+    State(state): State<AppState>,
+    query: Query<crate::daemon::desk::ChainQuery>,
+) -> Api<Json<Value>> {
+    let Json(index) = crate::daemon::desk::overview(State(state.clone()), query).await?;
+    let mut value = serde_json::to_value(index).map_err(|_| failed())?;
+    value = tokio::task::spawn_blocking(move || {
+        let titles = codex_titles(&state.cfg);
+        let workbuddy = workbuddy_titles();
+        if let Some(sessions) = value["sessions"].as_array_mut() {
+            for session in sessions {
+                if let Some(title) = title_for(&state, session, &titles, &workbuddy) {
+                    session["native_title"] = json!(title);
+                }
+            }
+        }
+        value
+    })
+    .await
+    .map_err(|_| failed())?;
+    Ok(Json(value))
+}
+
+pub(crate) async fn session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    query: Query<crate::daemon::desk::ChainQuery>,
+) -> Api<Json<Value>> {
+    let Json(chain) =
+        crate::daemon::desk::session(State(state.clone()), Path(id.clone()), query).await?;
+    let mut value = serde_json::to_value(chain).map_err(|_| failed())?;
+    value = tokio::task::spawn_blocking(move || {
+        let available = local_source(&state, &id).is_some_and(|(adapter, _)| adapter != "trae-summary");
+        if let Some(title) = title_for(
+            &state,
+            &value["session"],
+            &codex_titles(&state.cfg),
+            &workbuddy_titles(),
+        ) {
+            value["session"]["native_title"] = json!(title);
+        }
+        value["transcript_available"] = json!(available);
+        value
+    })
+    .await
+    .map_err(|_| failed())?;
+    Ok(Json(value))
+}

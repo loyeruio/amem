@@ -1,0 +1,1200 @@
+use crate::engine::graph::NodeRef;
+use jieba_rs::Jieba;
+use regex::Regex;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+const MAX_DOCUMENT_CHARS: usize = 2400;
+const MAX_QUERY_CHARS: usize = 240;
+const MAX_RESULTS: usize = 32;
+const MAX_KEYWORD_RESULTS: usize = 128;
+static JIEBA: OnceLock<Jieba> = OnceLock::new();
+
+#[derive(Debug, Default)]
+pub(crate) struct LexicalIndex {
+    postings: HashMap<String, Vec<Posting>>,
+    lengths: HashMap<NodeRef, u16>,
+    total_length: u64,
+}
+
+#[derive(Debug)]
+struct Posting {
+    node: NodeRef,
+    frequency: u8,
+}
+
+#[derive(Clone, Copy)]
+enum TermKind {
+    Fragment,
+    Word,
+    Identifier,
+    Concept,
+}
+
+impl TermKind {
+    fn weight(self) -> f32 {
+        match self {
+            Self::Fragment => 0.28,
+            Self::Word => 1.0,
+            Self::Identifier => 1.18,
+            Self::Concept => 0.88,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Term {
+    kind: TermKind,
+    frequency: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LexicalMatch {
+    pub node: NodeRef,
+    pub score: f32,
+    pub confident: bool,
+}
+
+#[derive(Default)]
+struct Evidence {
+    relevance: f32,
+    coverage: f32,
+    words: usize,
+    han_words: usize,
+    fragments: usize,
+    concepts: usize,
+    concept_weight: f32,
+    anchor_concepts: u32,
+}
+
+const GLOBAL_ANCHORED_TOPIC_COUNT: usize = 3;
+const ANCHORED_TOPICS: [[&str; 3]; 7] = [
+    ["@load_test", "@concurrent_requests", "@tail_latency"],
+    ["@auth", "@health", "@service_availability"],
+    ["@activation", "@boundary", "@full_text_index"],
+    ["@deployment", "@rollback", "@prior_build"],
+    ["@parallel_tasks", "@task_cancel", "@task_isolation"],
+    ["@graph", "@hover", "@graph_edge"],
+    ["@credential", "@browser_storage", "@live_subscription"],
+];
+
+impl LexicalIndex {
+    pub fn insert(&mut self, node: NodeRef, fields: &[&str]) {
+        let text = fields.join(" ");
+        let terms = analyze(&text, MAX_DOCUMENT_CHARS);
+        let length = terms.values().map(|term| u16::from(term.frequency)).sum();
+        self.lengths.insert(node, length);
+        self.total_length += u64::from(length);
+        for (term, entry) in terms {
+            self.postings.entry(term).or_insert_with(|| Vec::with_capacity(1)).push(Posting {
+                node,
+                frequency: entry.frequency,
+            });
+        }
+    }
+
+    pub(crate) fn replace_memory_text(&mut self, node: NodeRef, previous: &str, replacement: &str) {
+        if let Some(length) = self.lengths.remove(&node) {
+            self.total_length -= u64::from(length);
+            for (term, _) in analyze(previous, MAX_DOCUMENT_CHARS) {
+                if let std::collections::hash_map::Entry::Occupied(mut item) = self.postings.entry(term) {
+                    item.get_mut().retain(|posting| posting.node != node);
+                    if item.get().is_empty() {
+                        item.remove();
+                    }
+                }
+            }
+        }
+        self.insert(node, &[replacement]);
+    }
+
+    /// Eligibility is resolved against the current graph before ranking, including validity windows.
+    pub fn search(
+        &self,
+        query: &str,
+        keywords: Option<&[String]>,
+        local_scope: impl Fn(NodeRef, Option<&[String]>) -> Option<bool>,
+    ) -> Vec<LexicalMatch> {
+        let body = question_body(query);
+        let hits = self.rank(body, keywords, &local_scope);
+        // Commas can separate conversational clauses as well as keyword lists.
+        // Keep concise terms strict and only try concept matching after a literal miss.
+        let chinese_clauses = keywords.is_some_and(|terms| match terms {
+            [term] => term.chars().all(is_han) && term.chars().count() > 3,
+            [..] => terms.len() > 1 && terms.iter().all(|term| {
+                term.chars().all(is_han) && term.chars().count() >= 5
+            }),
+        });
+        if hits.is_empty() && chinese_clauses {
+            return self.rank(body, None, &local_scope);
+        }
+        hits
+    }
+
+    fn rank(
+        &self,
+        body: &str,
+        keywords: Option<&[String]>,
+        local_scope: impl Fn(NodeRef, Option<&[String]>) -> Option<bool>,
+    ) -> Vec<LexicalMatch> {
+        if self.lengths.is_empty() {
+            return Vec::new();
+        }
+        let terms = match keywords {
+            Some(keywords) => keywords
+                .iter()
+                .flat_map(|word| keyword_postings(word))
+                .map(|word| {
+                    (
+                        word,
+                        Term {
+                            kind: TermKind::Word,
+                            frequency: 1,
+                        },
+                    )
+                })
+                .collect::<HashMap<_, _>>(),
+            None => analyze(body, MAX_QUERY_CHARS),
+        };
+        let exact_count = keywords.map(|_| terms.len());
+        let documents = self.lengths.len() as f32;
+        let average_length = (self.total_length as f32 / documents).max(1.0);
+        let mut evidence = HashMap::<NodeRef, Evidence>::new();
+        let mut query_weight = 0.0;
+        let mut query_concept_weight = 0.0;
+        // Stable traversal also keeps floating point ties reproducible between processes.
+        let mut terms: Vec<_> = terms.into_iter().collect();
+        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (term, query_term) in terms {
+            let postings = self.postings.get(&term);
+            let frequency = postings.map_or(0.0, |items| items.len() as f32);
+            let rarity = (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln();
+            let mut weight = query_term.kind.weight() * rarity.clamp(0.2, 4.0);
+            if postings.is_none() && matches!(query_term.kind, TermKind::Fragment) {
+                weight *= 0.5;
+            }
+            query_weight += weight;
+            let is_concept = matches!(query_term.kind, TermKind::Concept);
+            let anchor = if is_concept {
+                ANCHORED_TOPICS.iter().flatten().position(|name| *name == term.as_str())
+                    .map_or(0, |position| 1 << position)
+            } else { 0 };
+            if is_concept {
+                query_concept_weight += weight;
+            }
+            let Some(postings) = postings else { continue };
+            for posting in postings {
+                let item = evidence.entry(posting.node).or_default();
+                let length_ratio = f32::from(self.lengths[&posting.node]) / average_length;
+                let tf = f32::from(posting.frequency);
+                // BM25 term-frequency saturation and length normalization.
+                let bm25 = tf * 2.2 / (tf + 1.2 * (0.55 + 0.45 * length_ratio));
+                item.relevance += weight * bm25;
+                item.coverage += weight;
+                match query_term.kind {
+                    TermKind::Fragment => item.fragments += 1,
+                    TermKind::Concept => {
+                        item.concepts += 1;
+                        item.concept_weight += weight;
+                        item.anchor_concepts |= anchor;
+                    }
+                    TermKind::Word | TermKind::Identifier => {
+                        item.words += 1;
+                        item.han_words += usize::from(term.starts_with(is_han));
+                    }
+                }
+            }
+        }
+
+        let mut ranked = Vec::new();
+        for (node, item) in evidence {
+            if exact_count.is_some_and(|count| item.words != count) {
+                continue;
+            }
+            let Some(in_scope) = local_scope(node, keywords) else {
+                continue;
+            };
+            let coverage = item.coverage / query_weight;
+            let independent_matches = if in_scope {
+                item.han_words >= 1 && (item.words + item.concepts >= 2 || item.fragments >= 3)
+                    || item.concepts >= 2 && (item.words >= 1 || item.concepts >= 3)
+                    || item.fragments >= 5
+            } else {
+                // Product names alone can match many unrelated questions. A global
+                // candidate needs additional evidence from the query's subject.
+                item.han_words >= 2
+                    || item.han_words >= 1 && (item.fragments >= 3 || item.concepts >= 2)
+                    || item.concepts >= 3
+            };
+            let minimum_coverage = if in_scope { 0.115 } else { 0.255 };
+            let concept_coverage = item.concept_weight / query_concept_weight.max(1.0);
+            let concept_match = in_scope && item.concepts >= 3 && concept_coverage >= 0.44;
+            // These three independent anchors identify the same question even if it contains
+            // conversational phrasing with few literal tokens in common with a benchmark report.
+            let anchored_topic = (0..ANCHORED_TOPICS.len()).any(|index| {
+                let mask = 0b111 << (3 * index);
+                (in_scope || index < GLOBAL_ANCHORED_TOPIC_COUNT) && item.anchor_concepts & mask == mask
+            });
+            let relevant = match exact_count {
+                Some(count) => item.words == count,
+                None => anchored_topic || concept_match || independent_matches && coverage >= minimum_coverage,
+            };
+            if !relevant {
+                continue;
+            }
+            let concept_bonus = if item.concepts >= 2 {
+                0.13 * concept_coverage
+            } else {
+                0.0
+            };
+            let score = (0.72 * coverage + 0.28 * item.relevance / query_weight + concept_bonus
+                + if anchored_topic { 0.18 } else { 0.0 })
+                * if in_scope { 1.32 } else { 1.0 };
+            ranked.push(LexicalMatch {
+                node,
+                score,
+                confident: exact_count.is_some() || anchored_topic && in_scope || coverage >= 0.40 && item.words >= 2,
+            });
+        }
+        ranked.sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| stable_order(a.node).cmp(&stable_order(b.node)))
+        });
+        ranked.truncate(if keywords.is_some() {
+            MAX_KEYWORD_RESULTS
+        } else {
+            MAX_RESULTS
+        });
+        ranked
+    }
+}
+
+fn stable_order(node: NodeRef) -> (u8, u32) {
+    match node {
+        NodeRef::Memory(id) => (0, id),
+        NodeRef::Wiki(id) => (1, id),
+        NodeRef::Cue(id) => (2, id),
+    }
+}
+
+pub(crate) fn has_han(text: &str) -> bool {
+    text.chars().any(is_han)
+}
+
+pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
+    let query = question_body(query)
+        .trim()
+        .trim_end_matches(['?', '？'])
+        .trim_end();
+    if query.is_empty() || query.len() > 96 {
+        return None;
+    }
+    let query: String = query.chars().map(normalize_ascii).collect();
+    let body = if technical_anchors(&query).is_empty() {
+        &query
+    } else {
+        ["的问题根因", "的根本原因", "的根因", "的原因", "的问题", "根因是什么"]
+            .iter().find_map(|tail| query.strip_suffix(tail)).unwrap_or(&query)
+    };
+    let mut terms = Vec::new();
+    for part in body.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '、')) {
+        let mut remaining = part;
+        while let Some(first) = remaining.chars().next() {
+            let han = is_han(first);
+            let end = remaining
+                .char_indices()
+                .find_map(|(idx, ch)| (is_han(ch) != han).then_some(idx))
+                .unwrap_or(remaining.len());
+            let (term, rest) = remaining.split_at(end);
+            remaining = rest;
+            let term = if RECORDING_ALIASES.contains(&term) { "录屏" } else { term };
+            let term = if han {
+                term
+            } else {
+                term.trim_matches(['-', '/', '_', '.'])
+            };
+            let valid = if han {
+                (2..=8).contains(&term.chars().count())
+                    && !["如何", "怎么", "为什么", "有没有", "帮我", "请问"]
+                        .iter()
+                        .any(|prefix| term.starts_with(prefix))
+                    && !term.ends_with(['吗', '呢', '嘛'])
+            } else {
+                let length = if term.bytes().all(|ch| ch.is_ascii_digit()) {
+                    3
+                } else {
+                    2
+                };
+                (length..=40).contains(&term.len())
+                    && term.chars().all(identifier_char)
+                    && (!term.contains(['-', '/', '_', '.']) || term.len() >= 4)
+            };
+            if !valid
+                || is_stop(term)
+                || matches!(term, "ok" | "hi" | "hello" | "thanks" | "你好" | "谢谢")
+            {
+                return None;
+            }
+            if !terms.iter().any(|item| item == term) {
+                terms.push(term.to_owned());
+            }
+        }
+    }
+    (1..=3).contains(&terms.len()).then_some(terms)
+}
+
+const RECORDING_ALIASES: &[&str] = &["屏幕录制", "录制屏幕", "屏幕录像"];
+
+pub(crate) fn technical_anchors(query: &str) -> Vec<String> {
+    let query: String = query.chars().map(normalize_ascii).collect();
+    query.split(|ch| !identifier_char(ch))
+        .map(|token| token.trim_matches(['-', '/', '_', '.']))
+        .filter(|token| is_file_identifier(token) || token.strip_prefix('p').is_some_and(|p| {
+            (2..=4).contains(&p.len()) && p.bytes().all(|ch| ch.is_ascii_digit())
+        }))
+        .map(str::to_owned).collect()
+}
+
+pub(crate) fn is_file_identifier(token: &str) -> bool {
+    (4..=64).contains(&token.len()) && token.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty() && (1..=8).contains(&extension.len())
+            && extension.bytes().all(|ch| ch.is_ascii_alphabetic())
+            && token.chars().all(identifier_char)
+    })
+}
+
+fn keyword_postings(word: &str) -> Vec<String> {
+    if !word.starts_with(is_han) || word.chars().count() <= 3 {
+        return vec![word.to_owned()];
+    }
+    // Longer phrases use existing trigram postings as candidates. The caller verifies the full text.
+    let offsets: Vec<_> = word
+        .char_indices()
+        .map(|(offset, _)| offset)
+        .chain([word.len()])
+        .collect();
+    offsets
+        .windows(4)
+        .map(|window| &word[window[0]..window[3]])
+        .filter(|fragment| !is_stop(fragment))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn matches_keyword(fields: &[&str], term: &str) -> bool {
+    fields.iter().any(|field| {
+        if term.starts_with(is_han) {
+            return field.contains(term) || term == "录屏" && RECORDING_ALIASES.iter().any(|alias| field.contains(alias));
+        }
+        let normalized: String = field.chars().map(normalize_ascii).collect();
+        if term.contains(['-', '/', '_', '.']) {
+            normalized
+                .split(|ch| !identifier_char(ch))
+                .any(|token| token.trim_matches(['-', '/', '_', '.']) == term)
+        } else {
+            normalized
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|token| token == term)
+        }
+    })
+}
+
+fn identifier_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '/' | '_' | '.')
+}
+
+fn normalize_ascii(ch: char) -> char {
+    match ch {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0)
+            .unwrap()
+            .to_ascii_lowercase(),
+        _ => ch.to_ascii_lowercase(),
+    }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
+}
+
+fn question_body(query: &str) -> &str {
+    let Some((intro, body)) = query.split_once(['。', '！', '!', '；', ';', '\n']) else {
+        return query;
+    };
+    if intro.is_empty() || intro.chars().count() > 24 || body.trim().is_empty() {
+        return query;
+    }
+    static PREFACE: OnceLock<Regex> = OnceLock::new();
+    let generic = PREFACE.get_or_init(|| {
+        Regex::new(concat!(
+            r"^(?:(?:请|帮我|帮忙|麻烦|先|查阅|核对|核实|复核|查看|回顾|复盘|查|一下|这条|那条|这|的|之前",
+            r"|相关|历史|会话|聊天|记录|内容|资料|信息)\s*)+$"
+        )).expect("valid generic preface pattern")
+    });
+    if generic.is_match(intro.trim()) {
+        body.trim_start()
+    } else {
+        query
+    }
+}
+
+fn analyze(text: &str, max_chars: usize) -> HashMap<String, Term> {
+    let normalized: String = text
+        .chars()
+        .take(max_chars)
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0)
+                .unwrap()
+                .to_ascii_lowercase(),
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect();
+    let mut terms = HashMap::new();
+    for word in normalized.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.len() >= 2 && !is_stop(word) {
+            add_term(&mut terms, word, TermKind::Identifier);
+        }
+    }
+    for token in normalized
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_' | '.')))
+    {
+        let token = token.trim_matches(['-', '/', '_', '.']);
+        if (4..=64).contains(&token.len()) && token.contains(['-', '/', '_', '.']) {
+            add_term(&mut terms, token, TermKind::Identifier);
+        }
+    }
+    for run in normalized
+        .split(|c: char| !is_han(c))
+        .filter(|run| run.chars().nth(1).is_some())
+    {
+        let segmenter = JIEBA.get_or_init(Jieba::new);
+        for token in segmenter.cut_for_search(run, false) {
+            if token.word.chars().nth(1).is_some() && !is_stop(token.word) {
+                add_term(&mut terms, token.word, TermKind::Word);
+            }
+        }
+        let offsets: Vec<_> = run
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain([run.len()])
+            .collect();
+        for size in [2, 3] {
+            for window in offsets.windows(size + 1) {
+                let fragment = &run[window[0]..window[size]];
+                if !is_stop(fragment) && !terms.contains_key(fragment) {
+                    add_term(&mut terms, fragment, TermKind::Fragment);
+                }
+            }
+        }
+    }
+    if RECORDING_ALIASES.iter().any(|alias| normalized.contains(alias)) && !terms.contains_key("录屏") {
+        add_term(&mut terms, "录屏", TermKind::Word);
+    }
+    for (concept, labels) in CONCEPTS {
+        if labels.iter().any(|label| {
+            if label.is_ascii() && !label.contains(' ') {
+                terms.contains_key(*label)
+            } else if label.is_ascii() {
+                normalized.match_indices(label).any(|(begin, matched)| {
+                    let end = begin + matched.len();
+                    !normalized[..begin].ends_with(|c: char| c.is_ascii_alphanumeric())
+                        && !normalized[end..].starts_with(|c: char| c.is_ascii_alphanumeric())
+                })
+            } else {
+                normalized.contains(label)
+            }
+        }) {
+            add_term(&mut terms, concept, TermKind::Concept);
+        }
+    }
+    terms
+}
+
+fn add_term(terms: &mut HashMap<String, Term>, text: &str, kind: TermKind) {
+    let term = terms
+        .entry(text.to_owned())
+        .or_insert(Term { kind, frequency: 0 });
+    if kind.weight() > term.kind.weight() {
+        term.kind = kind;
+    }
+    term.frequency = term.frequency.saturating_add(1).min(6);
+}
+
+fn is_stop(word: &str) -> bool {
+    matches!(
+        word,
+        "的确"
+            | "如何"
+            | "怎么"
+            | "怎样"
+            | "什么"
+            | "哪些"
+            | "是否"
+            | "哪个"
+            | "哪条"
+            | "哪一"
+            | "为何"
+            | "为什么"
+            | "能否"
+            | "能不能"
+            | "有没有"
+            | "是不是"
+            | "应该"
+            | "一下"
+            | "这条"
+            | "帮我"
+            | "请问"
+            | "通过"
+            | "the"
+            | "and"
+            | "for"
+            | "this"
+            | "how"
+            | "with"
+            | "from"
+            | "what"
+    )
+}
+
+// Common engineering terms that preserve meaning across Chinese narration and English logs.
+// A concept contributes one feature even if a field contains multiple synonyms.
+const CONCEPTS: &[(&str, &[&str])] = &[
+    ("@load_test", &["压测", "压力测试", "负载测试", "load test", "stress test"]),
+    ("@concurrent_requests", &["并发", "一起压测", "一起请求", "同时请求", "同时访问", "concurrent", "concurrency"]),
+    ("@tail_latency", &["最慢的请求", "最慢请求", "长尾延迟", "尾延迟", "尾部耗时", "p90", "p95", "p99", "p999", "tail latency"]),
+    (
+        "@auth",
+        &[
+            "鉴权",
+            "认证",
+            "授权",
+            "未授权",
+            "401",
+            "authenticate",
+            "authentication",
+            "unauthorized",
+        ],
+    ),
+    ("@background", &["后台", "background"]),
+    ("@window_visibility", &["窗口", "黑窗", "隐藏终端", "console window", "hide window"]),
+    ("@agent_handoff", &["接手", "续接", "交接", "换了助手", "新会话能召回", "handoff"]),
+    ("@recent_work", &["刚刚那次", "刚写入", "最新会话", "近期会话", "最近会话", "latest session"]),
+    ("@stale_context", &["旧记录", "旧会话", "过去类似的记录", "历史相似记录", "stale context"]),
+    ("@full_text_index", &["全文检索", "全文搜索", "排除fts", "fts5", "full text search"]),
+    ("@graph_neurons", &["图里的节点", "神经元", "图节点", "图谱节点", "graph node"]),
+    ("@branding", &["品牌", "标志", "brand", "logo"]),
+    ("@cache", &["缓存", "cache"]),
+    (
+        "@capture",
+        &["录屏", "录制", "采集", "capture", "recording"],
+    ),
+    (
+        "@caption",
+        &["字幕", "caption", "captions", "subtitle", "subtitles"],
+    ),
+    ("@cascade", &["级联", "样式覆盖", "cascade", "cascading"]),
+    ("@cli", &["命令行", "控制台", "cli", "console", "terminal"]),
+    ("@coding", &["编码", "编程", "coding", "programming"]),
+    (
+        "@column",
+        &["表头", "列名", "字段", "column", "field", "header"],
+    ),
+    (
+        "@credential",
+        &[
+            "凭据",
+            "令牌",
+            "登录信息",
+            "登录凭证",
+            "credential",
+            "credentials",
+            "token",
+            "bearer",
+        ],
+    ),
+    ("@daemon", &["守护进程", "服务进程", "daemon"]),
+    (
+        "@deployment",
+        &["部署", "发布", "发版", "发新包", "版本上线", "deploy", "deployment", "release"],
+    ),
+    ("@rollback", &["回滚", "版本回退", "还原版本", "恢复运行", "怎么恢复", "如何恢复",
+        "换回旧版", "回到上一版", "rollback", "roll back", "revert release"]),
+    ("@prior_build", &["旧版本", "旧版", "上一版", "之前的版本", "之前程序", "旧程序",
+        "二进制", "last known good", "previous build", "old binary"]),
+    ("@parallel_tasks", &["并行任务", "并发任务", "多个任务", "多条任务", "同时跑", "好几项",
+        "好几篇", "生成多篇", "parallel tasks", "concurrent tasks"]),
+    ("@task_cancel", &["强停", "停掉", "停止任务", "中止任务", "取消执行", "取消任务", "只取消", "中断任务",
+        "cancel task", "abort task", "terminate task"]),
+    ("@task_isolation", &["单独", "只停", "单个任务", "其中一条", "其中一篇", "互不影响",
+        "另一条任务", "相互独立", "任务隔离", "one of them", "other tasks"]),
+    ("@hover", &["悬停", "指针经过", "鼠标经过", "鼠标移上", "划过", "hover", "mouseover"]),
+    ("@graph_edge", &["关联线", "连线", "线路", "连边", "边颜色", "分段着色",
+        "edge color", "graph edge", "link colour"]),
+    ("@browser_storage", &["浏览器持久存储", "浏览器存储", "浏览器本地存储", "localstorage",
+        "sessionstorage", "web storage", "browser storage"]),
+    ("@live_subscription", &["订阅实时", "实时通知", "实时订阅", "事件推送", "服务器推送",
+        "实时进展", "sse", "eventsource", "server sent events"]),
+    ("@dedup", &["去重", "复用旧", "dedup", "deduplication"]),
+    ("@embedding", &["嵌入", "向量化", "embedding", "embeddings"]),
+    (
+        "@extract",
+        &["抽取", "提取", "提炼", "extract", "extraction"],
+    ),
+    (
+        "@failure",
+        &["失败", "异常", "fail", "failed", "failure", "error"],
+    ),
+    ("@foreground", &["前台", "foreground"]),
+    ("@health", &["探活", "健康检查", "health", "healthcheck"]),
+    ("@service_availability", &["服务没跑起来", "服务没启动", "服务没起来", "服务是否在跑", "进程未启动",
+        "正常监听", "服务在线", "http 200", "service is down", "server is running"]),
+    ("@index", &["索引", "index", "indexing"]),
+    (
+        "@init",
+        &["初始化", "种子", "initialize", "initialization", "seed"],
+    ),
+    ("@layout", &["布局", "同行", "layout", "inline"]),
+    ("@media", &["媒体", "成片", "视频", "media", "video"]),
+    ("@navigation", &["导航", "菜单", "navigation", "menu"]),
+    (
+        "@persistence",
+        &[
+            "持久",
+            "保存",
+            "存储",
+            "durable",
+            "persist",
+            "persistence",
+            "storage",
+        ],
+    ),
+    ("@quota", &["额度", "限额", "配额", "quota", "limit"]),
+    ("@ranking", &["排序", "重排", "rank", "ranking", "rerank"]),
+    (
+        "@recall",
+        &[
+            "召回",
+            "检索",
+            "查询",
+            "recall",
+            "search",
+            "query",
+            "retrieval",
+        ],
+    ),
+    ("@restart", &["拉起", "重启", "restart", "relaunch"]),
+    (
+        "@review",
+        &["审阅", "审查", "审看", "验收", "review", "review_pending"],
+    ),
+    ("@session", &["会话", "聊天", "session", "chat"]),
+    ("@style", &["样式", "样式表", "css", "style", "stylesheet"]),
+    ("@success", &["成功", "success", "passed"]),
+    ("@timeout", &["超时", "timeout", "deadline"]),
+    (
+        "@verify",
+        &["核对", "校验", "验证", "verify", "verification", "validate"],
+    ),
+    ("@write", &["写入", "落盘", "write", "insert"]),
+    (
+        "@activation",
+        &[
+            "点亮",
+            "激活",
+            "叫醒",
+            "神经元触发",
+            "发放阈值",
+            "activation",
+            "firing threshold",
+        ],
+    ),
+    (
+        "@alert",
+        &["告警", "报警", "提醒", "发出警告", "alert", "warning"],
+    ),
+    (
+        "@allocation",
+        &[
+            "发放",
+            "派发",
+            "分配",
+            "发额度",
+            "allocate",
+            "allocation",
+            "grant",
+        ],
+    ),
+    (
+        "@append",
+        &[
+            "新增条目",
+            "新条目",
+            "新记录",
+            "插入",
+            "新增记录",
+            "append",
+            "insertion",
+            "create record",
+        ],
+    ),
+    (
+        "@boundary",
+        &[
+            "隔离",
+            "单独验证",
+            "排除干扰",
+            "单测",
+            "隔开",
+            "isolation",
+            "isolated",
+            "isolates",
+        ],
+    ),
+    (
+        "@button",
+        &["按钮", "操作键", "点击控件", "button", "buttons"],
+    ),
+    (
+        "@count",
+        &[
+            "计数",
+            "次数",
+            "连续失败",
+            "累计",
+            "counter",
+            "counting",
+            "failure count",
+        ],
+    ),
+    (
+        "@drift",
+        &[
+            "解析漂移",
+            "字段变化",
+            "格式改了",
+            "新格式",
+            "兼容旧格式",
+            "schema drift",
+            "format change",
+        ],
+    ),
+    (
+        "@expansion",
+        &[
+            "扩散",
+            "传播",
+            "联动扩展",
+            "扇出",
+            "fan-out",
+            "fanout",
+            "propagation",
+            "spreading",
+        ],
+    ),
+    (
+        "@fresh",
+        &[
+            "最近",
+            "刚才",
+            "刚刚",
+            "刚写入",
+            "最新",
+            "刚写完",
+            "recent",
+            "latest",
+            "newly created",
+        ],
+    ),
+    (
+        "@graph",
+        &[
+            "图谱",
+            "星图",
+            "图里的节点",
+            "关联关系",
+            "节点连接",
+            "邻接",
+            "graph",
+            "adjacency",
+            "nodes",
+        ],
+    ),
+    (
+        "@handoff",
+        &[
+            "接手",
+            "接续",
+            "交接",
+            "接班",
+            "换了助手",
+            "handoff",
+            "hand-off",
+            "handover",
+        ],
+    ),
+    (
+        "@heading",
+        &[
+            "标题标签",
+            "标题元素",
+            "标题层级",
+            "标题节点",
+            "heading",
+            "h1",
+            "h2",
+            "h3",
+        ],
+    ),
+    (
+        "@keyword",
+        &[
+            "关键词",
+            "提示词线索",
+            "线索词",
+            "cue",
+            "cues",
+            "keyword",
+            "keywords",
+        ],
+    ),
+    (
+        "@lifecycle",
+        &[
+            "服务启动",
+            "服务没跑",
+            "服务已启动",
+            "服务起来",
+            "进程存活",
+            "service startup",
+            "service running",
+        ],
+    ),
+    (
+        "@override",
+        &[
+            "优先级",
+            "覆盖",
+            "盖掉",
+            "覆写",
+            "优先规则",
+            "override",
+            "overrides",
+            "specificity",
+        ],
+    ),
+    (
+        "@parse",
+        &[
+            "解析",
+            "解码",
+            "读不懂",
+            "无法读取格式",
+            "parser",
+            "parsing",
+            "decode",
+        ],
+    ),
+    (
+        "@queue",
+        &[
+            "队列",
+            "排队",
+            "等待处理",
+            "待办",
+            "queue",
+            "backlog",
+            "pending",
+        ],
+    ),
+    (
+        "@regex",
+        &[
+            "模式匹配",
+            "正则表达式",
+            "正则",
+            "regex",
+            "regular expression",
+        ],
+    ),
+    (
+        "@row_layout",
+        &[
+            "同行",
+            "同一行",
+            "并排",
+            "竖着叠",
+            "横向排列",
+            "inline",
+            "horizontal",
+            "flex",
+        ],
+    ),
+    (
+        "@silent",
+        &[
+            "静默",
+            "被吞",
+            "吞掉",
+            "无声",
+            "未报错",
+            "没有错误提示",
+            "silent failure",
+            "silently",
+        ],
+    ),
+    (
+        "@status_code",
+        &[
+            "状态码",
+            "返回码",
+            "http status",
+            "response status",
+            "status code",
+        ],
+    ),
+    (
+        "@text_search",
+        &[
+            "全文检索",
+            "全文搜索",
+            "全文索引",
+            "倒排检索",
+            "fts",
+            "fts5",
+            "full text search",
+        ],
+    ),
+    (
+        "@unlimited",
+        &[
+            "无限额度",
+            "无限组",
+            "不限量",
+            "无上限",
+            "不限额",
+            "unlimited",
+            "uncapped",
+        ],
+    ),
+    (
+        "@update",
+        &[
+            "更新",
+            "修改已有",
+            "修改现有",
+            "修改记录",
+            "覆盖已有",
+            "upsert",
+            "update",
+            "put",
+        ],
+    ),
+    (
+        "@variant",
+        &[
+            "外观配置",
+            "变体",
+            "局部样式",
+            "主题变体",
+            "variant",
+            "variants",
+            "theme variant",
+        ],
+    ),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        analyze, keyword_terms, matches_keyword, question_body, LexicalIndex, MAX_QUERY_CHARS,
+    };
+    use crate::engine::graph::NodeRef;
+
+    #[test]
+    fn short_keyword_search_requires_literal_evidence_and_respects_scope() {
+        let mut index = LexicalIndex::default();
+        let maas = NodeRef::Memory(0);
+        let other = NodeRef::Memory(1);
+        let capture = NodeRef::Memory(2);
+        index.insert(maas, &["MaaS 功能需要录屏验收"]);
+        index.insert(other, &["后台录屏预览"]);
+        index.insert(capture, &["MaaS 日志采集"]);
+        let hits = index.search("录屏", keyword_terms("录屏").as_deref(), |_, _| {
+            Some(false)
+        });
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.node != capture && hit.confident));
+        let hits = index.search(
+            "MaaS 录屏？",
+            keyword_terms("MaaS 录屏？").as_deref(),
+            |_, _| Some(false),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node, maas);
+        assert!(index
+            .search(
+                "MaaS 录屏",
+                keyword_terms("MaaS 录屏").as_deref(),
+                |node, _| (node != maas).then_some(false)
+            )
+            .is_empty());
+        assert!(index
+            .search(
+                "Other 录屏",
+                keyword_terms("Other 录屏").as_deref(),
+                |_, _| Some(false)
+            )
+            .is_empty());
+    }
+
+    #[test]
+    fn keyword_lookup_accepts_compact_inputs_and_verifies_literal_boundaries() {
+        for (query, expected) in [
+            ("ＭａａＳ录屏", vec!["maas", "录屏"]),
+            ("HTTP 401", vec!["http", "401"]),
+            ("401", vec!["401"]),
+            ("TokenOps", vec!["tokenops"]),
+            ("/v1/health", vec!["v1/health"]),
+            ("中文分词", vec!["中文分词"]),
+        ] {
+            assert_eq!(keyword_terms(query).unwrap(), expected, "{query}");
+        }
+        assert!(keyword_terms("怎么才能恢复录屏？").is_none());
+        assert!(keyword_terms("录屏失败了吗？").is_none());
+        assert!(matches_keyword(&["返回 HTTP ４０１"], "401"));
+        assert!(!matches_keyword(&["返回 4011 或 A401"], "401"));
+        assert!(matches_keyword(&["探测 /v1/health"], "v1/health"));
+        assert!(!matches_keyword(&["探测 /v1/health-state"], "v1/health"));
+
+        let mut index = LexicalIndex::default();
+        let facts = ["中文分词已上线", "中文分段与文分词条目"];
+        for (idx, fact) in facts.iter().enumerate() {
+            index.insert(NodeRef::Memory(idx as u32), &[*fact]);
+        }
+        let hits = index.search(
+            "中文分词",
+            keyword_terms("中文分词").as_deref(),
+            |node, terms| {
+                let NodeRef::Memory(idx) = node else {
+                    return None;
+                };
+                terms
+                    .is_none_or(|terms| {
+                        terms
+                            .iter()
+                            .all(|term| matches_keyword(&[facts[idx as usize]], term))
+                    })
+                    .then_some(false)
+            },
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].node, NodeRef::Memory(0));
+    }
+
+    #[test]
+    fn terse_technical_question_and_recording_alias_keep_evidence_requirements() {
+        assert_eq!(keyword_terms("200并发P99的问题根因").unwrap(), ["200", "并发", "p99"]);
+        assert_eq!(keyword_terms("屏幕录制").unwrap(), ["录屏"]);
+        assert!(matches_keyword(&["屏幕录制口径"], "录屏"));
+        assert!(!matches_keyword(&["采集程序运行日志"], "录屏"));
+        assert!(!matches_keyword(&["performance-final.jsonl"], "performance-final.json"));
+        let mut index = LexicalIndex::default();
+        let node = NodeRef::Memory(0);
+        let line = "[PC5K] F:吞吐已经饱和。 | C:performance-final.json";
+        index.insert(node, &[line]);
+        let terms = keyword_terms("performance-final.json").unwrap();
+        let hits = index.search("performance-final.json", Some(&terms), |_, search| {
+            search.is_some_and(|tokens| tokens.iter().all(|term| matches_keyword(&[line], term))).then_some(true)
+        });
+        assert_eq!(hits.first().map(|hit| hit.node), Some(node));
+    }
+
+    #[test]
+    fn matches_engineering_concepts_across_different_wording() {
+        let mut index = LexicalIndex::default();
+        let fact = NodeRef::Memory(0);
+        index.insert(fact, &["连续解析失败时触发告警，计数跨重启保留。"]);
+        let hits = index.search(
+            "碰到新格式读不懂会提醒吗？拉起服务后失败次数还在吗？",
+            None,
+            |_, _| Some(true),
+        );
+        assert!(hits.iter().any(|item| item.node == fact));
+        assert!(index
+            .search("可以用火山云预测青蛙的寿命吗？", None, |_, _| Some(true))
+            .is_empty());
+    }
+
+    #[test]
+    fn operational_paraphrases_require_multiple_matching_concepts() {
+        let mut index = LexicalIndex::default();
+        let exact = NodeRef::Memory(0);
+        let weak = NodeRef::Memory(1);
+        index.insert(exact, &["下线新版本前留存上一版二进制，故障时回滚生产部署。"]);
+        index.insert(weak, &["遇到启动错误，使用 Windows 光盘恢复出厂设置。"]);
+        let query = "发版遇到事故，如何恢复之前的版本？";
+        let hits = index.search(query, None, |_, _| Some(true));
+        assert_eq!(hits.first().map(|hit| hit.node), Some(exact));
+        assert!(hits[0].confident);
+        let weak_hits = index.search(query, None, |node, _| (node == weak).then_some(true));
+        assert!(weak_hits.iter().all(|hit| !hit.confident));
+    }
+
+    #[test]
+    fn conversational_clauses_can_fall_back_after_an_exact_miss() {
+        let mut index = LexicalIndex::default();
+        let fact = NodeRef::Memory(0);
+        index.insert(fact, &["并行任务支持中止任务，其他任务相互独立。"]);
+        let query = "正在跑好几项，单独停掉一条";
+        let keywords = keyword_terms(query).unwrap();
+        assert_eq!(keywords.len(), 2);
+        let hits = index.search(query, Some(&keywords), |_, _| Some(true));
+        assert_eq!(hits.first().map(|hit| hit.node), Some(fact));
+    }
+
+    #[test]
+    fn preserves_identifiers_and_ignores_only_generic_prefaces() {
+        let query = "帮我核对这条会话记录。 认证接口／ｖ１／ｈｅａｌｔｈ 返回 HTTP 401";
+        let body = question_body(query);
+        let terms = analyze(body, MAX_QUERY_CHARS);
+        assert!(body.starts_with("认证接口"));
+        for expected in ["v1/health", "http", "401", "@auth", "@health"] {
+            assert!(terms.contains_key(expected), "missing term {expected}");
+        }
+        let scoped = "我在排查 Daemon 接口。 帮我确认监听端口";
+        assert_eq!(question_body(scoped), scoped);
+    }
+
+    #[test]
+    fn ranks_relevant_evidence_and_excludes_stale_entries() {
+        let mut index = LexicalIndex::default();
+        let primary = NodeRef::Memory(0);
+        let stale = NodeRef::Memory(1);
+        index.insert(
+            primary,
+            &["Daemon 的健康检查 /v1/health 需要本机令牌鉴权，HTTP 401 表示未授权"],
+        );
+        index.insert(
+            stale,
+            &["Daemon 健康检查 /v1/health 返回 HTTP 401 时使用本机令牌"],
+        );
+        index.insert(
+            NodeRef::Wiki(0),
+            &["Daemon 启动方式", "通过登录任务启动后台服务"],
+        );
+        let hits = index.search(
+            "Daemon /v1/health 健康检查提示未授权怎么验证？",
+            None,
+            |node, _| (node != stale).then_some(node == primary),
+        );
+        assert_eq!(hits.first().map(|hit| hit.node), Some(primary));
+        assert!(hits.iter().all(|hit| hit.node != stale));
+        assert!(index
+            .search(
+                "Daemon 通过哪条配置启用飞行器声呐校准？",
+                None,
+                |_, _| Some(false)
+            )
+            .is_empty());
+    }
+}

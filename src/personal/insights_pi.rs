@@ -1,0 +1,211 @@
+use crate::config::{data_dir, expand_tilde, AppConfig};
+use crate::embedding::openai_compat::LlmClient;
+use crate::mcp::stdio_server::{dispatch_tool, tool_definitions};
+use crate::protocol::http_client::DaemonClient;
+use crate::quality::redact;
+use anyhow::{anyhow, bail, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pi-runtime.mjs"));
+const RESEARCH_TIMEOUT: Duration = Duration::from_secs(360);
+const TOOL_BUDGET: usize = 9;
+const RESPONSE_BUDGET: usize = 28_000;
+const TOOLS: &[&str] = &[
+    "memory_profile", "memory_recall", "memory_read_wiki", "session_search", "session_peek", "session_read",
+];
+
+pub(super) struct Research {
+    client: DaemonClient,
+    script: PathBuf,
+    ca_file: Option<PathBuf>,
+    tools: Vec<Value>,
+}
+
+pub(super) struct ReadQuote {
+    pub session_id: String,
+    pub turn_index: usize,
+    pub text: String,
+}
+
+pub(super) struct ResearchResult {
+    pub text: String,
+    pub quotes: Vec<ReadQuote>,
+    pub tools_used: usize,
+}
+
+pub(super) enum Activity<'a> {
+    ModelTurn,
+    Reading { tool: &'a str, query: Option<&'a str> },
+    Read { tool: &'a str, ok: bool },
+}
+
+#[derive(Deserialize)]
+struct ToolCall {
+    id: String,
+    name: String,
+    #[serde(default)]
+    args: Value,
+}
+
+#[derive(Deserialize)]
+struct PiMessage {
+    #[serde(default)]
+    model_turn: bool,
+    tool: Option<ToolCall>,
+    text: Option<String>,
+    failure: Option<String>,
+}
+
+impl Research {
+    pub(super) fn prepare(cfg: &AppConfig) -> Result<Self> {
+        if RUNTIME.is_empty() {
+            bail!("PI_RUNTIME_UNAVAILABLE");
+        }
+        let script = data_dir().join("pi-runtime.mjs");
+        if !std::fs::read(&script).is_ok_and(|installed| installed == RUNTIME) {
+            let staged = script.with_extension(format!("{}.tmp", ulid::Ulid::new()));
+            let result = std::fs::write(&staged, RUNTIME).and_then(|()| std::fs::rename(&staged, &script));
+            if result.is_err() {
+                let _ = std::fs::remove_file(&staged);
+            }
+            result?;
+        }
+        let definitions = tool_definitions();
+        let tools = definitions.as_array().into_iter().flatten().filter(|entry| {
+            entry["name"].as_str().is_some_and(|name| TOOLS.contains(&name))
+        }).cloned().collect();
+        Ok(Self {
+            client: DaemonClient::from_config(cfg)?,
+            script,
+            ca_file: cfg.collector.remote_extraction_ca_file.as_deref().map(expand_tilde),
+            tools,
+        })
+    }
+
+    pub(super) async fn run(
+        &self, model: &LlmClient, system: &str, prompt: &str, keep_running: &AtomicBool,
+        on_progress: impl FnMut(Activity<'_>),
+    ) -> Result<ResearchResult> {
+        let mut check = tokio::time::interval(Duration::from_millis(200));
+        let stop = async {
+            while keep_running.load(Ordering::Relaxed) {
+                check.tick().await;
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(RESEARCH_TIMEOUT, self.exchange(model, system, prompt, on_progress)) => {
+                result.map_err(|_| anyhow!("LLM_TIMEOUT: Pi research exceeded its time budget"))?
+            }
+            _ = stop => Err(anyhow!("PI_STOPPED")),
+        }
+    }
+
+    async fn exchange(
+        &self, model: &LlmClient, system: &str, prompt: &str,
+        mut on_progress: impl FnMut(Activity<'_>),
+    ) -> Result<ResearchResult> {
+        let mut command = Command::new("node");
+        if !model.configure_pi(&mut command) {
+            bail!("PI_RUNTIME_UNAVAILABLE");
+        }
+        command.env("NODE_USE_SYSTEM_CA", "1");
+        if let Some(ca) = &self.ca_file {
+            command.env("NODE_EXTRA_CA_CERTS", ca);
+        }
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let mut child = command.arg(&self.script).arg("--mcp").stdin(Stdio::piped())
+            .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true)
+            .spawn().map_err(|_| anyhow!("PI_RUNTIME_UNAVAILABLE"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("PI_RUNTIME_UNAVAILABLE"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("PI_RUNTIME_UNAVAILABLE"))?;
+        let mut lines = BufReader::new(stdout).lines();
+        send(&mut stdin, &json!({
+            "system": system, "prompt": redact(prompt), "max_tokens": 3000,
+            "tools": self.tools, "tool_budget": TOOL_BUDGET,
+        })).await?;
+
+        let mut result = ResearchResult { text: String::new(), quotes: Vec::new(), tools_used: 0 };
+        let mut attempted = 0;
+        let mut remaining = RESPONSE_BUDGET;
+        let mut failure = None;
+        while let Some(line) = lines.next_line().await? {
+            let event: PiMessage = serde_json::from_str(&line)?;
+            if event.model_turn {
+                on_progress(Activity::ModelTurn);
+            }
+            if let Some(call) = event.tool {
+                attempted += 1;
+                if attempted > TOOL_BUDGET || remaining < 256 {
+                    send(&mut stdin, &json!({"id": call.id, "error": "Research limit reached. Use the available evidence and return the result."})).await?;
+                    continue;
+                }
+                if !TOOLS.contains(&call.name.as_str()) {
+                    send(&mut stdin, &json!({"id": call.id, "error": "This tool is unavailable for research."})).await?;
+                    continue;
+                }
+                let mut args = call.args;
+                if call.name == "memory_recall" {
+                    args["deep_search"] = json!(false);
+                    args["local_only"] = json!(true);
+                }
+                on_progress(Activity::Reading { tool: &call.name, query: args["query"].as_str() });
+                let tool = dispatch_tool(&self.client, &call.name, args).await;
+                on_progress(Activity::Read { tool: &call.name, ok: tool.is_ok() });
+                match tool {
+                    Ok(text) => {
+                        let safe = redact(&text);
+                        let text = safe.chars().take(remaining.min(12_000)).collect::<String>();
+                        remaining -= text.chars().count();
+                        if call.name == "session_read" {
+                            result.quotes.extend(read_quotes(&text));
+                        }
+                        result.tools_used += 1;
+                        send(&mut stdin, &json!({"id": call.id, "text": text})).await?;
+                    }
+                    Err(_) => send(&mut stdin, &json!({
+                        "id": call.id, "error": "Amem could not read this source. Try another session or query.",
+                    })).await?,
+                }
+            }
+            if let Some(text) = event.text {
+                result.text = text;
+                break;
+            }
+            if event.failure.is_some() {
+                failure = event.failure;
+            }
+        }
+        drop(stdin);
+        if !child.wait().await?.success() || result.text.trim().is_empty() {
+            bail!("{}", failure.as_deref().unwrap_or("PI_MODEL_REQUEST"));
+        }
+        Ok(result)
+    }
+}
+
+async fn send(stdin: &mut tokio::process::ChildStdin, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    Ok(())
+}
+
+fn read_quotes(text: &str) -> Vec<ReadQuote> {
+    let Ok(page) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+    let Some(session_id) = page["session_id"].as_str() else { return Vec::new() };
+    page["turns"].as_array().into_iter().flatten().filter_map(|turn| {
+        Some(ReadQuote {
+            session_id: session_id.to_owned(),
+            turn_index: turn["turn_index"].as_u64()? as usize,
+            text: turn["text"].as_str()?.to_owned(),
+        })
+    }).collect()
+}
