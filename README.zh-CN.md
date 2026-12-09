@@ -11,8 +11,8 @@
   <img alt="平台：Windows、Linux、macOS" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569">
 </p>
 
-<!-- 主视觉预留：<p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem 3D 记忆星图与会话原文"></p> -->
-<p align="center"><a href="./docs/assets/README.md">演示图预留位</a><br><em>在 3D 星图里看记忆是怎么找回来的，点一下就能回到当时的对话。</em></p>
+<p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem 的全量 3D 记忆星图，右侧显示命中的会话原文"></p>
+<p align="center"><em>全量 3D 记忆星图，右侧是搜索结果和对应的会话原文。截图使用演示数据。</em></p>
 
 ## 能做什么
 

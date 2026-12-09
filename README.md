@@ -11,8 +11,8 @@
   <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569">
 </p>
 
-<!-- Demo slot: <p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem's 3D memory map and a conversation source"></p> -->
-<p align="center"><a href="./docs/assets/README.md">Demo preview slot</a><br><em>Follow a recall through the 3D map, then open the conversation it came from.</em></p>
+<p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem 3D memory map in Full graph mode with an original conversation on the right"></p>
+<p align="center"><em>The full 3D memory graph, with a search result and its original conversation. Screenshot uses demo data.</em></p>
 
 ## What you get
 
