@@ -1,99 +1,101 @@
 <p align="center"><strong>English</strong> | <a href="https://github.com/loyeruio/amem/blob/main/README.zh-CN.md">简体中文</a></p>
-<p align="center"><img src="./harness/pi/ui/src/assets/amem-mark.svg" width="72" height="72" alt="Amem"></p>
 
+<p align="center"><img src="./harness/pi/ui/src/assets/amem-mark.svg" width="64" height="64" alt="Amem logo"></p>
 <h1 align="center">Amem</h1>
-<p align="center">Switch from Claude Code to Codex, Cursor or Cline without explaining the same work again. Amem is a local-first memory layer that your AI tools share through MCP.</p>
+<p align="center">Pick up in Codex, Cursor, or Cline where you left off in Claude Code. Amem gives them one local memory layer over MCP.</p>
 
 <p align="center">
-  <a href="./LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-475569"></a>
-  <img alt="npm v0.1.0, publication pending" src="https://img.shields.io/badge/npm-v0.1.0%20pending-475569">
+  <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-475569"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-475569">
-  <img alt="Windows, Linux and macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-475569">
+  <img alt="MCP: stdio" src="https://img.shields.io/badge/MCP-stdio-475569">
+  <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569">
 </p>
 
-<!-- Replace this line with ![Amem's 3D memory map and the conversation it cites](./docs/assets/hero-screenshot.png) once the public demo is captured. -->
-[Demo preview slot](./docs/assets/README.md) · The 3D map lights up the path a recall took. Open a result to see the conversation and the turns around it.
+<!-- Demo slot: <p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem's 3D memory map and a conversation source"></p> -->
+<p align="center"><a href="./docs/assets/README.md">Demo preview slot</a><br><em>Follow a recall through the 3D map, then open the conversation it came from.</em></p>
+
+## What you get
+
+- **One Rust binary.** The local workspace uses SQLite in WAL mode and a Markdown Wiki, without Docker, Postgres, Neo4j, Qdrant, or Python. The tested Windows x64 build takes about 40 MiB on disk.
+- **One memory across your tools.** Amem finds supported session files for Claude Code, Codex, Cursor, Cline, Grok Build, DeepSeek Harness, WorkBuddy, CodeBuddy, Pi Agent, GitHub Copilot, Roo Code, and TRAE CN (summaries), then makes them searchable through MCP.
+- **The conversation behind the memory.** Read the original transcript when available, jump from a linked note to its exact turn, and edit or delete a note when it needs correcting.
+- **A 3D map of what came back.** The WebGL star map lights up the recall path and shows how the matching memories, keywords, and Wiki pages connect.
+- **Local by default.** Sessions and memories stay on this machine by default. Pair with a Hub to sync across your devices when you need it. [Hub and Edge setup](./docs/HUB_EDGE.md)
 
 ## Why Amem?
 
-| When memory lives in each tool | With Amem |
-| --- | --- |
-| Each tool decides what it keeps and where it lives. | Original conversations stay with their tools. Amem stores its index and memories in local SQLite and writes Wiki pages as Markdown. |
-| A new chat in another tool starts from scratch. | One local collector watches configured directories. MCP clients can search the same memory, read the Wiki, and look inside a specific conversation. |
-| A summary drops the line you need to verify. | Open the source turn when available, inspect the surrounding exchange, and correct or remove a saved note. |
+| | Per-tool history or a container stack | Amem |
+| --- | --- | --- |
+| Switch tools | Context follows the tool that recorded it. | MCP clients search the same local memory. |
+| Check a result | A summary often leaves you hunting for the original message. | A linked note takes you back to the turn. |
+| Run it locally | A container stack needs its own services and storage. | Start Amem with one binary and one local data directory. |
 
 ## Quick start
 
-The npm package name below is a release placeholder. Use the final package name once v0.1.0 is published. The package downloads the binary for your platform and verifies its SHA-256 checksum. Node.js 20+ is required for the npm installer.
+**1. Install and start** · Node.js 20+
 
 ```sh
-npm install -g @placeholder/amem
-amem up
+npm i -g @loyeruio/amem && amem up
 ```
 
-Open [http://127.0.0.1:47319/](http://127.0.0.1:47319/). The first start creates the local data directory and indexes logs it can read. The web workspace needs no API key for browsing or lexical recall. Enable models in Settings when you want model-assisted extraction, Wiki organization, or semantic search.
+`@loyeruio/amem` is the planned npm name. Publication is pending, and you can build from source today using the steps below.
 
-**Single binary.** Download a matching archive and `SHA256SUMS.txt` from the repository’s Releases page. Verify the archive, extract it, and run `./amem up` on Linux or macOS, or `.\amem.exe up` in PowerShell. A Node.js runtime is also needed for the built-in Pi research used by AI Impressions.
+**2. Add Amem to your client**
 
-**Connect an Agent.** Keep `amem up` running, then register the stdio server with the client you use.
+| Client | Setup |
+| --- | --- |
+| Claude Code | `claude mcp add --scope user --transport stdio amem -- amem mcp` |
+| Codex | `codex mcp add amem -- amem mcp` |
+| Cursor | Add `"amem": {"command": "amem", "args": ["mcp"]}` under `mcpServers` in `~/.cursor/mcp.json`. |
+
+**3. Open the workspace** at [127.0.0.1:47319](http://127.0.0.1:47319/). Browse sessions or try a keyword in the star map.
+
+<details>
+<summary>Manual install, Windows PATH &amp; Troubleshooting</summary>
+
+**From a release.** Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/loyeruio/amem/releases) once the binaries are published. Compare the matching checksum before you extract it.
+
+| Platform | Show the archive's SHA-256 |
+| --- | --- |
+| Windows | `Get-FileHash -Algorithm SHA256 .\amem-windows_x86_64.zip` |
+| Linux | `sha256sum amem-linux_x86_64.tar.gz` |
+| macOS | `shasum -a 256 amem-macos_aarch64.tar.gz` (use `amem-macos_x86_64.tar.gz` on Intel) |
+
+Run `.\amem.exe up` on Windows or `./amem up` on Linux and macOS, or add the binary's directory to `PATH`.
+
+**From source.** Build from the repository root with stable Rust and Node.js 22.
 
 ```sh
-claude mcp add --scope user --transport stdio amem -- amem mcp
-codex mcp add amem -- amem mcp
+npm --prefix harness/pi/ui ci
+npm --prefix harness/pi/ui run build
+cargo build --release --locked
 ```
 
-For Cursor, merge this entry into `~/.cursor/mcp.json` and reload the tool.
+Start it with `./target/release/amem up` or `.\target\release\amem.exe up` on Windows.
 
-```json
-{
-  "mcpServers": {
-    "amem": { "command": "amem", "args": ["mcp"] }
-  }
-}
-```
+**Windows PATH.** Reopen your terminal and client after adding the directory to `PATH`. In Windows PowerShell 5.1, run the install and start commands on separate lines, and use `npm.cmd` or `amem.cmd` if PowerShell blocks the npm script shim. If an MCP client cannot launch the shim, point it to the full path of `amem.exe`. After npm installation, the executable is under `@loyeruio/amem/vendor` inside the directory printed by `npm.cmd root -g`.
 
-The client must be able to find `amem` on its PATH. On Windows, use the absolute path to `amem.exe` in the client’s command field. With npm, run `npm root -g` and look under `@placeholder/amem/vendor/amem.exe` in that directory. Replace the CLI examples’ second `amem` with that path when registering the server. [Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Codex MCP](https://developers.openai.com/codex/mcp/) · [Cursor MCP](https://cursor.com/docs/context/mcp)
+**Update.** Once published, run `npm i -g @loyeruio/amem@latest`.
 
-Try asking a new chat “What did we decide about the last indexing change? Show me the source.” Tool use depends on the client and the model. Update with `npm install -g @placeholder/amem@latest` after publication. To mirror downloads, set `AMEM_MIRROR` to an HTTPS base URL that serves the release files under `v0.1.0/`.
+**Models.** Session browsing and keyword search work locally. Configure a model in Settings for AI extraction, Wiki drafting, or semantic recall. A remote model can receive relevant session content when that feature runs. [Privacy details](./SECURITY.md)
 
-## Core features
-
-- **One index for several tools.** The default directory list covers 12 Harness families. Native readers cover formats used by Claude Code, Codex, Cursor, Grok Build, DeepSeek Harness, WorkBuddy, VS Code Copilot, and Pi Agent. CodeBuddy, Cline, and Roo Code have default paths and use the generic reader for available logs. TRAE CN contributes its local summaries where available. Formats and coverage depend on the installed version and local files.
-- **SQLite for recall, Markdown for the Wiki.** Search conversation-derived memories locally and use the Wiki to keep longer, cited notes in editable Markdown. Historical conversations can be indexed without a model. You choose when to run historical annotation.
-- **Original dialogue in context.** Read supported local transcripts, search a specific session through MCP, or jump from a note to its source turn. When only extracted evidence is present, the workspace shows the saved excerpt.
-- **See recall happen.** The interactive WebGL star map links memories, cues, and Wiki pages. A recall highlights its relevant paths. Click a node to inspect the source.
-- **Optional Hub/Edge sync.** `amem up` starts a loopback workspace. Pair a device only if you choose to sync with a Hub. Configured model providers can receive text needed for model operations. [Privacy and disclosure](./SECURITY.md) · [Hub/Edge details](./docs/HUB_EDGE.md)
+</details>
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    H[Local Harness logs and hooks] --> C[Local collector]
+    H[Local session logs] --> C[Collector]
     C --> M[Memory engine]
-    M <--> S[SQLite and Markdown Wiki]
-    M --> P[MCP clients]
+    M <--> S[SQLite + Markdown Wiki]
+    M --> P[MCP]
     M --> U[Web workspace]
 ```
 
-## Platform status
+Windows x64 is in daily use, and early feedback is welcome on the CI builds configured for Linux x64 and macOS on Apple silicon and Intel.
 
-| Platform | v0.1.0 validation |
-| --- | --- |
-| Windows x86_64 | Local use and smoke tests |
-| Linux x86_64 | Cross-compiled successfully. Native release smoke test pending |
-| macOS Apple silicon and Intel | Separate native CI targets. First run pending |
+## Contributing
 
-## Roadmap and contributing
-
-The next work is better coverage for versioned session formats and more fixtures that show where evidence comes from. Open an issue in this repository with your OS, Harness version, and a minimal synthetic or redacted example. Keep raw logs, database files, and keys out of issues.
-
-To build locally, use Node.js 22 and a stable Rust toolchain.
-
-```sh
-npm --prefix harness/pi/ui ci
-npm --prefix harness/pi/ui run build
-cargo test --locked
-cargo build --release --locked
-```
-
-Licensed under [Apache-2.0](./LICENSE). See [SECURITY.md](./SECURITY.md) for a private way to report security issues.
+- Next up is broader coverage of session formats and better transcript fixtures.
+- Found a log Amem missed? Share the OS, Harness version, and a small synthetic example in an [issue](https://github.com/loyeruio/amem/issues).
+- Licensed under [Apache-2.0](./LICENSE). For private vulnerability reports, see [SECURITY.md](./SECURITY.md).
