@@ -35,10 +35,10 @@
 **1. Install and start** · Node.js 20+
 
 ```sh
-npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz && amem up
+npm i -g @loyeruio/amem && amem up
 ```
 
-Use the GitHub installer on Windows x64 or Linux x64. The npm registry package is pending. On macOS, build from source using the steps below.
+The npm package installs the Windows x64 or Linux x64 binary. On macOS, use the source build below.
 
 **2. Add Amem to your client**
 
@@ -60,6 +60,8 @@ Open the local workspace, try a session search, and show me how to find the orig
 
 <details>
 <summary>Manual install, Windows PATH &amp; Troubleshooting</summary>
+
+**GitHub installer.** If your registry mirror is still syncing, run `npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz`.
 
 **From a release.** Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/loyeruio/amem/releases). Compare the matching checksum before you extract it.
 
@@ -83,7 +85,7 @@ Start it with `./target/release/amem up` or `.\target\release\amem.exe up` on Wi
 
 **Windows PATH.** Reopen your terminal and client after adding the directory to `PATH`. In Windows PowerShell 5.1, run the install and start commands on separate lines, and use `npm.cmd` or `amem.cmd` if PowerShell blocks the npm script shim. If an MCP client cannot launch the shim, point it to the full path of `amem.exe`. After npm installation, the executable is under `@loyeruio/amem/vendor` inside the directory printed by `npm.cmd root -g`.
 
-**Update.** Install the npm archive from the newer [GitHub Release](https://github.com/loyeruio/amem/releases). When the package is on npm, use `npm i -g @loyeruio/amem@latest`.
+**Update.** Run `npm i -g @loyeruio/amem@latest`.
 
 **Models.** Session browsing and keyword search work locally. Configure a model in Settings for AI extraction, Wiki drafting, or semantic recall. A remote model can receive relevant session content when that feature runs. [Privacy details](./SECURITY.md)
 

@@ -35,10 +35,10 @@
 **1. 安装并启动** · Node.js 20+
 
 ```sh
-npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz && amem up
+npm i -g @loyeruio/amem && amem up
 ```
 
-Windows x64 和 Linux x64 可以直接安装 GitHub 上的安装包。npm 注册表暂未发布。macOS 用户可按下方步骤从源码构建。
+npm 安装适用于 Windows x64 和 Linux x64。macOS 用户可按下方步骤从源码构建。
 
 **2. 接上你常用的工具**
 
@@ -60,6 +60,8 @@ Windows x64 和 Linux x64 可以直接安装 GitHub 上的安装包。npm 注册
 
 <details>
 <summary>手动安装、Windows PATH 与排错</summary>
+
+**GitHub 安装包。** 如果 npm 镜像还没同步，运行 `npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz`。
 
 **下载二进制。** 从 [GitHub Releases](https://github.com/loyeruio/amem/releases) 下载对应平台的压缩包和 `SHA256SUMS.txt`。解压前核对压缩包对应的 SHA-256。
 
@@ -83,7 +85,7 @@ cargo build --release --locked
 
 **Windows PATH。** 添加 `PATH` 后重新打开终端和客户端。Windows PowerShell 5.1 里分两行执行安装和启动命令，如果脚本执行策略拦住 npm 的启动脚本，就用 `npm.cmd` 和 `amem.cmd`。如果 MCP 客户端仍找不到程序，把命令改成 `amem.exe` 的绝对路径。通过 npm 安装后，文件在 `npm.cmd root -g` 输出目录下的 `@loyeruio/amem/vendor`。
 
-**更新。** 下载 [GitHub Releases](https://github.com/loyeruio/amem/releases) 中新版本的 npm 安装包。发布到 npm 注册表后，可运行 `npm i -g @loyeruio/amem@latest`。
+**更新。** 运行 `npm i -g @loyeruio/amem@latest`。
 
 **模型。** 浏览会话和关键词搜索可以直接用。需要自动提炼、整理 Wiki 或语义召回时，再到设置里配置模型。启用远程模型后，执行相应功能时会把相关会话内容发给模型。 [隐私说明](./SECURITY.md)
 
