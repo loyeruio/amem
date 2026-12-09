@@ -66,6 +66,12 @@ npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm
 
 > 用 Amem 找到这个项目上次在 Claude Code 里做迁移的会话。告诉我当时定了什么、哪些检查过了、还剩哪一步。带上出处，然后接着做。
 
+**从 Claude Code 换到反重力，让 Gemini 接着做。** 在保留 Claude Code 日志的机器上运行 Amem，并把 `amem mcp` 接入反重力。打开同一个项目继续工作。Gemini 遇到不清楚的旧决策或验证结果，可以通过 Amem 查 Claude Code 原会话里相关的几轮。只要 Amem 能读到原文，查询无需在 Amem 里配置模型。 [反重力 MCP 配置说明](https://antigravity.google/docs/mcp/)
+
+> 继续做这个项目。遇到当前代码和会话里找不到的旧决策或测试结果，先用 Amem 查 Claude Code 会话里相关的几轮，带上出处，然后继续做。
+
+把上面这条查历史的要求加到项目的 `GEMINI.md`，以后新开会话也会加载这条规则。 [反重力工作区规则](https://antigravity.google/docs/rules-workflows/)
+
 ### 翻回原文，弄清当时为什么这么定
 
 准备删一个旧配置项，可以先查当时保留它的原因。Agent 可以用 `session_search` 找会话，再用 `session_read` 读命中的轮次和前后文，前提是 Amem 能读到这段会话的原文。

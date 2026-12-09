@@ -66,6 +66,12 @@ You started a database migration in Claude Code and want Codex to finish it. Ask
 
 > Use Amem to find the Claude Code session for this project's migration. Show me what was decided, which checks passed, and what's still open. Cite the source turns before we continue.
 
+**Continuing in Antigravity with Gemini?** Run Amem on the machine with the Claude Code logs and register `amem mcp` as a local server in Antigravity. Open the same project in Antigravity. When Gemini needs the reasoning behind a past decision or the result of an earlier test, it can use Amem to look up the relevant turns in the original Claude Code session. Reading an available transcript requires no model configuration in Amem. [Antigravity MCP setup](https://antigravity.google/docs/mcp/)
+
+> Continue work on this project. When you need an earlier decision or test result that the current files and chat don't explain, use Amem to check the relevant Claude Code turns before asking me to repeat the context. Cite what you found and carry on.
+
+To keep this lookup behavior across new chats, add the lookup instruction to the project's `GEMINI.md`. [Antigravity workspace rules](https://antigravity.google/docs/rules-workflows/)
+
 ### Recover the reasoning behind a decision
 
 Before removing an old config option, look up the discussion that led to keeping it. The agent can use `session_search` to find the conversation and `session_read` to read the matching turns and surrounding messages, where the original transcript is available.
