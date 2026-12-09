@@ -50,6 +50,14 @@ npm i -g @loyeruio/amem && amem up
 
 **3. Open the workspace** at [127.0.0.1:47319](http://127.0.0.1:47319/). Browse sessions or try a keyword in the star map.
 
+**Prefer to have your agent set it up?** Paste this into your coding agent.
+
+```text
+Help me install and start Amem on this machine using the README at https://github.com/loyeruio/amem.
+If a release package is unavailable, follow the source build steps. Add Amem to this client's MCP configuration.
+Open the local workspace, try a session search, and show me how to find the original message and start Amem next time.
+```
+
 <details>
 <summary>Manual install, Windows PATH &amp; Troubleshooting</summary>
 

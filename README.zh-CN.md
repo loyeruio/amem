@@ -50,6 +50,14 @@ npm i -g @loyeruio/amem && amem up
 
 **3. 打开** [127.0.0.1:47319](http://127.0.0.1:47319/)，翻一段会话，或在星图里搜一个关键词。
 
+**也可以让 Agent 帮你装。** 把这段发给你正在用的 Agent。
+
+```text
+请按 https://github.com/loyeruio/amem 的 README，在这台电脑上帮我安装并启动 Amem。
+有发布包就用发布包，否则按 README 从源码构建。把 Amem 的 MCP 接入当前客户端。
+打开本地工作台，试搜一段会话，带我找到原文，再告诉我下次怎么启动。
+```
+
 <details>
 <summary>手动安装、Windows PATH 与排错</summary>
 
