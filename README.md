@@ -35,10 +35,10 @@
 **1. Install and start** · Node.js 20+
 
 ```sh
-npm i -g @loyeruio/amem && amem up
+npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz && amem up
 ```
 
-`@loyeruio/amem` is the planned npm name. Publication is pending, and you can build from source today using the steps below.
+Use the GitHub installer on Windows x64 or Linux x64. The npm registry package is pending. On macOS, build from source using the steps below.
 
 **2. Add Amem to your client**
 
@@ -61,7 +61,7 @@ Open the local workspace, try a session search, and show me how to find the orig
 <details>
 <summary>Manual install, Windows PATH &amp; Troubleshooting</summary>
 
-**From a release.** Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/loyeruio/amem/releases) once the binaries are published. Compare the matching checksum before you extract it.
+**From a release.** Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/loyeruio/amem/releases). Compare the matching checksum before you extract it.
 
 | Platform | Show the archive's SHA-256 |
 | --- | --- |
@@ -83,7 +83,7 @@ Start it with `./target/release/amem up` or `.\target\release\amem.exe up` on Wi
 
 **Windows PATH.** Reopen your terminal and client after adding the directory to `PATH`. In Windows PowerShell 5.1, run the install and start commands on separate lines, and use `npm.cmd` or `amem.cmd` if PowerShell blocks the npm script shim. If an MCP client cannot launch the shim, point it to the full path of `amem.exe`. After npm installation, the executable is under `@loyeruio/amem/vendor` inside the directory printed by `npm.cmd root -g`.
 
-**Update.** Once published, run `npm i -g @loyeruio/amem@latest`.
+**Update.** Install the npm archive from the newer [GitHub Release](https://github.com/loyeruio/amem/releases). When the package is on npm, use `npm i -g @loyeruio/amem@latest`.
 
 **Models.** Session browsing and keyword search work locally. Configure a model in Settings for AI extraction, Wiki drafting, or semantic recall. A remote model can receive relevant session content when that feature runs. [Privacy details](./SECURITY.md)
 
@@ -100,7 +100,7 @@ flowchart LR
     M --> U[Web workspace]
 ```
 
-Windows x64 is in daily use, and early feedback is welcome on the CI builds configured for Linux x64 and macOS on Apple silicon and Intel.
+Prebuilt binaries are available for Windows x64 and Linux x64. CI targets for macOS on Apple silicon and Intel are configured, with binaries pending.
 
 ## Contributing
 
