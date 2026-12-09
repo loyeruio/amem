@@ -1,4 +1,4 @@
-<p align="center"><a href="./README.md">English</a> | <strong>简体中文</strong></p>
+<p align="center"><a href="https://github.com/loyeruio/amem/blob/main/README.md">English</a> | <strong>简体中文</strong></p>
 <p align="center"><img src="./harness/pi/ui/src/assets/amem-mark.svg" width="72" height="72" alt="Amem"></p>
 
 <h1 align="center">Amem</h1>

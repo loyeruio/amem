@@ -1,4 +1,4 @@
-<p align="center"><strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a></p>
+<p align="center"><strong>English</strong> | <a href="https://github.com/loyeruio/amem/blob/main/README.zh-CN.md">简体中文</a></p>
 <p align="center"><img src="./harness/pi/ui/src/assets/amem-mark.svg" width="72" height="72" alt="Amem"></p>
 
 <h1 align="center">Amem</h1>
