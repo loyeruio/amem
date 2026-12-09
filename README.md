@@ -38,7 +38,7 @@
 npm i -g @loyeruio/amem && amem up
 ```
 
-The npm package installs the Windows x64 or Linux x64 binary. On macOS, use the source build below.
+The npm package includes the Windows x64 and Linux x64 binaries. Installation downloads only from npm. On macOS, use the source build below.
 
 **2. Add Amem to your client**
 
@@ -78,8 +78,6 @@ Open **Settings → Models**, enable the model type you want, and enter the API 
 
 <details>
 <summary>Manual install, Windows PATH &amp; Troubleshooting</summary>
-
-**GitHub installer.** If your registry mirror is still syncing, run `npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz`.
 
 **From a release.** Download the archive for your platform and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/loyeruio/amem/releases). Compare the matching checksum before you extract it.
 

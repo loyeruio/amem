@@ -9,7 +9,7 @@ const result = spawnSync(executable, process.argv.slice(2), { stdio: "inherit", 
 
 if (result.error) {
   console.error(result.error.code === "ENOENT"
-    ? "The Amem binary is missing. Reinstall the npm package with lifecycle scripts enabled."
+    ? "The Amem binary is missing. Reinstall @loyeruio/amem from npm."
     : result.error.message);
 }
 process.exitCode = result.status ?? 1;

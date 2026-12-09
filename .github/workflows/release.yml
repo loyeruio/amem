@@ -132,24 +132,37 @@ jobs:
         with:
           node-version: "22"
           registry-url: https://registry.npmjs.org
-      - name: Publish the npm installer when configured
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: amem-windows_x86_64
+          path: release/
+      - uses: actions/download-artifact@v4
+        with:
+          name: amem-linux_x86_64
+          path: release/
+      - name: Package the binaries for npm
+        id: npm-package
+        run: |
+          npm --prefix npm pkg set "repository.url=git+https://github.com/${GITHUB_REPOSITORY}.git"
+          archive="$(python scripts/package-npm.py release/ dist-npm/)"
+          smoke="$(mktemp -d)"
+          npm install --global --prefix "$smoke" --offline --ignore-scripts --no-audit --no-fund "./$archive"
+          test "$("$smoke/bin/amem" --version)" = "amem ${GITHUB_REF_NAME#v}"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Publish the npm package when configured
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        working-directory: npm
+          ARCHIVE: ${{ steps.npm-package.outputs.archive }}
         run: |
           if [[ -z "$NODE_AUTH_TOKEN" ]]; then
             echo "No NPM_TOKEN configured. Skipping npm publication."
             exit 0
           fi
-          name="$(node -p 'require("./package.json").name')"
-          if [[ "$name" == @placeholder/* ]]; then
-            echo "::error::Set your npm scope in npm/package.json before publishing npm."
-            exit 1
-          fi
-          npm pkg set "repository.url=git+https://github.com/${GITHUB_REPOSITORY}.git"
-          cp ../LICENSE ../README.md .
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            npm publish --access public --tag next
+            npm publish "./$ARCHIVE" --access public --tag next
           else
-            npm publish --access public
+            npm publish "./$ARCHIVE" --access public
           fi

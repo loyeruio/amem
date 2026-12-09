@@ -38,7 +38,7 @@
 npm i -g @loyeruio/amem && amem up
 ```
 
-npm 安装适用于 Windows x64 和 Linux x64。macOS 用户可按下方步骤从源码构建。
+npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm。macOS 用户可按下方步骤从源码构建。
 
 **2. 接上你常用的工具**
 
@@ -78,8 +78,6 @@ npm 安装适用于 Windows x64 和 Linux x64。macOS 用户可按下方步骤�
 
 <details>
 <summary>手动安装、Windows PATH 与排错</summary>
-
-**GitHub 安装包。** 如果 npm 镜像还没同步，运行 `npm i -g https://github.com/loyeruio/amem/releases/download/v0.1.0/loyeruio-amem-0.1.0.tgz`。
 
 **下载二进制。** 从 [GitHub Releases](https://github.com/loyeruio/amem/releases) 下载对应平台的压缩包和 `SHA256SUMS.txt`。解压前核对压缩包对应的 SHA-256。
 
