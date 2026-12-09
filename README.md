@@ -48,7 +48,7 @@ The npm package installs the Windows x64 or Linux x64 binary. On macOS, use the 
 | Codex | `codex mcp add amem -- amem mcp` |
 | Cursor | Add `"amem": {"command": "amem", "args": ["mcp"]}` under `mcpServers` in `~/.cursor/mcp.json`. |
 
-**3. Open the workspace** at [127.0.0.1:47319](http://127.0.0.1:47319/). Browse sessions or try a keyword in the star map.
+**3. Open the workspace** at [127.0.0.1:47319](http://127.0.0.1:47319/). Start with a conversation or a saved memory.
 
 **Prefer to have your agent set it up?** Paste this into your coding agent.
 
@@ -57,6 +57,24 @@ Help me install and start Amem on this machine using the README at https://githu
 If a release package is unavailable, follow the source build steps. Add Amem to this client's MCP configuration.
 Open the local workspace, try a session search, and show me how to find the original message and start Amem next time.
 ```
+
+## Using Amem
+
+### Start in the workspace
+
+1. Open [the local workspace](http://127.0.0.1:47319/) and choose **Sessions**. Pick a project and a conversation to read the original turns. If a tool's conversations are missing, check **Settings → Harness directories**.
+2. Add a note to a turn you want to keep. In **Memory Observatory**, search saved memories by keyword and open the source from a result. The star map fills in as you save memories and add Wiki pages.
+3. To pick up work inside your coding tool, connect MCP as above and ask your agent to find a past decision and show the source. It can use `session_search` to find a conversation, `session_read` to search its original turns, and `memory_remember` to save a decision you confirm.
+
+### With or without models
+
+| Setup | What you can do |
+| --- | --- |
+| **No model configured in Amem** | Import and browse local sessions, search saved memories by keyword, add notes, read existing Wiki pages, and use MCP to read and save context. These operations run locally without a model call from Amem. |
+| **Language model configured** | Extract notes from a conversation, organize saved notes into a Wiki, or generate AI impressions and collaboration rules. Try organizing one session first. |
+| **Embedding model configured** | Search saved memories by meaning. An optional reranker can refine the results of deep recall. |
+
+Open **Settings → Models**, enable the model type you want, and enter the API base URL and model name. Enter an API key if your endpoint requires one. You can use a local OpenAI-compatible endpoint that is already running. With a hosted model, Amem sends the input needed for the operation to the provider, and the provider's usage charges apply. [Privacy details](./SECURITY.md)
 
 <details>
 <summary>Manual install, Windows PATH &amp; Troubleshooting</summary>
@@ -87,8 +105,6 @@ Start it with `./target/release/amem up` or `.\target\release\amem.exe up` on Wi
 
 **Update.** Run `npm i -g @loyeruio/amem@latest`.
 
-**Models.** Session browsing and keyword search work locally. Configure a model in Settings for AI extraction, Wiki drafting, or semantic recall. A remote model can receive relevant session content when that feature runs. [Privacy details](./SECURITY.md)
-
 </details>
 
 ## Architecture
@@ -106,6 +122,8 @@ Prebuilt binaries are available for Windows x64 and Linux x64. CI targets for ma
 
 ## Contributing
 
-- Next up is broader coverage of session formats and better transcript fixtures.
+- Amem is in active development. The next iteration focuses on making the first run useful without a model and making model usage and costs easier to see.
 - Found a log Amem missed? Share the OS, Harness version, and a small synthetic example in an [issue](https://github.com/loyeruio/amem/issues).
 - Licensed under [Apache-2.0](./LICENSE). For private vulnerability reports, see [SECURITY.md](./SECURITY.md).
+
+Some parts of Amem are still taking shape. Thanks for bearing with the rough edges and telling us where you get stuck.
