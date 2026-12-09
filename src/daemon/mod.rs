@@ -1,5 +1,7 @@
 mod continuation;
+pub(crate) mod codex_history;
 pub mod desk;
+mod local_skeleton;
 pub mod server;
 pub mod telemetry;
 pub(crate) mod transcript;

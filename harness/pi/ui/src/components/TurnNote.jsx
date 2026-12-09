@@ -88,7 +88,7 @@ export default function TurnNote({ target, drafts, onClose, onSaved }) {
         <span className="turn-note-mark" aria-hidden="true"><NotePencil size={18} /></span>
         <div className="turn-note-title">
           <Dialog.Title>{t("Add memory note")}</Dialog.Title>
-          <Dialog.Description title={target.title}>{t("Turn #{0}", [target.turn.turn_index])} · {target.title}</Dialog.Description>
+          <Dialog.Description title={target.title}>{t("Turn #{0}", [target.displayTurn ?? target.turn.turn_index])} · {target.title}</Dialog.Description>
         </div>
         <Dialog.Close className="icon-button" disabled={saving} aria-label={t("Close")} title={t("Close")}><X size={16} /></Dialog.Close>
       </header>

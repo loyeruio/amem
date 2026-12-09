@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { Sparkles } from "../icons.js";
 import { useT } from "../i18n/index.js";
+import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
 
 const endpoint = "/v1/personal/annotations";
 const changed = "amem-annotations-changed";
@@ -42,13 +43,14 @@ export default function AnnotationActions({ active = true, sessionId, available 
     };
   }, [active]);
 
-  async function update(stop) {
+  const target = all ? { confirm_all: true } : { session_id: sessionId };
+  async function update(stop, budget) {
     setSending(true);
     setError("");
     try {
       await daemonRequest(endpoint + (stop ? "/stop" : ""), {
         method: "POST",
-        body: stop ? {} : all ? { confirm_all: true } : { session_id: sessionId },
+        body: stop ? {} : { ...target, max_input_tokens_budget: budget },
       });
       setConfirming(false);
       window.dispatchEvent(new Event(changed));
@@ -68,24 +70,21 @@ export default function AnnotationActions({ active = true, sessionId, available 
       {all && status.session_id && <span>{t("One conversation")}</span>}
       <strong>{t(status.running ? (status.stopping ? "Stopping after the current batch…" : "Annotating…") : ({
         completed: "Annotation finished", stopped: "Annotation paused", failed: "Annotation stopped after an error",
+        budget_paused: "Input token budget reached. Progress was saved.",
       })[status.outcome])}</strong>
       {failure && <span>{t(failure)}</span>}
       <span>{t("{0}/{1} conversations · {2} new notes", [status.completed + status.skipped, status.total, status.memories])}</span>
       {status.skipped > 0 && <span>{t("{0} conversations skipped", [status.skipped])}</span>}
+      <ModelUsage usage={status.usage} />
     </div>}
     {error && <p className="annotation-action-error" role="alert">{error}</p>}
     {status?.running ? (belongsHere ? <button className="secondary-button" type="button" disabled={sending || status.stopping}
       onClick={() => update(true)}>{t("Stop after this batch")}</button>
       : <p>{t("Another organization job is running.")}</p>) : confirming && status?.model_ready && available ?
-      <div className="annotation-cost" role="group" aria-label={t("Confirm annotation charges")}>
-        <strong>{t(all ? "Full-library annotation may cost substantially more." : "This conversation may use paid model credits.")}</strong>
-        <p>{t(all ? "Review up to {0} indexed conversations. Amem sends eligible text in batches to your configured model, and your provider may charge for each batch."
-          : "Amem sends eligible messages from this conversation to your configured model. Long conversations use multiple batches.", [status?.indexed_sessions ?? 0])}</p>
-        <div className="annotation-action-buttons">
-          <button className="primary-button" type="button" disabled={sending} onClick={() => update(false)}>{t(all ? "Confirm full-library annotation" : "Start annotation")}</button>
-          <button className="text-button" type="button" disabled={sending} onClick={() => onDismiss ? onDismiss() : setConfirming(false)}>{t("取消")}</button>
-        </div>
-      </div> : <>
+      <ModelTaskReview endpoint={endpoint} options={target} busy={sending}
+        title={t(all ? "Full-library annotation may cost substantially more." : "Review model usage")}
+        startLabel={t(all ? "Confirm full-library annotation" : "Start annotation")}
+        onStart={(budget) => update(false, budget)} onCancel={() => onDismiss ? onDismiss() : setConfirming(false)} /> : <>
       {(!review || (status?.model_ready && available)) && <button className="secondary-button" type="button" disabled={sending || !status?.model_ready || !available || (all && !status?.indexed_sessions)}
         onClick={() => setConfirming(true)}><Sparkles size={15} />{t(all ? "Annotate all historical conversations" : "Annotate this conversation")}</button>}
       {review && !status && available && <p role="status">{t("Checking the annotation model…")}</p>}

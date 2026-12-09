@@ -37,7 +37,7 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                 "result": {
                     "protocolVersion": "2025-11-25",
                     "capabilities": { "tools": {} },
-                    "instructions": "Use Amem to recover context across sessions. Read memory_profile when the user's background or working defaults matter. Use memory_recall to find prior work. In Amem Personal, you can discuss and save user-approved settings or organize one identified conversation. Start organization only when the user requests model processing for that conversation, then check its job status. Apply defaults where relevant and follow the current request and project rules.",
+                    "instructions": "Use Amem to recover context across sessions. Read memory_profile when the user's background or working defaults matter. Use memory_recall to find saved knowledge and session_search and session_read to check original dialogue. Those tools can work with local context when no Amem language model is configured. Save a fact or setting only after the user approves it. Start organization only when the user requests model processing for one identified conversation, then check its job status. Apply defaults where relevant and follow the current request and project rules.",
                     "serverInfo": { "name": "amem", "version": "0.1.0" }
                 }
             }),
@@ -90,8 +90,10 @@ pub(crate) fn tool_definitions() -> Value {
         }
     });
     let mut start_session = session_target.clone();
-    start_session["required"] = json!(["session_id", "confirm"]);
+    start_session["required"] = json!(["session_id"]);
     start_session["properties"]["confirm"] = json!({"type": "boolean", "description": "Set true only when the user asked to process this conversation with Amem's configured model."});
+    start_session["properties"]["dry_run"] = json!({"type": "boolean", "description": "Estimate the task without running a model or writing records."});
+    start_session["properties"]["max_input_tokens_budget"] = json!({"type": "integer", "minimum": 1, "description": "Maximum accounted input tokens for the task."});
     json!([
         {
             "name": "memory_profile",
@@ -195,10 +197,11 @@ pub(crate) fn tool_definitions() -> Value {
         {
             "name": "session_search",
             "annotations": read_only.clone(),
-            "description": "Find indexed sessions by Harness and optional title, project, or indexed notes. Includes historical sessions. Use next_offset to browse more, and session_read for the original conversation.",
+            "description": "Find sessions by Harness, title, project, or indexed dialogue. Set names_only for a fast title, ID, and project lookup. Use session_read for matching turns and their context.",
             "inputSchema": {"type": "object", "properties": {
                 "agent": {"type": "string", "description": "Harness name, e.g. codex, workbuddy, dsh, or grok-build."},
                 "query": {"type": "string", "description": "Optional short search term."},
+                "names_only": {"type": "boolean", "description": "Skip notes and transcript content. Defaults to false."},
                 "offset": {"type": "integer", "minimum": 0}
             }}
         },
@@ -288,10 +291,23 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
         }
         "session_annotate" | "session_organize_wiki" => {
             let confirm = args["confirm"].as_bool().unwrap_or(false);
+            let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+            let max_input_tokens_budget = args["max_input_tokens_budget"].as_u64();
             let target = serde_json::from_value::<SessionOrganizationTarget>(args)?;
             let action = if name == "session_annotate" { SessionOrganizationAction::Annotations } else { SessionOrganizationAction::Wiki };
-            let request = SessionOrganizationRequest { target, action, confirm };
-            Ok(serde_json::to_string(&client.start_session_organization(&request).await?)?)
+            let request = SessionOrganizationRequest { target, action, confirm, dry_run, max_input_tokens_budget };
+            let result = client.start_session_organization(&request).await?.unwrap_or_else(|| {
+                json!({
+                    "started": false,
+                    "code": "language_model_required",
+                    "message": "This operation needs an enabled language model in Amem Settings.",
+                    "local_alternative": {
+                        "read_original": { "tool": "session_read", "arguments": request.target },
+                        "save_approved_notes": { "tool": "memory_remember", "requires_user_confirmation": true }
+                    }
+                })
+            });
+            Ok(serde_json::to_string(&result)?)
         }
         "session_organization_status" => {
             let target = serde_json::from_value::<SessionOrganizationTarget>(args)?;
@@ -367,6 +383,7 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
             let offset = args["offset"].as_u64().unwrap_or_default().min(1_000_000) as usize;
             let mut page = client.search_sessions(
                 args["agent"].as_str(), args["query"].as_str().unwrap_or_default(), offset,
+                args["names_only"].as_bool().unwrap_or(false),
             ).await?;
             let mut next = page["next_offset"].as_u64();
             let Some(sessions) = page["sessions"].as_array_mut() else {

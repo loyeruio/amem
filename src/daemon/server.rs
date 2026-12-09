@@ -352,6 +352,17 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
     .await?;
     if req.include_session_excerpt {
         outcome.response.session_excerpts = recall_session_excerpts(state, req, &outcome.response.memory_hits)?;
+        if outcome.response.session_excerpts.is_empty()
+            && (req.workspace_path.as_deref().is_some_and(|path| !path.trim().is_empty())
+                || req.session_id.is_some() || req.source_agent == "observatory")
+        {
+            let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
+            let exact_session = req.session_id.as_deref().filter(|_| workspace.is_none());
+            outcome.response.session_excerpts = state.store.raw_session_matches(&req.query, workspace, exact_session)?
+                .into_iter()
+                .filter(|entry| super::transcript::local_source(state, &entry.session_id).is_some())
+                .take(4).collect();
+        }
     }
     if super::continuation::seeks_later_evidence(&req.query) {
         if let Some(anchor) = outcome.response.memory_hits.iter().find(|hit| hit.scope == "project") {
@@ -433,6 +444,7 @@ async fn handle_latest_trace(State(state): State<AppState>) -> Json<Option<Recal
 
 async fn handle_graph_snapshot(
     State(state): State<AppState>,
+    personal: Option<Extension<crate::personal::Runtime>>,
     Query(query): Query<GraphQuery>,
 ) -> std::result::Result<Json<GraphSnapshotResponse>, (StatusCode, String)> {
     if !matches!(query.scope.as_str(), "all" | "hippocampus" | "neocortex" | "wiki") {
@@ -442,6 +454,12 @@ async fn handle_graph_snapshot(
         let graph = state.graph.read().expect("graph read lock poisoned");
         graph_snapshot(&graph, &query.scope, query.workspace.as_deref(), query.limit, query.focus.as_deref())
     };
+    if personal.is_some() && snapshot.nodes.is_empty() && query.scope == "all" {
+        let limit = if query.limit == 0 { 500 } else { query.limit.min(500) };
+        let sessions = state.store.list_sessions(query.workspace.as_deref(), None, limit)
+            .map_err(internal_err)?;
+        return Ok(Json(super::local_skeleton::from_sessions(&sessions, limit)));
+    }
     snapshot.links = state.store.snapshot_links(&snapshot.nodes).map_err(internal_err)?;
     Ok(Json(snapshot))
 }

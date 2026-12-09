@@ -27,24 +27,31 @@ type DeskResult<T> = std::result::Result<Json<T>, (StatusCode, &'static str)>;
 
 #[derive(Deserialize)]
 pub struct ChainQuery {
-    agent: Option<String>,
-    q: Option<String>,
+    pub(crate) agent: Option<String>,
+    pub(crate) q: Option<String>,
     #[serde(default)]
-    offset: usize,
+    pub(crate) offset: usize,
+    #[serde(default)]
+    pub(crate) names_only: bool,
 }
 
 pub async fn overview(
     State(state): State<AppState>,
     Query(query): Query<ChainQuery>,
 ) -> DeskResult<ChainOverview> {
+    search_overview(&state, &query, &[]).map(Json)
+}
+
+pub(crate) fn search_overview(state: &AppState, query: &ChainQuery, native_titles: &[String])
+    -> std::result::Result<ChainOverview, (StatusCode, &'static str)>
+{
     let term = query.q.as_deref().unwrap_or_default().trim();
     if term.len() > 512 || query.offset > 1_000_000 {
         return Err(invalid());
     }
     state
         .store
-        .chain_overview(query.agent.as_deref(), term, query.offset)
-        .map(Json)
+        .search_session_catalog(query.agent.as_deref(), term, query.offset, query.names_only, native_titles)
         .map_err(internal)
 }
 

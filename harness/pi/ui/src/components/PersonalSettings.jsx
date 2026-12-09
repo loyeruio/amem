@@ -30,6 +30,8 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [ollama, setOllama] = useState(null);
+  const [checkingOllama, setCheckingOllama] = useState(false);
 
   function selectTab(value) {
     setTab(value);
@@ -83,6 +85,35 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     return [group, { ...model, dimensions: dimensions == null ? undefined : Number(dimensions), api_key: api_key?.trim() || undefined }];
   }));
 
+  async function detectOllama() {
+    setCheckingOllama(true);
+    setError("");
+    try { setOllama(await daemonRequest("/v1/personal/ollama-models")); }
+    catch (cause) { setError(cause.message); }
+    finally { setCheckingOllama(false); }
+  }
+
+  function chooseOllama(model) {
+    if (!model) return;
+    setSettings((current) => ({ ...current, llm: {
+      ...current.llm, enabled: true, base_url: ollama.base_url, model, api_key: undefined,
+    } }));
+  }
+
+  async function chooseOllamaEmbedding(model) {
+    if (!model) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await daemonRequest("/v1/personal/ollama-embedding", { method: "POST", body: { model } });
+      setSettings((current) => ({ ...current, embedding: {
+        ...current.embedding, enabled: true, base_url: result.base_url, model,
+        api_key: undefined, dimensions: result.dimensions, request_dimensions: false,
+      } }));
+    } catch (cause) { setError(t(cause.message)); }
+    finally { setBusy(false); }
+  }
+
   return <Dialog.Root open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <Dialog.Portal>
       <Dialog.Overlay className="modal-backdrop" />
@@ -120,7 +151,29 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             <form onSubmit={(event) => save(event, "/v1/personal/models", "PUT", modelBody())}>
               <fieldset disabled={busy}>
                 <legend>{t("Models")}</legend>
+                <p>{t("Browsing conversations, keyword search, and manual notes work without a model.")}</p>
+                <p>{t("A local model runs on your machine. Hosted models receive the text needed for a task and may bill you for usage.")}</p>
                 <p>{t("Leave the API key blank to keep the saved key.")}</p>
+                <div className="model-local-preset">
+                  <button type="button" className="secondary-button" disabled={checkingOllama} onClick={detectOllama}>
+                    {t(checkingOllama ? "Checking Ollama…" : "Find local Ollama models")}
+                  </button>
+                  {ollama?.models?.length > 0 && <label>{t("Use Ollama as the language model")}
+                    <select defaultValue="" onChange={(event) => chooseOllama(event.target.value)}>
+                      <option value="">{t("Choose an installed model")}</option>
+                      {ollama.models.map((name) => <option key={name} value={name}>{name}</option>)}
+                    </select>
+                  </label>}
+                  {ollama?.models?.length > 0 && <label>{t("Use Ollama for embeddings")}
+                    <select defaultValue="" onChange={(event) => chooseOllamaEmbedding(event.target.value)}>
+                      <option value="">{t("Choose an installed model")}</option>
+                      {ollama.models.map((name) => <option key={name} value={name}>{name}</option>)}
+                    </select>
+                  </label>}
+                  {ollama && !ollama.models.length && <p role="status">{t(ollama.available
+                    ? "Ollama is running. No models are installed."
+                    : "Ollama is unavailable on this machine.")}</p>}
+                </div>
                 {groups.map(([name, label, purpose]) => <div className="personal-model" key={name}>
                   <div className="personal-model-heading">
                     <div><strong id={"personal-model-" + name}>{t(label)}</strong><p>{t(purpose)}</p></div>

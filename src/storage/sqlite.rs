@@ -158,7 +158,7 @@ pub struct InsertMemoryOutcome {
 
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    pub(super) conn: Arc<Mutex<Connection>>,
     pub(crate) semantic_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -291,7 +291,7 @@ impl SqliteStore {
         rolling_digest: Option<&str>,
         status: Option<&str>,
     ) -> Result<()> {
-        self.observe_session_with_times(session_id, agent_product, workspace_path, mission, rolling_digest, status, None)
+        self.observe_session_with_times(session_id, agent_product, workspace_path, mission, rolling_digest, status, None, false)
     }
 
     pub(crate) fn observe_session_with_times(
@@ -303,6 +303,7 @@ impl SqliteStore {
         rolling_digest: Option<&str>,
         status: Option<&str>,
         times: Option<(i64, i64)>,
+        replace_observed_times: bool,
     ) -> Result<()> {
         let now = now_ts();
         let (started, last_active) = times.unwrap_or((now, now));
@@ -316,15 +317,19 @@ impl SqliteStore {
              VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, ''), COALESCE(?7, 'active'), ?8, ?9)
              ON CONFLICT(session_id) DO UPDATE SET
                agent_product = excluded.agent_product,
-               workspace_hash = COALESCE(excluded.workspace_hash, sessions.workspace_hash),
-               workspace_path = COALESCE(excluded.workspace_path, sessions.workspace_path),
+               workspace_hash = CASE WHEN ?11 AND excluded.agent_product = 'workbuddy'
+                  THEN excluded.workspace_hash ELSE COALESCE(excluded.workspace_hash, sessions.workspace_hash) END,
+               workspace_path = CASE WHEN ?11 AND excluded.agent_product = 'workbuddy'
+                  THEN excluded.workspace_path ELSE COALESCE(excluded.workspace_path, sessions.workspace_path) END,
                mission = CASE WHEN excluded.mission != '' THEN excluded.mission ELSE sessions.mission END,
                rolling_digest = COALESCE(?6, sessions.rolling_digest),
                status = COALESCE(?7, sessions.status),
-               started_at = CASE WHEN ?10 THEN MIN(sessions.started_at, excluded.started_at) ELSE sessions.started_at END,
-               last_active_at = excluded.last_active_at
+               started_at = CASE WHEN ?10 AND ?11 THEN excluded.started_at
+                 WHEN ?10 THEN MIN(sessions.started_at, excluded.started_at) ELSE sessions.started_at END,
+               last_active_at = CASE WHEN ?10 AND NOT ?11 THEN MAX(sessions.last_active_at, excluded.last_active_at)
+                 ELSE excluded.last_active_at END
              WHERE NOT (excluded.agent_product = 'cursor' AND sessions.agent_product = 'grok-build')
-               AND (NOT ?10 OR excluded.last_active_at >= sessions.last_active_at OR trim(sessions.mission) = '')",
+               AND (?11 OR NOT ?10 OR excluded.last_active_at >= sessions.last_active_at OR trim(sessions.mission) = '')",
             params![
                 session_id,
                 agent_product,
@@ -336,6 +341,7 @@ impl SqliteStore {
                 started,
                 last_active,
                 times.is_some(),
+                replace_observed_times,
             ],
         )?;
         Ok(())
@@ -442,6 +448,37 @@ impl SqliteStore {
         super::chain::overview(&conn, agent, term, offset)
     }
 
+    pub(crate) fn search_session_catalog(&self, agent: Option<&str>, term: &str, offset: usize,
+        names_only: bool, native_titles: &[String]) -> Result<super::chain::ChainOverview> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        super::chain::search_overview(&conn, agent, term, offset, names_only, native_titles)
+    }
+
+    pub(crate) fn cached_extraction(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        Ok(conn.query_row(
+            "SELECT response_text FROM llm_response_cache WHERE cache_key=?1 AND created_at>=?2",
+            params![key, now_ts() - 7 * 86_400], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn cache_extraction(&self, key: &str, response: &str) -> Result<()> {
+        if response.len() > 64 * 1024 { return Ok(()); }
+        let mut conn = self.conn.lock().expect("sqlite lock poisoned");
+        let transaction = conn.transaction()?;
+        let now = now_ts();
+        transaction.execute(
+            "INSERT INTO llm_response_cache(cache_key,response_text,created_at) VALUES (?1,?2,?3)
+             ON CONFLICT(cache_key) DO UPDATE SET response_text=excluded.response_text,created_at=excluded.created_at",
+            params![key, response, now],
+        )?;
+        transaction.execute("DELETE FROM llm_response_cache WHERE created_at < ?1 OR cache_key IN (
+            SELECT cache_key FROM llm_response_cache ORDER BY created_at DESC, cache_key LIMIT -1 OFFSET 512
+        )", [now - 7 * 86_400])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn recent_sessions(&self, since: i64, now: i64, limit: usize) -> Result<Vec<super::chain::RecentSession>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         super::chain::recent_sessions(&conn, since, now, limit)
@@ -533,14 +570,67 @@ impl SqliteStore {
 
     pub(crate) fn session_source(&self, session_id: &str) -> Result<Option<(String, String)>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        Ok(conn.query_row(&format!(
+        let source = conn.query_row(&format!(
             "SELECT adapter_name,source_path FROM ingest_cursors i WHERE session_id=?1 AND parse_ok_count>0
                AND (adapter_name != 'cursor' OR {})
-             ORDER BY (adapter_name = 'grok-build') DESC,updated_at DESC,source_path LIMIT 1",
+             ORDER BY (adapter_name = 'grok-build') DESC,
+                (adapter_name = 'claude-code' AND replace(source_path, char(92), '/') LIKE '%/backups/migration-%') ASC,
+                updated_at DESC,source_path LIMIT 1",
             super::chain::CURSOR_TRANSCRIPT_SOURCE,
         ),
             [session_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        if source.is_some() { return Ok(source); }
+        Ok(conn.query_row(
+            "SELECT 'claude-history',source_path FROM claude_history_sources WHERE session_id=?1
+             UNION ALL SELECT 'opencode',source_path FROM opencode_sources WHERE session_id=?1 AND active=1 LIMIT 1",
+            [session_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?)
+    }
+
+    pub(crate) fn trae_summary_sources(&self, session_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT source_path FROM ingest_cursors
+             WHERE session_id=?1 AND adapter_name='trae-summary' AND parse_ok_count>0
+             ORDER BY updated_at DESC, source_path LIMIT 32",
+        )?;
+        let paths = stmt.query_map([session_id], |row| row.get(0))?;
+        Ok(paths.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn codex_rollout_sessions(&self, rollout_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT session_id FROM ingest_cursors
+             WHERE adapter_name='codex' AND parse_ok_count>0 AND (
+                 lower(session_id)='codex:' || ?1
+                 OR substr(lower(session_id), -37) IN ('-' || ?1, '_' || ?1)
+             )
+             ORDER BY session_id",
+        )?;
+        let ids = stmt.query_map([rollout_id], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn register_opencode_source(&self, session: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        conn.execute(
+            "INSERT INTO opencode_sources(session_id,source_path) VALUES(?1,?2)
+             ON CONFLICT(session_id) DO UPDATE SET source_path=excluded.source_path,active=1",
+            params![session, path],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_opencode_sessions(&self, path: &str, ids: &[String]) -> Result<usize> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let ids = serde_json::to_string(ids)?;
+        Ok(conn.execute(
+            "UPDATE opencode_sources SET active=(session_id IN (SELECT value FROM json_each(?2)))
+             WHERE source_path=?1 AND active!=(session_id IN (SELECT value FROM json_each(?2)))",
+            params![path, ids],
+        )?)
     }
 
     pub(crate) fn annotation_sessions(&self, id: Option<&str>) -> Result<Vec<SessionSummary>> {
@@ -550,6 +640,7 @@ impl SqliteStore {
              FROM sessions s JOIN (
                  SELECT DISTINCT session_id FROM ingest_cursors i WHERE parse_ok_count > 0
                    AND adapter_name != 'trae-summary' AND (adapter_name != 'cursor' OR {})
+                 UNION SELECT session_id FROM opencode_sources WHERE active=1
              ) available ON available.session_id=s.session_id
              WHERE {} AND (?1 IS NULL OR s.session_id=?1)
              ORDER BY s.last_active_at DESC,s.session_id",
@@ -573,6 +664,12 @@ impl SqliteStore {
             )
             .optional()?;
         Ok(offset.unwrap_or(0).max(0) as u64)
+    }
+
+    pub(crate) fn session_for_source(&self, path: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        Ok(conn.query_row("SELECT session_id FROM ingest_cursors WHERE source_path=?1",
+            [path], |row| row.get::<_, Option<String>>(0)).optional()?.flatten())
     }
 
     pub fn update_cursor(

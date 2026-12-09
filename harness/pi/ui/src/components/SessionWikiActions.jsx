@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
+import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
 
 const endpoint = "/v1/personal/session-organization";
 const outcomes = {
@@ -10,6 +11,7 @@ const outcomes = {
   evidence_rejected: "The model did not provide valid citations. Try organizing again.",
   evidence_changed: "New evidence arrived during organization. Try again to include it.",
   failed: "Wiki organization failed. Check the language model settings and try again.",
+  budget_paused: "Input token budget reached.",
 };
 
 export default function SessionWikiActions({ sessionId, onOpenWiki, onOpenModels }) {
@@ -17,6 +19,7 @@ export default function SessionWikiActions({ sessionId, onOpenWiki, onOpenModels
   const [status, setStatus] = useState(null);
   const [revision, setRevision] = useState(0);
   const [sending, setSending] = useState(false);
+  const [review, setReview] = useState(false);
   const [error, setError] = useState("");
   const path = `${endpoint}?${new URLSearchParams({ session_id: sessionId })}`;
 
@@ -40,11 +43,12 @@ export default function SessionWikiActions({ sessionId, onOpenWiki, onOpenModels
     return () => { controller.abort(); clearTimeout(timer); };
   }, [path, revision]);
 
-  async function start() {
+  async function start(budget) {
     setSending(true);
     setError("");
     try {
-      await daemonRequest(endpoint, { method: "POST", body: { session_id: sessionId, action: "wiki", confirm: true } });
+      await daemonRequest(endpoint, { method: "POST", body: { session_id: sessionId, action: "wiki", confirm: true, max_input_tokens_budget: budget } });
+      setReview(false);
       setStatus((current) => ({ ...current, busy: true, job: { action: "wiki", running: true } }));
       setRevision((value) => value + 1);
     } catch (cause) {
@@ -73,11 +77,14 @@ export default function SessionWikiActions({ sessionId, onOpenWiki, onOpenModels
     <p>{t("Organize notes from this conversation into a Wiki page with sources. Amem uses the language model in Settings.")}</p>
     {status?.busy && <p role="status">{t(job?.running ? "Organizing this conversation’s Wiki…" : "Another organization job is running.")}</p>}
     {!status?.busy && job?.outcome && <p role="status">{t(outcomes[job.outcome] ?? outcomes.failed, [job.memories])}</p>}
+    {job && <ModelUsage usage={job.usage} />}
     {error && <p className="annotation-action-error" role="alert">{t(error)}</p>}
     {status?.model_ready === false && <p>{t("Set up a language model to organize this Wiki.")}</p>}
+    {review && !status?.busy && <ModelTaskReview endpoint={endpoint} options={{ session_id: sessionId, action: "wiki" }}
+      busy={sending} onStart={start} onCancel={() => setReview(false)} startLabel={t("Organize Wiki")} />}
     <div className="annotation-action-buttons">
       {status?.model_ready === false ? <button className="secondary-button" type="button" onClick={onOpenModels}>{t("Open model settings")}</button>
-        : <button className="primary-button" type="button" disabled={!status || status.busy || sending} onClick={start}>{t("Organize Wiki")}</button>}
+        : !review && <button className="primary-button" type="button" disabled={!status || status.busy || sending} onClick={() => setReview(true)}>{t("Organize Wiki")}</button>}
       {status?.wiki_slug && <button className="secondary-button" type="button" onClick={() => onOpenWiki(status.wiki_slug)}>{t("Open Wiki")}</button>}
     </div>
   </div>;

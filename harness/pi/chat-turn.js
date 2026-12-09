@@ -9,7 +9,8 @@ const incoming = bridge?.[Symbol.asyncIterator]();
 
 try {
   const input = incoming ? (await incoming.next()).value : readFileSync(0, "utf8");
-  const { system, prompt, max_tokens: maxTokens, stream_output: streamOutput, tools = [], tool_budget: toolBudget = 0 } = JSON.parse(input);
+  const { system, prompt, max_tokens: maxTokens, stream_output: streamOutput, tools = [], tool_budget: toolBudget = 0,
+    input_budget: inputBudget } = JSON.parse(input);
   const id = process.env.AMEM_PI_RUNTIME_MODEL;
   const baseUrl = process.env.AMEM_PI_RUNTIME_BASE_URL;
   const key = process.env.AMEM_PI_RUNTIME_KEY;
@@ -35,21 +36,48 @@ try {
     },
   }));
   let turns = 0;
+  let spent = 0;
+  let reserved = 0;
+  let budgetStopped = false;
   const agent = new Agent({
     initialState: { systemPrompt: system, model, tools: mcpTools, thinkingLevel: "off" },
     toolExecution: "sequential",
     getApiKey: () => key,
     streamFn: (model, context, options) => {
       if (bridge && ++turns > toolBudget + 2) throw new Error("Pi research step limit reached");
-      if (bridge) send({ model_turn: true });
       return streamSimpleOpenAICompletions(model, context, {
         ...options, maxTokens,
-        ...(deepSeekV4Gateway ? {
-          // This compatibility route reads the chat template options for its visible answer mode.
-          onPayload: (payload) => ({ ...payload, chat_template_kwargs: { enable_thinking: false, thinking: false } }),
-        } : {}),
+        ...(bridge ? { maxRetries: 0 } : {}),
+        onPayload(payload) {
+          if (bridge) {
+            const estimate = Buffer.byteLength(JSON.stringify({ messages: payload.messages, tools: payload.tools }), "utf8") + 64;
+            if (inputBudget != null && spent + estimate > inputBudget) {
+              budgetStopped = true;
+              throw new Error("INPUT_TOKEN_BUDGET_REACHED");
+            }
+            reserved = estimate;
+            spent += estimate;
+            send({ model_turn: true, estimated_input_tokens: estimate });
+          }
+          return deepSeekV4Gateway ? { ...payload, chat_template_kwargs: { enable_thinking: false, thinking: false } } : payload;
+        },
       });
     },
+  });
+  if (bridge) agent.subscribe((event) => {
+    if (event.type !== "message_end" || event.message.role !== "assistant" || reserved === 0) return;
+    const usage = event.message.usage;
+    if (usage?.totalTokens > 0) {
+      const input = usage.input + usage.cacheRead + usage.cacheWrite;
+      spent += input - reserved;
+      send({ usage: {
+        prompt_tokens: input,
+        completion_tokens: usage.output,
+        // The Pi transport does not distinguish an absent cache field from zero.
+        ...(usage.cacheRead > 0 ? { prompt_cache_hit_tokens: usage.cacheRead } : {}),
+      } });
+    }
+    reserved = 0;
   });
   if (streamOutput) agent.subscribe((event) => {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
@@ -59,7 +87,8 @@ try {
   await agent.prompt(prompt);
   const reply = agent.state.messages.findLast((message) => message.role === "assistant");
   if (!reply || reply.stopReason === "error" || reply.stopReason === "aborted") {
-    if (bridge) send({ failure: /\b(?:401|403)\b/.test(reply?.errorMessage || "") ? "PI_MODEL_AUTH" : "PI_MODEL_REQUEST" });
+    if (bridge) send({ failure: budgetStopped ? "INPUT_TOKEN_BUDGET_REACHED"
+      : /\b(?:401|403)\b/.test(reply?.errorMessage || "") ? "PI_MODEL_AUTH" : "PI_MODEL_REQUEST" });
     throw new Error("no assistant result");
   }
   const text = reply.content.filter((part) => part.type === "text").map((part) => part.text).join("").trim();

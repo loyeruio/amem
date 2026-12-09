@@ -36,7 +36,11 @@ pub(crate) struct SessionOrganizationRequest {
     #[serde(flatten)]
     pub(crate) target: SessionOrganizationTarget,
     pub(crate) action: SessionOrganizationAction,
+    #[serde(default)]
     pub(crate) confirm: bool,
+    #[serde(default)]
+    pub(crate) dry_run: bool,
+    pub(crate) max_input_tokens_budget: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 use super::server::AppState;
 use crate::collector::adapters::{self, TranscriptTurn};
-use crate::config::{expand_tilde, workspace_hash};
+use crate::config::workspace_hash;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -17,16 +17,17 @@ const MAX_PAGE_TURNS: usize = 24;
 pub(crate) fn local_source(state: &AppState, id: &str) -> Option<(String, PathBuf)> {
     let (adapter, path) = state.store.session_source(id).ok().flatten()?;
     let canonical = PathBuf::from(path).canonicalize().ok()?;
-    state
-        .cfg
-        .collector
-        .sources
-        .iter()
-        .any(|source| {
-            source.adapter == adapter
-                && expand_tilde(&source.path)
+    crate::collector::watcher::source_roots(&state.cfg)
+        .into_iter()
+        .any(|(source, path)| {
+            source == adapter
+                && path
                     .canonicalize()
-                    .is_ok_and(|root| canonical.starts_with(root))
+                    .is_ok_and(|root| if matches!(adapter.as_str(), "claude-history" | "opencode") {
+                        canonical == root
+                    } else {
+                        canonical.starts_with(root)
+                    })
         })
         .then_some((adapter, canonical))
 }
@@ -79,6 +80,8 @@ pub(crate) struct SessionReadQuery {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct SessionReadPage {
     pub session_id: String,
+    #[serde(default)]
+    pub partial: bool,
     pub total_turns: usize,
     pub matched_turns: Vec<usize>,
     pub next_cursor: Option<String>,
@@ -118,6 +121,7 @@ fn read_window(
     let turns: Vec<_> = turns.into_iter().filter(is_dialogue).collect();
     let mut page = SessionReadPage {
         session_id: id,
+        partial: false,
         total_turns: turns.len(),
         matched_turns: Vec::new(),
         next_cursor: None,
@@ -228,7 +232,9 @@ pub(crate) async fn read(
         "No local transcript for this session. Use session_peek for the indexed summary.",
     ))?;
     tokio::task::spawn_blocking(move || {
-        read_window(id.clone(), load_visible(&adapter, &source, &id)?, query).map(Json)
+        let mut page = read_window(id.clone(), load_visible(&adapter, &source, &id)?, query)?;
+        page.partial = adapter == "claude-history";
+        Ok(Json(page))
     })
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Could not read session"))?

@@ -9,6 +9,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 const TRANSCRIPT_RECORD_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const DATED_CURSOR_VERSION: u64 = 1 << 51;
+
+#[path = "native_jsonl.rs"]
+mod native_jsonl;
 
 #[derive(Debug, Clone)]
 pub struct ParsedLogDelta {
@@ -34,7 +38,7 @@ pub(crate) struct TranscriptTurn {
     pub(crate) timestamp: Option<i64>,
 }
 
-fn transcript_timestamp(record: &Value) -> Option<i64> {
+pub(super) fn transcript_timestamp(record: &Value) -> Option<i64> {
     ["timestamp", "time"].into_iter().find_map(|key| {
         let value = &record[key];
         if let Some(epoch) = value.as_i64().filter(|&epoch| epoch > 0) {
@@ -48,6 +52,25 @@ fn transcript_timestamp(record: &Value) -> Option<i64> {
 }
 
 pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> std::io::Result<Vec<TranscriptTurn>> {
+    if adapter == super::cline::ADAPTER {
+        return super::cline::read(path, session_id);
+    }
+    if adapter == super::antigravity::ADAPTER {
+        return super::antigravity::read(path, session_id);
+    }
+    if adapter == super::kiro::ADAPTER {
+        return super::kiro::read(path, session_id);
+    }
+    if adapter == "claude-history" {
+        return Ok(super::claude_history::read(path, Some(session_id))?
+            .remove(session_id).map_or_else(Vec::new, |session| session.turns));
+    }
+    if adapter == "gemini-cli" {
+        return super::gemini::read(path, session_id);
+    }
+    if adapter == "opencode" {
+        return super::opencode::read(path, session_id).map_err(std::io::Error::other);
+    }
     if adapter == "copilot" {
         let parsed = super::copilot::parse(path, 0)?;
         if parsed.session_id == session_id {
@@ -63,12 +86,15 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
         if !turns.is_empty() { return Ok(turns); }
     }
     if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-        if adapter == "codex" {
-            let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-            if session_id.strip_prefix("codex:") != Some(stem) {
-                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+        if matches!(adapter, "claude-code" | "qoder") {
+            let parsed = native_jsonl::read(adapter, path, 0, true)?;
+            if parsed.session_id == session_id {
+                return Ok(parsed.turns);
             }
-            return read_visible_transcript(path, session_id, true);
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+        }
+        if adapter == "codex" {
+            return read_codex_transcript(path, session_id, None);
         }
         if adapter == "workbuddy" {
             let turns = read_visible_transcript(path, session_id, false)?;
@@ -87,7 +113,7 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
     }).collect())
 }
 
-fn read_transcript_row(reader: &mut impl BufRead, row: &mut Vec<u8>) -> std::io::Result<bool> {
+pub(super) fn read_transcript_row(reader: &mut impl BufRead, row: &mut Vec<u8>) -> std::io::Result<bool> {
     loop {
         row.clear();
         if (&mut *reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', row)? == 0 {
@@ -180,10 +206,59 @@ pub(crate) fn transcript_text(text: &str) -> Option<String> {
     (!visible.is_empty()).then(|| crate::quality::redact(&visible).into_owned())
 }
 
+fn workbuddy_message_text(role: Option<&str>, text: &str) -> Option<String> {
+    let text = text.trim();
+    let query = if role == Some("user") {
+        text.strip_prefix("<user_query>")
+            .and_then(|body| body.strip_suffix("</user_query>"))
+            .unwrap_or(text)
+    } else {
+        text
+    };
+    transcript_text(query)
+}
+
+pub(super) fn workbuddy_workspace(workspace: Option<&str>) -> Option<&str> {
+    let workspace = workspace?;
+    let normalized = workspace.replace('\\', "/").to_ascii_lowercase();
+    let path = normalized.trim_end_matches('/');
+    let leaf = path.rsplit('/').next()?;
+    let date_digits = leaf.bytes().filter(u8::is_ascii_digit).count();
+    let date_folder = (12..=17).contains(&date_digits)
+        && leaf.starts_with("20")
+        && leaf.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-');
+    if date_folder && (!path.contains('/') || path.contains("/.workbuddy/") || path.starts_with(".workbuddy/")) {
+        return None;
+    }
+    Some(workspace)
+}
+
 fn read_visible_transcript(path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
+    readable_messages(path, session_id, codex, None)
+}
+
+pub(crate) fn read_codex_transcript(path: &Path, session_id: &str, end_offset: Option<u64>) -> std::io::Result<Vec<TranscriptTurn>> {
+    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+    if session_id.strip_prefix("codex:") != Some(stem) {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+    }
+    readable_messages(path, session_id, true, end_offset)
+}
+
+fn readable_messages(path: &Path, session_id: &str, codex: bool, end_offset: Option<u64>) -> std::io::Result<Vec<TranscriptTurn>> {
     // Native logs can be large because they include tool output and context snapshots.
     // Reuse one record buffer and retain only visible user/assistant text.
-    let mut reader = BufReader::with_capacity(128 * 1024, File::open(path)?);
+    let mut file = File::open(path)?;
+    if let Some(end) = end_offset {
+        let mut terminator = [0u8];
+        file.seek(SeekFrom::Start(end.checked_sub(1).ok_or(std::io::ErrorKind::InvalidData)?))?;
+        file.read_exact(&mut terminator)?;
+        if terminator != [b'\n'] {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Codex history offset is not on a record boundary"));
+        }
+        file.rewind()?;
+    }
+    let mut reader = BufReader::with_capacity(128 * 1024, file.take(end_offset.unwrap_or(u64::MAX)));
     let mut row = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut previous_event = false;
@@ -218,7 +293,8 @@ fn read_visible_transcript(path: &Path, session_id: &str, codex: bool) -> std::i
         if is_codex_tool_record(body) || (!codex && harness_metadata(&record)) { continue; }
         let Some(text) = extract_json_text(body) else { continue };
         if codex && is_codex_receipt_text(&text) { continue; }
-        let Some(text) = transcript_text(&text) else { continue; };
+        let clean = if codex { transcript_text(&text) } else { workbuddy_message_text(Some(role), &text) };
+        let Some(text) = clean else { continue };
         let is_event = envelope == Some("event_msg");
         if previous_event != is_event && turns.last().is_some_and(|turn| turn.role == role && turn.text == text) {
             continue;
@@ -237,8 +313,23 @@ pub fn parse_log_delta(
     byte_offset: u64,
 ) -> std::io::Result<ParsedLogDelta> {
     match adapter_name {
+        super::antigravity::ADAPTER => super::antigravity::parse(path, byte_offset),
+        super::cline::ADAPTER => super::cline::parse(path, byte_offset),
+        super::kiro::ADAPTER => super::kiro::parse(path, byte_offset),
         "copilot" => super::copilot::parse(path, byte_offset),
+        "gemini-cli" => super::gemini::parse(path, byte_offset),
         "trae-summary" => super::trae::parse(path, byte_offset),
+        "claude-code" | "qoder" | "workbuddy" => {
+            let previous = byte_offset.checked_sub(DATED_CURSOR_VERSION);
+            let mut delta = if adapter_name == "workbuddy" {
+                parse_log(adapter_name, path, previous.unwrap_or(0), false)?
+            } else {
+                native_jsonl::read(adapter_name, path, previous.unwrap_or(0), false)?
+            };
+            delta.reset |= byte_offset > 0 && previous.is_none();
+            delta.new_offset += DATED_CURSOR_VERSION;
+            Ok(delta)
+        }
         "cursor" => {
             // Reindex older rows once, without treating old dialogue as a live append.
             const TRANSCRIPT_CURSOR: u64 = 1 << 52;
@@ -350,6 +441,9 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         new_offset -= (buf.len() - complete) as u64;
         buf.truncate(complete);
     }
+    if workbuddy {
+        workspace_path = workbuddy_workspace(workspace_path.as_deref()).map(str::to_owned);
+    }
 
     let stem = path
         .file_stem()
@@ -362,6 +456,7 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
     let mut progress = None;
     let mut status = None;
     let mut health = ParseActivity::default();
+    let mut times = None;
 
     for line in buf.split(|byte| *byte == b'\n') {
         let text = if workbuddy {
@@ -405,7 +500,10 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
             if workspace_path.is_none()
                 || (codex && v.get("type").and_then(Value::as_str) == Some("turn_context"))
             {
-                if let Some(workspace) = record_workspace(&v) {
+                if let Some(workspace) = if workbuddy {
+                    let workspace = record_workspace(&v).or_else(|| record_workspace(&v["meta"]));
+                    workbuddy_workspace(workspace)
+                } else { record_workspace(&v) } {
                     workspace_path = Some(workspace.to_owned());
                 }
             }
@@ -487,6 +585,15 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                     progress = Some("当前缺少登录授权，请先在 WorkBuddy 客户端登录。".into());
                     continue;
                 }
+                let workbuddy_text;
+                let text = if workbuddy {
+                    workbuddy_text = workbuddy_message_text(role, text);
+                    let Some(text) = workbuddy_text.as_deref() else { continue };
+                    native_jsonl::extend_times(&mut times, transcript_timestamp(&v));
+                    text
+                } else {
+                    text
+                };
                 if !is_noise(text) && (!codex || !is_codex_receipt_text(text)) {
                     if transcript {
                         if let Some(role @ ("user" | "assistant" | "tool")) = role {
@@ -551,7 +658,7 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         new_offset,
         reset: start != byte_offset,
         health,
-        times: None,
+        times: if workbuddy { native_jsonl::source_times(times, path) } else { None },
         turns,
     })
 }
@@ -1275,7 +1382,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("amem-native-wb-{}.jsonl", ulid::Ulid::new()));
         fs::write(&path, concat!(
             r#"{"type":"session-meta","sessionId":"native-wb","meta":{}}"#, "\n",
-            r#"{"type":"message","sessionId":"native-wb","role":"user","cwd":"E:/Projects/AMEM","content":[{"type":"input_text","text":"查看会话归属。"}]}"#, "\n",
+            r#"{"type":"message","sessionId":"native-wb","role":"user","cwd":"E:/Projects/AMEM","timestamp":"2026-09-21T03:51:00Z","content":[{"type":"input_text","text":"<user_query>查看会话归属。</user_query>"}]}"#, "\n",
             r#"{"type":"function_call_result","sessionId":"native-wb","output":"Raw tool result."}"#, "\n",
             r#"{"type":"reasoning","sessionId":"native-wb","content":[{"type":"text","text":"Hidden reasoning."}]}"#, "\n",
             r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"会话已经归到原项目。"}]}"#, "\n",
@@ -1285,6 +1392,7 @@ mod tests {
         assert_eq!(seen.workspace_path.as_deref(), Some("E:/Projects/AMEM"));
         assert_eq!(seen.chunks, ["查看会话归属。", "会话已经归到原项目。"]);
         assert_eq!(seen.progress.as_deref(), Some("会话已经归到原项目。"));
+        assert_eq!(seen.times, Some((1_789_962_660, 1_789_962_660)));
         assert_eq!(seen.health.valid, 5);
         let transcript = read_transcript("workbuddy", &path, "workbuddy:native-wb").unwrap();
         assert_eq!(transcript.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), seen.chunks);
@@ -1314,7 +1422,7 @@ mod tests {
         let parsed = parse_log_delta("workbuddy", &path, 0).unwrap();
         assert_eq!(parsed.session_id, "workbuddy:snapshot-session");
         assert_eq!(parsed.chunks, ["看一下已记下的结果。", "复核完成。"]);
-        assert_eq!(parsed.new_offset, snapshot.len() as u64);
+        assert_eq!(parsed.new_offset - DATED_CURSOR_VERSION, snapshot.len() as u64);
         assert!(parse_log_delta("workbuddy", &path, parsed.new_offset).unwrap().chunks.is_empty());
         fs::write(&path, "{\"eventType\":\"decision\",\"schemaVersion\":1,\"prevHash\":\"fixture\"}\n").unwrap();
         let audit = parse_log_delta("workbuddy", &path, 0).unwrap();

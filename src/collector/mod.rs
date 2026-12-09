@@ -1,6 +1,12 @@
 pub mod adapters;
+mod antigravity;
+pub(crate) mod claude_history;
+mod cline;
 pub(crate) mod copilot;
+pub(crate) mod gemini;
 pub(crate) mod grok_build;
+mod kiro;
+pub(crate) mod opencode;
 pub(crate) mod trae;
 pub(crate) mod memory_gate;
 pub(crate) mod extractor;

@@ -70,10 +70,14 @@ impl DaemonClient {
         parse_json(request.bearer_auth(&self.token).send().await?).await
     }
 
-    pub(crate) async fn start_session_organization(&self, request: &SessionOrganizationRequest) -> Result<serde_json::Value> {
+    /// Returns `None` when the daemon requires a configured language model for this operation.
+    pub(crate) async fn start_session_organization(&self, request: &SessionOrganizationRequest) -> Result<Option<serde_json::Value>> {
         let resp = self.http.post(format!("{}{}", self.base_url, SESSION_ORGANIZATION_PATH))
             .bearer_auth(&self.token).json(request).send().await?;
-        parse_json(resp).await
+        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+            return Ok(None);
+        }
+        parse_json(resp).await.map(Some)
     }
 
     pub(crate) async fn session_organization(&self, target: &SessionOrganizationTarget) -> Result<serde_json::Value> {
@@ -158,12 +162,15 @@ impl DaemonClient {
     }
 
     pub(crate) async fn search_sessions(
-        &self, agent: Option<&str>, q: &str, offset: usize,
+        &self, agent: Option<&str>, q: &str, offset: usize, names_only: bool,
     ) -> Result<serde_json::Value> {
         let mut request = self.http.get(format!("{}/v1/memory/chain", self.base_url))
             .query(&[("q", q), ("offset", &offset.to_string())]);
         if let Some(agent) = agent {
             request = request.query(&[("agent", agent)]);
+        }
+        if names_only {
+            request = request.query(&[("names_only", true)]);
         }
         parse_json(request.bearer_auth(&self.token).send().await?).await
     }
@@ -229,4 +236,46 @@ async fn parse_json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> 
         return Err(anyhow!("daemon returned {}: {}", status, body));
     }
     Ok(resp.json::<T>().await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DaemonClient;
+    use crate::protocol::types::{SessionOrganizationAction, SessionOrganizationRequest, SessionOrganizationTarget, SESSION_ORGANIZATION_PATH};
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+    use reqwest::Client;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn organization_keeps_other_errors_distinct_from_a_missing_model() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new().route(SESSION_ORGANIZATION_PATH, post(
+            |Json(request): Json<SessionOrganizationRequest>| async move {
+                match request.target.session_id.as_str() {
+                    "no-model" => (StatusCode::PRECONDITION_FAILED, "Enable a language model").into_response(),
+                    "out-of-scope" => (StatusCode::NOT_FOUND, "Conversation belongs to another project").into_response(),
+                    _ => (StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response(),
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = DaemonClient { base_url, http: Client::new(), token: "test-token".into() };
+        let request = |id: &str| SessionOrganizationRequest {
+            target: SessionOrganizationTarget { session_id: id.into(), workspace_path: None },
+            action: SessionOrganizationAction::Annotations,
+            confirm: true,
+            dry_run: false,
+            max_input_tokens_budget: None,
+        };
+        assert!(client.start_session_organization(&request("no-model")).await.unwrap().is_none());
+        let blocked = client.start_session_organization(&request("out-of-scope")).await.unwrap_err();
+        assert!(blocked.to_string().contains("404"));
+        assert_eq!(
+            client.start_session_organization(&request("ready")).await.unwrap(),
+            Some(json!({ "started": true })),
+        );
+        server.abort();
+    }
 }

@@ -19,13 +19,16 @@ import WorkspacePanel, { SidebarToggle, useResizableWidth, useWorkspaceSidebar, 
 const emptyIndex = { agents: [], sessions: [], next_offset: null };
 const emptyMemories = [];
 const harnessNames = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cursor", workbuddy: "WorkBuddy",
-  pi: "Pi Agent", dsh: "DeepSeek Harness", "deepseek-harness": "DeepSeek Harness", antigravity: "Antigravity", doubao: "Doubao",
-  "grok-build": "Grok Build", trae: "TRAE", copilot: "Copilot", cline: "Cline", codebuddy: "CodeBuddy", opencode: "OpenCode" };
+  pi: "Pi Agent", dsh: "DeepSeek Harness", "deepseek-harness": "DeepSeek Harness", doubao: "Doubao",
+  "grok-build": "Grok Build", qoder: "Qoder", "gemini-cli": "Gemini CLI", antigravity: "Google Antigravity", kiro: "Kiro",
+  trae: "TRAE", copilot: "Copilot", cline: "Cline", codebuddy: "CodeBuddy", opencode: "OpenCode" };
 const harnessLabel = (value) => harnessNames[value?.toLowerCase()] ?? value;
 const sessionPath = (id) => "/v1/memory/chain/" + encodeURIComponent(id);
 const projectName = (session) => session.project_label || session.workspace_path?.split(/[\\/]/).filter(Boolean).at(-1);
 const evidenceTarget = (id) => "memory-source-" + id;
 const turnTarget = (turn) => "session-turn-" + turn;
+const originalTurn = (turn) => turn.source_turn_index ?? turn.turn_index;
+const originalSession = (turn, sessionId) => turn.source_session_id ?? sessionId;
 
 function scrollTranscript(scroll, top) {
   const distance = Math.abs(scroll.scrollTop - Math.min(top, scroll.scrollHeight - scroll.clientHeight));
@@ -40,7 +43,25 @@ function receivedExcerpt({ line, text }) {
   return index < 0 ? text : text.slice(index + boundary.length);
 }
 
-function SessionTranscript({ session, transcript, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, waiting, indexError, formatTurnTime, onAddNote }) {
+function TraeSummaries({ summaries, formatTurnTime }) {
+  const { t } = useT();
+  return <>
+    <div className="transcript-mode"><BookOpen size={14} />{t("Local TRAE summary")}</div>
+    <p className="transcript-muted">{t("TRAE saved these summaries. Open the original conversation in TRAE.")}</p>
+    {[...summaries].reverse().map((summary) => <article className="transcript-entry trae-summary-entry" key={summary.id}>
+      <header className="transcript-role"><time>{summary.date ?? formatTurnTime(summary.timestamp)}</time></header>
+      {summary.intent && <h3>{summary.intent}</h3>}
+      {summary.outcome && summary.outcome !== summary.intent && <ConversationText text={summary.outcome} />}
+      {summary.actions.length > 0 && <ul>{summary.actions.map((action, index) => <li key={index}>{action}</li>)}</ul>}
+      {summary.learned.length > 0 && <details className="transcript-tool">
+        <summary>{t("Notes from this summary")}</summary>
+        <ul>{summary.learned.map((note, index) => <li key={index}>{note}</li>)}</ul>
+      </details>}
+    </article>)}
+  </>;
+}
+
+function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, waiting, indexError, formatTurnTime, onAddNote }) {
   const { t } = useT();
   if (!session) return <div className="transcript-empty" role="status">
     <h1>{t(waiting ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No conversations to display")}</h1>
@@ -89,7 +110,7 @@ function SessionTranscript({ session, transcript, from, onEarlier, pendingTransc
           </footer>}
         </div>
       </article>;
-    })}</> : !pendingTranscript && <>
+    })}</> : traeSummaries?.length ? <TraeSummaries summaries={traeSummaries} formatTurnTime={formatTurnTime} /> : !pendingTranscript && <>
       <div className="transcript-mode"><BookOpen size={14} />{t(session.agent_product === "trae" ? "Local TRAE summary" : "Indexed conversation")}</div>
       {unavailable && <p className="transcript-muted">{t(session.agent_product === "trae"
         ? "TRAE saved this summary. The original conversation is available in TRAE."
@@ -129,6 +150,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const [filter, setFilter] = useState("active");
   const [harness, setHarness] = useState("");
   const [query, setQuery] = useState("");
+  const [searchTranscript, setSearchTranscript] = useState(false);
   const [indexedOnly, setIndexedOnly] = useState(false);
   const [overview, setOverview] = useState(emptyIndex);
   const [loading, setLoading] = useState(true);
@@ -185,6 +207,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   }, [active, tokenRevision]);
 
   const indexParams = new URLSearchParams({ q: query.trim() });
+  if (personal && !searchTranscript && query.trim()) indexParams.set("names_only", "true");
   if (harness) indexParams.set("agent", harness);
   const indexKey = indexParams.toString();
 
@@ -203,9 +226,9 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
-    }, 125);
+    }, personal && !searchTranscript ? 45 : 125);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [active, indexKey, revision, tokenRevision]);
+  }, [active, indexKey, personal, revision, searchTranscript, tokenRevision]);
 
   useEffect(() => {
     if (!hub || !active) return;
@@ -235,6 +258,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     (!memory.replaced_by && !["compacted", "archived"].includes(memory.status))),
   [memories, filter]);
   const transcript = raw && raw.id === sessionId ? raw.turns : null;
+  const loadedSegments = raw && raw.id === sessionId ? raw.segmentIds : null;
   const transcriptAvailable = currentChain?.transcript_available === true;
   const from = Math.max(0, (transcript?.length ?? 0) - visibleTurns);
   const pendingTranscript = transcriptAvailable && raw?.id !== sessionId;
@@ -292,15 +316,21 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     if (!active || hub || !sessionId || !transcriptAvailable) return;
     const controller = new AbortController();
     // Optional Edge transcript provider. Older installations still render their indexed record.
-    daemonRequest("/v1/sessions/" + encodeURIComponent(sessionId) + "/transcript", { signal: controller.signal })
+    const history = personal && selectedSession?.agent_product === "codex" ? "?include_history=true" : "";
+    daemonRequest("/v1/sessions/" + encodeURIComponent(sessionId) + "/transcript" + history, { signal: controller.signal })
       .then((result) => {
         const turns = Array.isArray(result) ? result : result?.turns;
         if (!controller.signal.aborted && Array.isArray(turns)) {
-          setRaw({ id: sessionId, turns: turns.filter((turn) => Number.isInteger(turn.turn_index) && typeof turn.text === "string") });
+          setRaw({
+            id: sessionId,
+            turns: turns.filter((turn) => Number.isInteger(turn.turn_index) && typeof turn.text === "string"),
+            segmentIds: result?.segment_ids,
+            historyIncomplete: result?.history_incomplete === true,
+          });
         }
       }).catch(() => { if (!controller.signal.aborted) setRaw({ id: sessionId, turns: [] }); });
     return () => controller.abort();
-  }, [hub, active, sessionId, tokenRevision, transcriptAvailable]);
+  }, [hub, active, sessionId, tokenRevision, transcriptAvailable, personal, selectedSession?.agent_product]);
 
   useEffect(() => {
     if (!active || !sessionId || !memories.length || wikiReader || (transcriptAvailable && filter === "wiki")) return;
@@ -331,12 +361,12 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     const turns = transcript ?? [];
     return new Map(memories.map((memory) => {
       const quote = cleanText(quotes[memory.id] ?? memory.source_evidence);
-      const matches = quote ? turns.filter((entry) => entry.text.includes(quote)) : [];
-      const turn = matches.find((entry) => entry.turn_index === memory.source_turn_index)?.turn_index
+      const matches = quote ? turns.filter((entry) => originalSession(entry, sessionId) === sessionId && entry.text.includes(quote)) : [];
+      const turn = matches.find((entry) => originalTurn(entry) === memory.source_turn_index)?.turn_index
         ?? (matches.length === 1 ? matches[0].turn_index : undefined);
       return [memory.id, turn === undefined ? (quote ? evidenceTarget(memory.id) : null) : turnTarget(turn)];
     }));
-  }, [memories, quotes, transcript]);
+  }, [memories, quotes, transcript, sessionId]);
 
   useLayoutEffect(() => {
     positionedTranscript.current = null;
@@ -404,7 +434,9 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const machineName = (session) => session.origin_machine_id
     ? machines[session.origin_machine_id] ?? session.origin_machine_id.slice(0, 12)
     : hub ? "Hub" : t("Local");
-  const projects = Map.groupBy(listed, (session) => projectName(session) || t("Unassigned"));
+  const sessionGroups = Map.groupBy(listed, (session) => session.native_thread_id
+    ? `codex:${session.native_thread_id}` : session.session_id);
+  const projects = Map.groupBy(sessionGroups.values(), ([latest]) => projectName(latest) || t("Unassigned"));
   const harnesses = (overview.agents ?? []).filter(({ agent }) => !personal || agent.trim().toLowerCase() !== "mcp");
   const harnessOptions = [{ value: "", label: t("All Harnesses") }, ...harnesses.map(({ agent, session_count }) => ({
     value: agent, label: harnessLabel(agent), meta: session_count,
@@ -447,17 +479,20 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     }
     if (!sourceFocus.sessionId) return;
     requestedSource.current = sourceFocus;
-    if (sourceFocus.sessionId !== sessionId || wikiReader) selectSession(sourceFocus.sessionId, true);
+    if (!(sourceFocus.sessionId === sessionId || loadedSegments?.includes(sourceFocus.sessionId)) || wikiReader) {
+      selectSession(sourceFocus.sessionId, true);
+    }
   }, [sourceFocus]);
   useEffect(() => {
     const source = requestedSource.current;
-    if (!active || wikiReader || !source || source.sessionId !== sessionId || (Number.isInteger(source.turnIndex) && pendingTranscript)) return;
-    const target = transcript?.some((turn) => turn.turn_index === source.turnIndex)
-      ? turnTarget(source.turnIndex) : references.get(source.memoryId);
+    if (!active || wikiReader || !source || (source.sessionId !== sessionId && !loadedSegments?.includes(source.sessionId))
+        || (Number.isInteger(source.turnIndex) && pendingTranscript)) return;
+    const turn = transcript?.find((entry) => originalSession(entry, sessionId) === source.sessionId && originalTurn(entry) === source.turnIndex);
+    const target = turn ? turnTarget(turn.turn_index) : references.get(source.memoryId);
     if (!target) return;
     requestedSource.current = null;
     revealSource(target);
-  }, [active, references, transcript, sessionId, sourceFocus, pendingTranscript, wikiReader]);
+  }, [active, references, transcript, sessionId, sourceFocus, pendingTranscript, wikiReader, loadedSegments]);
 
   const status = { compacted: "Compacted", consolidated: "In Wiki", archived: "Archived" };
   const overlay = sidebar.narrow && (sidebar.open || rightOpen);
@@ -479,7 +514,20 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       singleToggle={personal} onOpenChange={personal ? sidebar.setOpen : undefined}
       label={t("Conversation sidebar")} className="pi-sidebar" triggerRef={sidebar.triggerRef} onClose={sidebar.close}
       title={<div className="sidebar-brand"><strong>Amem</strong><small>{t(hub ? "Hub workspace" : "Local workspace")}</small></div>}>
-      <label className="session-search"><Search size={16} /><input aria-label={t("Search conversations")} placeholder={t("Search conversations")} value={query} onChange={(event) => { setExternalSessionId(null); setQuery(event.target.value); }} /></label>
+      <div className="session-search">
+        <Search size={16} aria-hidden="true" />
+        <input aria-label={t("Search conversations")} placeholder={t(personal && !searchTranscript ? "Title or project" : "Search conversations")}
+          value={query} onChange={(event) => {
+            const value = event.target.value;
+            setExternalSessionId(null);
+            setQuery(value);
+            if (!value.trim()) setSearchTranscript(false);
+          }} />
+        {personal && query.trim() && <button type="button" className="session-search-mode"
+          aria-pressed={searchTranscript} onClick={() => setSearchTranscript((current) => !current)}>
+          {t("Search transcripts")}
+        </button>}
+      </div>
       <div className="session-filters">
         <OptionMenu label={t("Filter harnesses")} className="agent-filter" value={harness} options={harnessOptions} onChange={(next) => { setExternalSessionId(null); setHarness(next); }} />
         <button type="button" className="icon-button indexed-filter" aria-label={t("With memories only")} title={t("With memories only")}
@@ -491,12 +539,36 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       <div className="session-list desk-sessions">
         {[...projects].map(([project, entries]) => <details className="project-group" key={project} open>
           <summary><Folder size={15} /><span>{project}</span><ChevronDown size={13} /></summary>
-          <div>{entries.map((session) => <button className="session-item" key={session.session_id} title={titleFor(session)}
-            aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
-            <span className="session-item-title">{titleFor(session)}</span>
-            <small className="session-item-meta"><span className="agent-badge" data-agent={session.agent_product}>{harnessLabel(session.agent_product)}</span>
-              <span className="session-machine">{machineName(session)}</span><time>{fmt(session.last_active_at)}</time></small>
-          </button>)}</div>
+          <div>{entries.map((segments) => {
+            const latest = segments[0];
+            const session = segments.find((entry) => entry.session_id === sessionId) ?? latest;
+            const grouped = segments.length > 1 &&
+              !segments.every((entry) => loadedSegments?.includes(entry.session_id));
+            return <div key={latest.native_thread_id ?? latest.session_id} className={grouped ? "session-group-row" : undefined}>
+              <button className="session-item" title={titleFor(session)}
+                aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
+                <span className="session-item-title">{titleFor(session)}</span>
+                <small className="session-item-meta"><span className="agent-badge" data-agent={session.agent_product}>{harnessLabel(session.agent_product)}</span>
+                  <span className="session-machine">{machineName(session)}</span><time>{fmt(session.last_active_at)}</time></small>
+              </button>
+              {grouped && <Menu.Root modal={false}>
+                <Menu.Trigger asChild>
+                  <button className="icon-button session-segments" type="button" title={t("Conversation segments")}
+                    aria-label={t("Conversation segments")}><History size={14} /></button>
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content className="option-list" align="start" sideOffset={6} aria-label={t("Conversation segments")}>
+                    <Menu.RadioGroup value={session.session_id} onValueChange={(id) => selectSession(id)}>
+                      {segments.map((segment, index) => <Menu.RadioItem className="option-item" value={segment.session_id} key={segment.session_id}>
+                        <span>{index === 0 ? t("Latest segment") : t("Earlier segment")}</span>
+                        <small>{fmt(segment.last_active_at)}</small>
+                      </Menu.RadioItem>)}
+                    </Menu.RadioGroup>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>}
+            </div>;
+          })}</div>
         </details>)}
         {!listed.length && <p className="panel-empty">{t(loading ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No matching conversations")}</p>}
         {overview.next_offset != null && <button type="button" className="text-button" onClick={loadMoreSessions}>{t("Load earlier conversations")}</button>}
@@ -547,6 +619,12 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       </header>
       {wikiReader && <WikiDocument key={wikiReader.slug} slug={wikiReader.slug} revision={revision} tokenRevision={tokenRevision}
         onOpenSource={openWikiSource} onContentChange={onContentChange} harnessLabel={harnessLabel} />}
+      {!wikiReader && currentChain?.transcript_partial && <div className="transcript-location">
+        <span role="status">{t("Only the saved user messages are available for this conversation.")}</span>
+      </div>}
+      {!wikiReader && raw?.historyIncomplete && raw.id === sessionId && <div className="transcript-location">
+        {t("Part of the earlier Codex history is unavailable.")}
+      </div>}
       {!wikiReader && highlighted && <div className="transcript-location">
         <span role="status"><Crosshair size={16} />{highlighted.startsWith("session-turn-")
           ? t("Viewing turn #{0}", [highlighted.slice("session-turn-".length)]) : t("Viewing saved excerpt")}</span>
@@ -556,7 +634,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
         setAwayFromLatest(scrollHeight - scrollTop - clientHeight > 150);
       }}>
-        <SessionTranscript key={sessionId} session={selectedSession} transcript={transcript} from={from} onEarlier={() => {
+        <SessionTranscript key={sessionId} session={selectedSession} transcript={transcript} traeSummaries={currentChain?.trae_summaries} from={from} onEarlier={() => {
           const scroll = transcriptView.current;
           earlierAnchor.current = { height: scroll.scrollHeight, top: scroll.scrollTop };
           setVisibleTurns((count) => count + 44);
@@ -565,9 +643,12 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
           references={references} highlighted={highlighted} waiting={selected ? !currentChain && !chainFailed : loading} indexError={indexError}
           formatTurnTime={fmt}
           onAddNote={personal && selectedSession ? (turn, trigger, anchor = trigger.getBoundingClientRect()) => {
-            setNoteTarget((current) => current?.sessionId === sessionId && current.turn.turn_index === turn.turn_index
+            const owner = originalSession(turn, sessionId);
+            const localTurn = originalTurn(turn);
+            setNoteTarget((current) => current?.sessionId === owner && current.turn.turn_index === localTurn
               ? current
-              : { turn, trigger, anchor, sessionId, title: titleFor(selectedSession), project: projectName(selectedSession) });
+              : { turn: { ...turn, turn_index: localTurn }, displayTurn: turn.turn_index, trigger, anchor, sessionId: owner,
+                title: titleFor(selectedSession), project: projectName(selectedSession) });
           } : undefined} />
       </div>
       {!wikiReader && awayFromLatest && !highlighted && !!transcript?.length && <button type="button" className="transcript-latest secondary-button" onClick={backToLatest}><ArrowDown size={14} />{t("Back to latest")}</button>}
@@ -626,7 +707,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     {active && noteTarget && <TurnNote key={noteTarget.sessionId + ":" + noteTarget.turn.turn_index}
       target={noteTarget} drafts={noteDrafts} onClose={() => setNoteTarget((current) => current === noteTarget ? null : current)} onSaved={() => {
         setRevision((value) => value + 1);
-        if (sessionId === noteTarget.sessionId) {
+        if (sessionId === noteTarget.sessionId || loadedSegments?.includes(noteTarget.sessionId)) {
           setFilter("active");
           setWikiReader(null);
           setRightOpen(true);
@@ -649,7 +730,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
               annotationToSettings.current = true;
               setAnnotationOpen(null);
               onOpenSettings?.("models");
-            }} /> : <AnnotationActions key={sessionId} sessionId={sessionId} available={transcriptAvailable} review
+            }} /> : <AnnotationActions key={sessionId} sessionId={sessionId} available={transcriptAvailable && !currentChain?.transcript_partial} review
             onDismiss={() => setAnnotationOpen(null)} onOpenModels={() => {
               annotationToSettings.current = true;
               setAnnotationOpen(null);

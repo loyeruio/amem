@@ -11,7 +11,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -22,10 +22,11 @@ use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub(crate) mod annotations;
+mod cost;
 pub(crate) mod insights;
 
 include!(concat!(env!("OUT_DIR"), "/ui.rs"));
@@ -41,6 +42,7 @@ pub(crate) struct Runtime {
     pub(crate) insights: insights::Jobs,
     pub(crate) prompts: PromptSource,
     pub(crate) personal_context: Arc<RwLock<PersonalContext>>,
+    session_titles: Arc<Mutex<Option<(Instant, Arc<SessionTitles>)>>>,
     pending: Arc<Mutex<Option<Change>>>,
     edit: Arc<tokio::sync::Mutex<()>>,
     cfg: AppConfig,
@@ -109,6 +111,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()
                 insights: insights::Jobs::default(),
                 prompts: PromptSource::new(settings.prompts),
                 personal_context: Arc::new(RwLock::new(settings.personal_context)),
+                session_titles: Arc::new(Mutex::new(None)),
                 pending: Arc::new(Mutex::new(None)),
                 edit: Arc::new(tokio::sync::Mutex::new(())),
                 cfg: cfg.clone(),
@@ -205,10 +208,14 @@ pub(crate) struct Settings {
     models: Models,
     sources: Option<Vec<CollectorSource>>,
     #[serde(default)]
+    source_catalog_version: u32,
+    #[serde(default)]
     pub(crate) prompts: PromptInstructions,
     #[serde(default)]
     personal_context: PersonalContext,
 }
+
+const SOURCE_CATALOG_VERSION: u32 = 4;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Models {
@@ -255,7 +262,27 @@ impl Settings {
         if let Some(sources) = &self.sources {
             cfg.collector.sources.clone_from(sources);
         }
+        if self.source_catalog_version < SOURCE_CATALOG_VERSION {
+            let mut existing: std::collections::HashSet<_> = cfg.collector.sources.iter()
+                .map(source_key).collect();
+            for source in config::CollectorConfig::default().sources.into_iter()
+                .filter(|source| matches!(source.adapter.as_str(), "cline" | "trae-summary")
+                    || self.source_catalog_version < 3 && source.adapter == "kiro"
+                    || self.source_catalog_version < 2 && source.adapter == "antigravity"
+                    || self.source_catalog_version == 0
+                        && matches!(source.adapter.as_str(), "qoder" | "gemini-cli" | "opencode"))
+            {
+                if existing.insert(source_key(&source)) {
+                    cfg.collector.sources.push(source);
+                }
+            }
+        }
     }
+}
+
+fn source_key(source: &CollectorSource) -> (String, Option<String>) {
+    let path = config::expand_tilde(&source.path);
+    (source.adapter.clone(), config::workspace_hash(path.to_str()))
 }
 
 pub(crate) fn load_settings() -> Result<Settings> {
@@ -310,10 +337,57 @@ pub(crate) fn routes(runtime: Runtime) -> Router {
         .route(PERSONAL_CONTEXT_PATH, get(read_personal_context).put(save_personal_context))
         .route(PERSONAL_PROMPTS_PATH, get(read_prompts).put(save_prompts))
         .route("/v1/personal/models", put(models))
+        .route("/v1/personal/ollama-models", get(ollama_models))
+        .route("/v1/personal/ollama-embedding", post(ollama_embedding))
         .route("/v1/collector/sources", put(sources))
         .route("/v1/personal/pair", post(pair))
         .route("/v1/personal/data", post(move_data))
         .with_state(runtime)
+}
+
+const OLLAMA_API: &str = "http://127.0.0.1:11434";
+
+async fn installed_ollama_models() -> Option<Vec<String>> {
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none()).build().ok()?;
+    let body = client.get(format!("{OLLAMA_API}/api/tags")).send().await.ok()?
+        .error_for_status().ok()?.json::<Value>().await.ok()?;
+    Some(body["models"].as_array()?.iter().filter(|item| {
+        ["remote_host", "remote_model"].iter().all(|field| {
+            item[*field].as_str().is_none_or(str::is_empty)
+        })
+    }).filter_map(|item| item["name"].as_str()).filter(|name| {
+        !name.trim().is_empty() && name.len() <= 240
+            && name.rsplit_once(':').is_none_or(|(_, tag)| tag != "cloud" && !tag.ends_with("-cloud"))
+    }).take(100).map(str::to_owned).collect())
+}
+
+async fn ollama_models() -> Json<Value> {
+    let result = installed_ollama_models().await;
+    Json(json!({"available": result.is_some(), "models": result.unwrap_or_default(), "base_url": format!("{OLLAMA_API}/v1")}))
+}
+
+#[derive(Deserialize)]
+struct OllamaEmbedding { model: String }
+
+async fn ollama_embedding(Json(request): Json<OllamaEmbedding>) -> Api<Json<Value>> {
+    if request.model.trim().is_empty() || request.model.len() > 240 {
+        return Err((StatusCode::BAD_REQUEST, "Choose an installed Ollama model"));
+    }
+    if !installed_ollama_models().await.is_some_and(|models| models.contains(&request.model)) {
+        return Err((StatusCode::BAD_REQUEST, "Choose an installed local Ollama model"));
+    }
+    let unavailable = (StatusCode::BAD_GATEWAY, "This Ollama model could not produce an embedding");
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| unavailable)?;
+    let body = client.post(format!("{OLLAMA_API}/api/embed"))
+        .json(&json!({"model": request.model, "input": "Amem local embedding dimension check"}))
+        .send().await.map_err(|_| unavailable)?.error_for_status().map_err(|_| unavailable)?
+        .json::<Value>().await.map_err(|_| unavailable)?;
+    let dimensions = body["embeddings"][0].as_array().filter(|vector| vector.iter().all(Value::is_number)).map(Vec::len)
+        .filter(|count| (1..=config::EMBEDDING_MAX_DIMENSIONS).contains(count))
+        .ok_or(unavailable)?;
+    Ok(Json(json!({"base_url": format!("{OLLAMA_API}/v1"), "dimensions": dimensions})))
 }
 
 fn static_file(path: &str) -> Response {
@@ -484,6 +558,7 @@ async fn sources(
     let _edit = runtime.begin_edit().await?;
     let mut stored = load_settings().map_err(|_| failed())?;
     stored.sources = Some(sources);
+    stored.source_catalog_version = SOURCE_CATALOG_VERSION;
     save_settings(&stored).map_err(|_| failed())?;
     runtime.schedule(Change::Reload)?;
     Ok(StatusCode::ACCEPTED)
@@ -542,7 +617,8 @@ async fn move_data(State(runtime): State<Runtime>, Json(input): Json<Move>) -> A
 
 #[cfg(test)]
 mod tests {
-    use super::{guard, Access};
+    use super::{guard, source_key, Access, Settings, SOURCE_CATALOG_VERSION};
+    use crate::config::{AppConfig, CollectorSource};
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -551,6 +627,30 @@ mod tests {
         Router,
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn existing_overrides_inherit_new_harnesses_once_and_can_remove_them() {
+        let custom = CollectorSource { adapter: "codex".into(), path: "~/personal-sessions".into() };
+        let mut old = Settings { sources: Some(vec![custom.clone()]), ..Settings::default() };
+        let mut cfg = AppConfig::default();
+        old.apply(&mut cfg);
+        for name in ["codex", "qoder", "gemini-cli", "opencode", "antigravity", "kiro"] {
+            assert!(cfg.collector.sources.iter().any(|entry| entry.adapter == name));
+        }
+        assert!(cfg.collector.sources.iter().any(|entry| source_key(entry) == source_key(&custom)));
+        old.source_catalog_version = 1;
+        old.apply(&mut cfg);
+        assert!(cfg.collector.sources.iter().any(|entry| entry.adapter == "antigravity"));
+        assert!(!cfg.collector.sources.iter().any(|entry| entry.adapter == "qoder"));
+        old.source_catalog_version = 2;
+        old.apply(&mut cfg);
+        assert!(cfg.collector.sources.iter().any(|entry| entry.adapter == "kiro"));
+        assert!(!cfg.collector.sources.iter().any(|entry| entry.adapter == "antigravity"));
+        old.source_catalog_version = SOURCE_CATALOG_VERSION;
+        old.apply(&mut cfg);
+        assert_eq!(cfg.collector.sources.len(), 1);
+        assert_eq!(source_key(&cfg.collector.sources[0]), source_key(&custom));
+    }
 
     #[tokio::test]
     async fn local_api_requires_a_same_origin_browser_or_a_bearer() {
@@ -603,6 +703,8 @@ mod tests {
 pub(crate) struct TranscriptQuery {
     q: Option<String>,
     memory_id: Option<String>,
+    #[serde(default)]
+    include_history: bool,
 }
 
 pub(crate) async fn transcript(
@@ -621,9 +723,19 @@ pub(crate) async fn transcript(
         return Err((StatusCode::NOT_FOUND, "No local transcript"));
     };
     tokio::task::spawn_blocking(move || {
+        if adapter == "codex" && query.include_history && query.q.is_none() && query.memory_id.is_none() {
+            let history = crate::daemon::codex_history::read(&id, &canonical, |rollout| {
+                let sources = state.store.codex_rollout_sessions(rollout).ok()?;
+                sources.into_iter().find_map(|source_id| {
+                    let (source_adapter, path) = local_source(&state, &source_id)?;
+                    (source_adapter == "codex").then_some((source_id, path))
+                })
+            }).map_err(|_| (StatusCode::NOT_FOUND, "The session log is unavailable"))?;
+            return serde_json::to_value(history).map(Json).map_err(|_| failed());
+        }
         let turns = load_visible(&adapter, &canonical, &id)?;
         if query.q.is_none() && query.memory_id.is_none() {
-            return Ok(Json(json!({ "turns": turns })));
+            return Ok(Json(json!({ "turns": turns, "partial": adapter == "claude-history" })));
         }
         let mut evidence = None;
         if let Some(memory) = query.memory_id {
@@ -750,8 +862,10 @@ fn codex_titles(cfg: &AppConfig) -> HashMap<String, String> {
             }
         }
     }
+    let mut visited = std::collections::HashSet::new();
     let mut titles = HashMap::new();
     for home in homes {
+        if !visited.insert(home.canonicalize().unwrap_or_else(|_| home.clone())) { continue; }
         let Ok(index) = fs::File::open(home.join("session_index.jsonl")) else {
             continue;
         };
@@ -803,29 +917,59 @@ fn workbuddy_titles() -> HashMap<String, String> {
         .collect()
 }
 
-fn title_for(
-    state: &AppState,
-    session: &Value,
-    codex: &HashMap<String, String>,
-    workbuddy: &HashMap<String, String>,
-) -> Option<String> {
-    static NATIVE_ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+struct SessionTitles {
+    codex: HashMap<String, String>,
+    workbuddy: HashMap<String, String>,
+}
+
+impl Runtime {
+    fn session_titles(&self) -> Arc<SessionTitles> {
+        let mut cache = self.session_titles.lock().expect("session titles lock poisoned");
+        if let Some((checked, titles)) = cache.as_ref() {
+            if checked.elapsed() < Duration::from_secs(3) { return titles.clone(); }
+        }
+        let titles = Arc::new(SessionTitles { codex: codex_titles(&self.cfg), workbuddy: workbuddy_titles() });
+        *cache = Some((Instant::now(), titles.clone()));
+        titles
+    }
+}
+
+impl SessionTitles {
+    fn matching_ids(&self, query: &str, agent: Option<&str>) -> Vec<String> {
+        let query = query.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        if terms.is_empty() { return Vec::new(); }
+        let matches = |name: &str| {
+            let name = name.to_lowercase();
+            terms.iter().all(|term| name.contains(term))
+        };
+        let mut ids = Vec::new();
+        if agent.is_none_or(|agent| agent == "codex") {
+            ids.extend(self.codex.iter().filter(|(_, title)| matches(title)).map(|(id, _)| id.clone()));
+        }
+        if agent.is_none_or(|agent| agent == "workbuddy") {
+            ids.extend(self.workbuddy.iter().filter(|(_, title)| matches(title)).map(|(id, _)| format!("workbuddy:{id}")));
+        }
+        ids
+    }
+
+    fn title_for(&self, session: &Value) -> Option<String> {
+        static NATIVE_ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let id = session["session_id"].as_str()?;
+        if session["agent_product"].as_str()? == "codex" {
+            // Desktop can place a secondary rollout identifier after the thread UUID.
+            let uuid = NATIVE_ID.get_or_init(|| {
+                regex::Regex::new(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}").unwrap()
+            });
+            return uuid.find_iter(id).find_map(|token| self.codex.get(token.as_str()).cloned());
+        }
+        self.workbuddy.get(id.strip_prefix("workbuddy:")?).cloned()
+    }
+}
+
+fn transcript_title(state: &AppState, session: &Value) -> Option<String> {
     let id = session["session_id"].as_str()?;
-    if session["agent_product"].as_str()? == "codex" {
-        // Desktop can place a secondary rollout identifier after the thread UUID.
-        let uuid = NATIVE_ID.get_or_init(|| {
-            regex::Regex::new(r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}").unwrap()
-        });
-        return uuid
-            .find_iter(id)
-            .find_map(|token| codex.get(token.as_str()).cloned());
-    }
-    if let Some(title) = id
-        .strip_prefix("workbuddy:")
-        .and_then(|id| workbuddy.get(id))
-    {
-        return Some(title.clone());
-    }
+    if matches!(session["agent_product"].as_str(), Some("codex" | "gemini-cli" | "opencode" | "antigravity" | "kiro")) { return None; }
     let (adapter, path) = local_source(state, id)?;
     if adapter == "grok-build" {
         return crate::collector::grok_build::title(&path).as_deref().and_then(native_title);
@@ -876,29 +1020,47 @@ fn title_for(
 
 pub(crate) async fn overview(
     State(state): State<AppState>,
-    query: Query<crate::daemon::desk::ChainQuery>,
+    Extension(runtime): Extension<Runtime>,
+    Query(query): Query<crate::daemon::desk::ChainQuery>,
 ) -> Api<Json<Value>> {
-    let Json(index) = crate::daemon::desk::overview(State(state.clone()), query).await?;
-    let mut value = serde_json::to_value(index).map_err(|_| failed())?;
-    value = tokio::task::spawn_blocking(move || {
-        let titles = codex_titles(&state.cfg);
-        let workbuddy = workbuddy_titles();
+    tokio::task::spawn_blocking(move || {
+        let titles = runtime.session_titles();
+        let native = titles.matching_ids(query.q.as_deref().unwrap_or_default(), query.agent.as_deref());
+        let index = crate::daemon::desk::search_overview(&state, &query, &native)?;
+        let mut value = serde_json::to_value(index).map_err(|_| failed())?;
         if let Some(sessions) = value["sessions"].as_array_mut() {
             for session in sessions {
-                if let Some(title) = title_for(&state, session, &titles, &workbuddy) {
+                if session["agent_product"] == "codex" {
+                    if let Some(thread) = session["session_id"].as_str().and_then(codex_thread_id) {
+                        session["native_thread_id"] = json!(thread);
+                    }
+                }
+                let title = titles.title_for(session)
+                    .or_else(|| (!query.names_only).then(|| transcript_title(&state, session)).flatten());
+                if let Some(title) = title {
                     session["native_title"] = json!(title);
                 }
             }
         }
-        value
+        Ok(Json(value))
     })
     .await
-    .map_err(|_| failed())?;
-    Ok(Json(value))
+    .map_err(|_| failed())?
+}
+
+fn codex_thread_id(session: &str) -> Option<&str> {
+    static ROLLOUT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let pattern = ROLLOUT.get_or_init(|| regex::Regex::new(concat!(
+        r"(?i)^codex:(?:rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-)?",
+        r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+        r"(?:_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$",
+    )).expect("valid Codex rollout name"));
+    pattern.captures(session)?.get(1).map(|id| id.as_str())
 }
 
 pub(crate) async fn session(
     State(state): State<AppState>,
+    Extension(runtime): Extension<Runtime>,
     Path(id): Path<String>,
     query: Query<crate::daemon::desk::ChainQuery>,
 ) -> Api<Json<Value>> {
@@ -906,16 +1068,23 @@ pub(crate) async fn session(
         crate::daemon::desk::session(State(state.clone()), Path(id.clone()), query).await?;
     let mut value = serde_json::to_value(chain).map_err(|_| failed())?;
     value = tokio::task::spawn_blocking(move || {
-        let available = local_source(&state, &id).is_some_and(|(adapter, _)| adapter != "trae-summary");
-        if let Some(title) = title_for(
-            &state,
-            &value["session"],
-            &codex_titles(&state.cfg),
-            &workbuddy_titles(),
-        ) {
+        let source = local_source(&state, &id);
+        let available = source.as_ref().is_some_and(|(adapter, _)| adapter != "trae-summary");
+        if let Some(title) = runtime.session_titles().title_for(&value["session"])
+            .or_else(|| transcript_title(&state, &value["session"])) {
             value["session"]["native_title"] = json!(title);
         }
         value["transcript_available"] = json!(available);
+        if source.as_ref().is_some_and(|(adapter, _)| adapter == "trae-summary") {
+            let roots: Vec<_> = crate::collector::watcher::source_roots(&state.cfg)
+                .into_iter().filter(|(adapter, _)| adapter == "trae-summary")
+                .filter_map(|(_, root)| root.canonicalize().ok()).collect();
+            let paths = state.store.trae_summary_sources(&id).unwrap_or_default().into_iter()
+                .filter_map(|path| PathBuf::from(path).canonicalize().ok())
+                .filter(|path| roots.iter().any(|root| path.starts_with(root))).collect::<Vec<_>>();
+            value["trae_summaries"] = json!(crate::collector::trae::read_summaries(&paths, &id));
+        }
+        value["transcript_partial"] = json!(source.is_some_and(|(adapter, _)| adapter == "claude-history"));
         value
     })
     .await

@@ -48,7 +48,22 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             conn.execute(sql, [])?;
         }
     }
+    let old_embeddings = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='memory_embeddings'",
+        [],
+        |row| row.get::<_, String>(0),
+    ).optional()?.is_some_and(|sql| sql.contains("length(embedding) = 16384"));
+    if old_embeddings {
+        conn.execute_batch("ALTER TABLE memory_embeddings RENAME TO memory_embeddings_legacy;")?;
+    }
     conn.execute_batch(include_str!("quality_schema.sql"))?;
+    if old_embeddings {
+        conn.execute_batch(
+            "INSERT INTO memory_embeddings(memory_id,model_key,embedding)
+             SELECT memory_id,model_key,embedding FROM memory_embeddings_legacy;
+             DROP TABLE memory_embeddings_legacy;",
+        )?;
+    }
     Ok(())
 }
 
@@ -384,6 +399,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(accesses, 2);
+    }
+
+    #[test]
+    fn older_memory_embeddings_survive_migration_to_variable_dimensions() {
+        let path = std::env::temp_dir().join(format!("amem-quality-{}.db", Ulid::new()));
+        let workspace = "project-a";
+        let mut old_vector = vec![0.0; EMBEDDING_DIMENSIONS];
+        old_vector[0] = 1.0;
+        let old_id = {
+            let store = SqliteStore::open(&path).unwrap();
+            let id = store.write_passive_memory(
+                &fact("[PC5D] F:Remember the old port.", workspace), None, SemanticAction::Insert,
+            ).unwrap().memory_id;
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE memory_embeddings;
+                 CREATE TABLE memory_embeddings (
+                     memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+                     model_key TEXT NOT NULL,
+                     embedding BLOB NOT NULL CHECK (length(embedding) = 16384)
+                 );",
+            ).unwrap();
+            super::write_embedding(&conn, &id, "old-model", &old_vector).unwrap();
+            id
+        };
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let mut new_vector = vec![0.0; 1024];
+            new_vector[1] = 1.0;
+            let new = store.write_passive_memory(
+                &fact("[PC5D] F:Record the new port.", workspace),
+                Some(("new-model", &new_vector)), SemanticAction::Insert,
+            ).unwrap();
+            let key = workspace_hash(Some(workspace)).unwrap();
+            assert_eq!(store.nearest_project_memories(&key, "old-model", &old_vector).unwrap()[0].id, old_id);
+            assert_eq!(store.nearest_project_memories(&key, "new-model", &new_vector).unwrap()[0].id, new.memory_id);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

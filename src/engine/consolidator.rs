@@ -221,6 +221,7 @@ pub(crate) async fn run_consolidation_with_progress(
         );
         let groups = compaction_groups(store.find_distill_clusters(4)?, progress.is_some());
         for (cue, mut mems) in groups.into_iter().take(5) {
+            if crate::embedding::openai_compat::input_budget_denied() { break; }
             let current = store.current_wiki_evidence(&mems)?;
             mems.retain(|memory| current.contains(&memory.id));
             if mems.len() < 4 { continue; }
@@ -274,6 +275,21 @@ pub(crate) async fn run_consolidation_with_progress(
         distilled_wikis,
         pruned_edges,
     })
+}
+
+pub(crate) fn estimate_compaction(store: &SqliteStore, llm: &LlmClient) -> Result<(u64, u64)> {
+    let overhead = llm.prompt_source().read().memory.len() as u64 + 512;
+    let groups = compaction_groups(store.find_distill_clusters(4)?, true);
+    let mut count = 0;
+    let mut tokens = 0u64;
+    for (_, memories) in groups.into_iter().take(5) {
+        let current = store.current_wiki_evidence(&memories)?;
+        let valid = memories.iter().filter(|memory| current.contains(&memory.id)).collect::<Vec<_>>();
+        if valid.len() < 4 { continue; }
+        count += 1;
+        tokens = tokens.saturating_add(overhead + valid.iter().map(|row| (row.compact_line.len() + 1) as u64).sum::<u64>());
+    }
+    Ok((count, tokens))
 }
 
 #[cfg(test)]

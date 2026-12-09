@@ -15,6 +15,37 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_status_active
     ON sessions(status, last_active_at DESC);
 
+-- Compact search index for session names and project paths.
+CREATE VIRTUAL TABLE IF NOT EXISTS session_names_fts USING fts5(
+    entry, tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS session_names_insert AFTER INSERT ON sessions BEGIN
+    INSERT INTO session_names_fts(rowid, entry) VALUES (
+        new.rowid, new.session_id || ' ' || new.agent_product || ' ' ||
+        replace(coalesce(new.workspace_path, ''), char(92), '/') || ' ' || new.mission
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS session_names_update
+AFTER UPDATE OF agent_product, workspace_path, mission ON sessions
+WHEN old.agent_product IS NOT new.agent_product OR old.workspace_path IS NOT new.workspace_path OR old.mission IS NOT new.mission BEGIN
+    DELETE FROM session_names_fts WHERE rowid=old.rowid;
+    INSERT INTO session_names_fts(rowid, entry) VALUES (
+        new.rowid, new.session_id || ' ' || new.agent_product || ' ' ||
+        replace(coalesce(new.workspace_path, ''), char(92), '/') || ' ' || new.mission
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS session_names_delete AFTER DELETE ON sessions BEGIN
+    DELETE FROM session_names_fts WHERE rowid=old.rowid;
+END;
+
+INSERT INTO session_names_fts(rowid, entry)
+SELECT s.rowid, s.session_id || ' ' || s.agent_product || ' ' ||
+    replace(coalesce(s.workspace_path, ''), char(92), '/') || ' ' || s.mission
+FROM sessions s WHERE NOT EXISTS (SELECT 1 FROM session_names_fts f WHERE f.rowid=s.rowid);
+
 -- 2. 被动采集断点游标表（Ingest Cursors）
 CREATE TABLE IF NOT EXISTS ingest_cursors (
     source_path       TEXT PRIMARY KEY,
@@ -24,6 +55,43 @@ CREATE TABLE IF NOT EXISTS ingest_cursors (
     file_sha256       TEXT,
     updated_at        INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS transcript_search_state (
+    session_id  TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL,
+    revision    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transcript_search_rows (
+    rowid INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    turn_index INTEGER NOT NULL,
+    UNIQUE(session_id, turn_index)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_turns_fts USING fts5(
+    session_id UNINDEXED, turn_index UNINDEXED, body, tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS claude_history_sources (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS opencode_sources (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_ingest_cursors_session ON ingest_cursors(session_id);
+
+CREATE TABLE IF NOT EXISTS llm_response_cache (
+    cache_key TEXT PRIMARY KEY,
+    response_text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_response_cache_age ON llm_response_cache(created_at);
 
 -- 3. 新皮层 Wiki 页面索引节点（Wiki Node）
 CREATE TABLE IF NOT EXISTS wiki_pages (

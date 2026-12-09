@@ -172,6 +172,18 @@ impl Default for CollectorConfig {
                 path: "~/.claude/projects".to_string(),
             },
             CollectorSource {
+                adapter: "qoder".to_string(),
+                path: "~/.qoder/projects".to_string(),
+            },
+            CollectorSource {
+                adapter: "qoder".to_string(),
+                path: "~/.qoder-cn/projects".to_string(),
+            },
+            CollectorSource {
+                adapter: "qoder".to_string(),
+                path: "~/.qoderwork/projects".to_string(),
+            },
+            CollectorSource {
                 adapter: "dsh".to_string(),
                 path: "~/.dsh/sessions".to_string(),
             },
@@ -200,12 +212,54 @@ impl Default for CollectorConfig {
                 path: "~/.pi/agent/sessions".to_string(),
             },
             CollectorSource {
+                adapter: "gemini-cli".to_string(),
+                path: "~/.gemini/tmp".to_string(),
+            },
+            CollectorSource {
+                adapter: "antigravity".to_string(),
+                path: "~/.gemini/antigravity/brain".to_string(),
+            },
+            CollectorSource {
+                adapter: "antigravity".to_string(),
+                path: "~/.gemini/antigravity-ide/brain".to_string(),
+            },
+            CollectorSource {
+                adapter: "antigravity".to_string(),
+                path: "~/.gemini/antigravity-cli/brain".to_string(),
+            },
+            CollectorSource {
+                adapter: "kiro".to_string(),
+                path: "~/.kiro/sessions".to_string(),
+            },
+            CollectorSource {
+                adapter: "opencode".to_string(),
+                path: "~/.local/share/opencode/opencode.db".to_string(),
+            },
+            CollectorSource {
                 adapter: "trae-summary".to_string(),
                 path: "~/.trae-cn/memory/projects".to_string(),
             },
+            CollectorSource {
+                adapter: "trae-summary".to_string(),
+                path: "~/.trae/memory/projects".to_string(),
+            },
         ];
+        if let Some(path) = std::env::var_os("OPENCODE_DB").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            sources.push(CollectorSource { adapter: "opencode".into(), path: path.to_string_lossy().into_owned() });
+        } else if let Some(root) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            let path = root.join("opencode/opencode.db");
+            sources.push(CollectorSource { adapter: "opencode".into(), path: path.to_string_lossy().into_owned() });
+        }
         if let Some(dirs) = directories::BaseDirs::new() {
             let app = dirs.config_dir();
+            sources.push(CollectorSource {
+                adapter: "kiro".into(),
+                path: app.join("Kiro/User/globalStorage/kiro.kiroagent").to_string_lossy().into_owned(),
+            });
+            sources.push(CollectorSource {
+                adapter: "qoder".to_string(),
+                path: app.join("Qoder/SharedClientCache/cli/projects").to_string_lossy().into_owned(),
+            });
             let gs = app.join("Code").join("User").join("globalStorage");
             sources.push(CollectorSource {
                 adapter: "copilot".to_string(),
@@ -232,6 +286,14 @@ impl Default for CollectorConfig {
                 sources.push(CollectorSource { adapter: adapter.into(), path: path.to_string_lossy().into_owned() });
             }
         }
+        if let Some(kiro_home) = std::env::var_os("KIRO_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            sources.push(CollectorSource { adapter: "kiro".into(), path: kiro_home.join("sessions").to_string_lossy().into_owned() });
+        }
+        #[cfg(target_os = "linux")]
+        sources.push(CollectorSource {
+            adapter: "kiro".into(),
+            path: "~/.kiro-server/data/User/globalStorage/kiro.kiroagent".into(),
+        });
         Self {
             enabled: true,
             idle_flush_secs: 90,

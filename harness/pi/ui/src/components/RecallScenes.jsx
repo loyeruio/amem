@@ -106,6 +106,7 @@ export function StarContext({ node, graph, onClose, onOpenSource, onContentChang
   const [details, setDetails] = useState(null);
   const [expanded, setExpanded] = useState(undefined);
   useEffect(() => {
+    if (node.id.startsWith("local:")) return;
     if ((node.node_type === "memory" && !node.live_only) || (node.node_type === "wiki" && node.slug)) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ scope: "all", limit: "32", focus: node.id });
@@ -115,6 +116,19 @@ export function StarContext({ node, graph, onClose, onOpenSource, onContentChang
     return () => controller.abort();
   }, [node.id, node.node_type, node.live_only, node.slug]);
 
+  if (node.id.startsWith("local:")) {
+    const connected = new Set(graph.links.filter((link) => link.source === node.id).map((link) => link.target));
+    const sessions = node.source_session_id ? [node] : graph.nodes.filter((item) => item.source_session_id && connected.has(item.id));
+    const label = { local_session: "Conversation", local_project: "Project", local_harness: "Harness", local_topic: "关键词" }[node.scope];
+    return <section className="recall-scenes star-context">
+      <button type="button" className="recall-scene-link" onClick={onClose}>← {t("Search results")}</button>
+      <header className="star-context-title"><small>{t(label)}</small><h2>{node.label}</h2></header>
+      {sessions.slice(0, 8).map((item) => <button className="recall-scene-link" type="button" key={item.id}
+        onClick={() => onOpenSource({ sessionId: item.source_session_id })}>
+        {item.id === node.id ? t("Open conversation") : item.label} <ArrowUpRight size={13} />
+      </button>)}
+    </section>;
+  }
   const memory = node.node_type === "memory";
   const cue = node.node_type === "cue";
   const actual = details?.nodes?.find((entry) => entry.id === node.id) ?? node;

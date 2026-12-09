@@ -1,5 +1,5 @@
 use crate::config::{data_dir, expand_tilde, AppConfig};
-use crate::embedding::openai_compat::LlmClient;
+use crate::embedding::openai_compat::{record_model_usage, remaining_input_budget, reserve_model_request, LlmClient};
 use crate::mcp::stdio_server::{dispatch_tool, tool_definitions};
 use crate::protocol::http_client::DaemonClient;
 use crate::quality::redact;
@@ -15,8 +15,8 @@ use tokio::process::Command;
 
 const RUNTIME: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pi-runtime.mjs"));
 const RESEARCH_TIMEOUT: Duration = Duration::from_secs(360);
-const TOOL_BUDGET: usize = 9;
-const RESPONSE_BUDGET: usize = 28_000;
+pub(super) const TOOL_BUDGET: usize = 9;
+pub(super) const RESPONSE_BUDGET: usize = 28_000;
 const TOOLS: &[&str] = &[
     "memory_profile", "memory_recall", "memory_read_wiki", "session_search", "session_peek", "session_read",
 ];
@@ -42,6 +42,7 @@ pub(super) struct ResearchResult {
 
 pub(super) enum Activity<'a> {
     ModelTurn,
+    Usage,
     Reading { tool: &'a str, query: Option<&'a str> },
     Read { tool: &'a str, ok: bool },
 }
@@ -58,6 +59,8 @@ struct ToolCall {
 struct PiMessage {
     #[serde(default)]
     model_turn: bool,
+    estimated_input_tokens: Option<u64>,
+    usage: Option<Value>,
     tool: Option<ToolCall>,
     text: Option<String>,
     failure: Option<String>,
@@ -129,17 +132,24 @@ impl Research {
         let mut lines = BufReader::new(stdout).lines();
         send(&mut stdin, &json!({
             "system": system, "prompt": redact(prompt), "max_tokens": 3000,
-            "tools": self.tools, "tool_budget": TOOL_BUDGET,
+            "tools": self.tools, "tool_budget": TOOL_BUDGET, "input_budget": remaining_input_budget(),
         })).await?;
 
         let mut result = ResearchResult { text: String::new(), quotes: Vec::new(), tools_used: 0 };
         let mut attempted = 0;
         let mut remaining = RESPONSE_BUDGET;
         let mut failure = None;
+        let mut estimate = 0;
         while let Some(line) = lines.next_line().await? {
             let event: PiMessage = serde_json::from_str(&line)?;
             if event.model_turn {
+                estimate = event.estimated_input_tokens.unwrap_or(0);
+                reserve_model_request(estimate)?;
                 on_progress(Activity::ModelTurn);
+            }
+            if let Some(usage) = event.usage {
+                record_model_usage(estimate, &usage);
+                on_progress(Activity::Usage);
             }
             if let Some(call) = event.tool {
                 attempted += 1;

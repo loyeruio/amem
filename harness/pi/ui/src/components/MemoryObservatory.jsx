@@ -12,6 +12,9 @@ import { activeHighlight, completeGraph, expireRecalls, trackRecall } from "./li
 import { memoryLabel } from "./memoryText.js";
 import { rankGraphNodes, selectGraphDetail } from "./graphDetail.js";
 import { ResizeHandle, useResizableWidth } from "./WorkspacePanel.jsx";
+import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
+
+const localWikiEndpoint = "/v1/personal/wiki-organization";
 
 const MemoryGraph = lazy(() => import("./MemoryGraph.jsx"));
 const NetworkMap = lazy(() => import("./NetworkMap.jsx"));
@@ -76,6 +79,9 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const [running, setRunning] = useState(false);
   const [consolidating, setConsolidating] = useState(false);
   const [consolidationJob, setConsolidationJob] = useState(null);
+  const [localWiki, setLocalWiki] = useState(null);
+  const [reviewWiki, setReviewWiki] = useState(false);
+  const [localWikiRevision, setLocalWikiRevision] = useState(0);
   const [jobRevision, setJobRevision] = useState(0);
   const consolidationSubmitRevision = useRef(0);
   const lastRefreshedJob = useRef(null);
@@ -424,7 +430,31 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     return () => { controller.abort(); clearTimeout(retry); };
   }, [hub, active, tokenRevision, jobRevision, refreshAfterMutation]);
 
-  const consolidate = async () => {
+  useEffect(() => {
+    if (!active || !personal) return;
+    const controller = new AbortController();
+    let timer;
+    let wasRunning = localWikiRevision > 0;
+    async function poll() {
+      try {
+        const status = await daemonRequest(localWikiEndpoint, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setLocalWiki(status);
+        if (status.job?.running) {
+          wasRunning = true;
+          timer = setTimeout(poll, 1400);
+        } else if (wasRunning && status.job?.outcome) {
+          await refreshAfterMutation();
+        }
+      } catch (cause) {
+        if (!controller.signal.aborted) setError(cause.message);
+      }
+    }
+    poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [active, personal, localWikiRevision, refreshAfterMutation]);
+
+  const consolidate = async (budget) => {
     if (consolidating || jobActive) return;
     setConsolidating(true);
     setError("");
@@ -446,6 +476,13 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         }
         return;
       }
+      if (personal) {
+        await daemonRequest(localWikiEndpoint, { method: "POST",
+          body: { confirm_all: true, max_input_tokens_budget: budget } });
+        setReviewWiki(false);
+        setLocalWikiRevision((revision) => revision + 1);
+        return;
+      }
       try {
         await daemonRequest("/v1/consolidate", {
           method: "POST",
@@ -463,6 +500,8 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
       } catch {
         setError(tr("整理已完成，但页面数据刷新失败。请刷新页面查看结果。"));
       }
+    } catch (cause) {
+      setError(cause.message || tr("整理记忆失败"));
     } finally {
       setConsolidating(false);
     }
@@ -500,14 +539,25 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
           {!personal && <span className="stream-indicator"><i className={`status-dot ${streamStatus === "live" ? "ready" : streamStatus}`} />{streamStatus === "live" ? tr("实时连接") : streamStatus === "connecting" ? tr("连接中") : tr("等待重连")}</span>}
           <button className="secondary-button" onClick={() => setComposerOpen((open) => !open)}>{tr("+ 记一条")}</button>
           <span className="action-tooltip">
-            <button className="secondary-button" type="button" onClick={consolidate} disabled={consolidating || jobActive}
-              aria-describedby="observatory-wiki-tip"><Sparkles size={15} />{consolidating || jobActive ? tr("整理中…") : hub ? tr("全库整理") : tr("整理记忆")}</button>
+            <button className="secondary-button" type="button" onClick={() => personal ? setReviewWiki(true) : consolidate()}
+              disabled={consolidating || jobActive || localWiki?.busy || reviewWiki}
+              aria-describedby="observatory-wiki-tip"><Sparkles size={15} />{consolidating || jobActive || localWiki?.job?.running ? tr("整理中…") : hub ? tr("全库整理") : tr("整理记忆")}</button>
             <span className="action-tooltip-text" id="observatory-wiki-tip" role="tooltip">
               {tr(hub ? "后台处理全库符合条件的 Wiki 主题，会使用模型额度" : "Organizes related memories and writes or updates Wiki pages.")}
             </span>
           </span>
         </div>
       </header>
+      {personal && graphData.nodes.some((node) => node.id.startsWith("local:")) &&
+        <p className="focus-notice">{tr("Showing locally indexed projects and conversations. Select a star to open its source.")}</p>}
+      {reviewWiki && <ModelTaskReview endpoint={localWikiEndpoint} options={{}} showSessions={false}
+        busy={consolidating} onStart={consolidate} onCancel={() => setReviewWiki(false)} startLabel={tr("整理记忆")} />}
+      {localWiki?.job && <div className="focus-notice" role="status">
+        <strong>{localWiki.job.running ? tr("整理中…")
+          : localWiki.job.outcome === "budget_paused" ? tr("Input token budget reached.")
+          : localWiki.job.outcome === "failed" ? tr("整理记忆失败") : tr("Wiki 本轮写入 {0} 页。", [localWiki.job.completed])}</strong>
+        <ModelUsage usage={localWiki.job.usage} />
+      </div>}
       {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => loadInitial()}>{tr("重试")}</button>{onOpenSettings && <button onClick={onOpenSettings}>{tr("连接设置")}</button>}</div>}
       {jobLabel && (
         <div className="focus-notice" role="status">

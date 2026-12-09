@@ -7,7 +7,9 @@ use crate::quality::redact;
 use std::borrow::Cow;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -136,7 +138,11 @@ pub fn validate_embedding(vector: &[f32], dimensions: usize) -> Result<()> {
 impl EmbeddingClient {
     pub fn new(cfg: EmbeddingConfig) -> Self {
         let local = is_loopback_model_url(&cfg.base_url);
-        let credential = model_credential(cfg.api_key.as_ref(), &cfg.api_key_env, local);
+        let credential = if is_ollama_url(&cfg.base_url) {
+            Credential::Configured(crate::config::ApiKey::from("ollama"))
+        } else {
+            model_credential(cfg.api_key.as_ref(), &cfg.api_key_env, local)
+        };
         let http = model_transport(cfg.timeout_ms, local)
             .build()
             .expect("valid embedding HTTP client configuration");
@@ -278,6 +284,8 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
     max_tokens: u32,
     temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -289,6 +297,7 @@ struct ChatMessage<'a> {
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<ChatChoice>,
+    usage: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -301,10 +310,145 @@ struct ChatChoiceMsg {
     content: String,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct LlmUsage {
+    requests: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_reported_input_tokens: u64,
+    accounted_input_tokens: u64,
+    input_budget: Option<u64>,
+    #[serde(skip)]
+    budget_denied: bool,
+    local_cache_hits: u64,
+}
+
+tokio::task_local! {
+    static TASK_LLM_USAGE: Cell<LlmUsage>;
+}
+
+pub(crate) async fn with_llm_budget<T>(input_budget: Option<u64>, task: impl Future<Output = T>) -> T {
+    TASK_LLM_USAGE.scope(Cell::new(LlmUsage { input_budget, ..Default::default() }), task).await
+}
+
+#[cfg(test)]
+pub(crate) async fn track_llm_usage<T>(task: impl Future<Output = T>) -> T {
+    with_llm_budget(None, task).await
+}
+pub(crate) fn task_llm_usage() -> Option<LlmUsage> {
+    TASK_LLM_USAGE.try_with(Cell::get).ok()
+}
+
+pub(crate) const INPUT_BUDGET_REACHED: &str = "INPUT_TOKEN_BUDGET_REACHED";
+
+pub(crate) fn request_input_estimate(system: &str, input: &str) -> u64 {
+    (system.len() as u64).saturating_add(input.len() as u64).saturating_add(64)
+}
+
+pub(crate) fn remaining_input_budget() -> Option<u64> {
+    let usage = task_llm_usage()?;
+    Some(if usage.budget_denied { 0 } else { usage.input_budget?.saturating_sub(usage.accounted_input_tokens) })
+}
+
+pub(crate) fn input_budget_denied() -> bool {
+    task_llm_usage().is_some_and(|usage| usage.budget_denied)
+}
+
+pub(crate) fn reserve_model_request(estimated_input: u64) -> Result<()> {
+    TASK_LLM_USAGE.try_with(|usage| {
+        let mut total = usage.get();
+        if total.budget_denied || total.input_budget.is_some_and(|limit| total.accounted_input_tokens.saturating_add(estimated_input) > limit) {
+            total.budget_denied = true;
+            usage.set(total);
+            bail!(INPUT_BUDGET_REACHED);
+        }
+        total.requests = total.requests.saturating_add(1);
+        total.accounted_input_tokens = total.accounted_input_tokens.saturating_add(estimated_input);
+        usage.set(total);
+        Ok(())
+    }).unwrap_or(Ok(()))
+}
+
+pub(crate) fn record_model_usage(estimated_input: u64, reported: &serde_json::Value) {
+    let _ = TASK_LLM_USAGE.try_with(|usage| {
+        let mut total = usage.get();
+        if let Some(input) = total.record(reported) {
+            total.accounted_input_tokens = total.accounted_input_tokens
+                .saturating_sub(estimated_input).saturating_add(input);
+        }
+        usage.set(total);
+    });
+}
+
+pub(crate) fn record_local_cache_hit() {
+    let _ = TASK_LLM_USAGE.try_with(|usage| {
+        let mut total = usage.get();
+        total.local_cache_hits = total.local_cache_hits.saturating_add(1);
+        usage.set(total);
+    });
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn budget_uses_reported_input_and_blocks_the_next_reservation() {
+        with_llm_budget(Some(100), async {
+            reserve_model_request(40).unwrap();
+            record_model_usage(40, &serde_json::json!({"prompt_tokens": 70, "completion_tokens": 9}));
+            assert_eq!(remaining_input_budget(), Some(30));
+            reserve_model_request(25).unwrap();
+            assert_eq!(remaining_input_budget(), Some(5));
+            assert_eq!(reserve_model_request(6).unwrap_err().to_string(), INPUT_BUDGET_REACHED);
+            assert!(reserve_model_request(1).is_err());
+            record_local_cache_hit();
+            let usage = task_llm_usage().unwrap();
+            assert_eq!(usage.requests, 2);
+            assert_eq!(usage.accounted_input_tokens, 95);
+            assert_eq!(usage.local_cache_hits, 1);
+        }).await;
+        assert!(task_llm_usage().is_none());
+    }
+}
+
+impl LlmUsage {
+    fn record(&mut self, usage: &serde_json::Value) -> Option<u64> {
+        let deepseek_hit = usage["prompt_cache_hit_tokens"].as_u64();
+        let input = usage["prompt_tokens"].as_u64().or_else(|| {
+            deepseek_hit?.checked_add(usage["prompt_cache_miss_tokens"].as_u64()?)
+        });
+        let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64().or(deepseek_hit);
+        Self::add(&mut self.input_tokens, input);
+        Self::add(&mut self.output_tokens, usage["completion_tokens"].as_u64());
+        if let (Some(input), Some(cached)) = (input, cached) {
+            if cached <= input {
+                Self::add(&mut self.cached_input_tokens, Some(cached));
+                self.cache_reported_input_tokens = self.cache_reported_input_tokens.saturating_add(input);
+            }
+        }
+        input
+    }
+
+    fn add(total: &mut Option<u64>, count: Option<u64>) {
+        if let Some(count) = count {
+            *total = Some(total.unwrap_or_default().saturating_add(count));
+        }
+    }
+}
+
 impl LlmClient {
+    pub(crate) fn configuration(&self) -> &LlmConfig {
+        &self.cfg
+    }
     pub fn new(cfg: LlmConfig) -> Self {
         let local = is_loopback_model_url(&cfg.base_url);
-        let credential = model_credential(cfg.api_key.as_ref(), &cfg.api_key_env, local);
+        let credential = if is_ollama_url(&cfg.base_url) {
+            Credential::Configured(crate::config::ApiKey::from("ollama"))
+        } else {
+            model_credential(cfg.api_key.as_ref(), &cfg.api_key_env, local)
+        };
         let http = model_transport(cfg.timeout_ms, local)
             .build()
             .expect("valid LLM HTTP client configuration");
@@ -439,6 +583,12 @@ impl LlmClient {
     }
 
     pub async fn complete(&self, system_prompt: &str, user_prompt: &str) -> Result<String> {
+        self.complete_with_cache_key(system_prompt, user_prompt, None).await
+    }
+
+    pub(crate) async fn complete_with_cache_key(&self, system_prompt: &str, user_prompt: &str,
+        cache_key: Option<&str>,
+    ) -> Result<String> {
         if !self.cfg.enabled {
             bail!("LLM_DISABLED: llm.enabled=false");
         }
@@ -469,7 +619,11 @@ impl LlmClient {
             ],
             max_tokens: self.cfg.max_tokens,
             temperature: self.cfg.temperature,
+            prompt_cache_key: cache_key.filter(|_| reqwest::Url::parse(&self.cfg.base_url)
+                .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com"))),
         };
+        let estimated_input = request_input_estimate(&system_prompt, &user_prompt);
+        reserve_model_request(estimated_input)?;
         let resp = self
             .http
             .post(url)
@@ -485,6 +639,9 @@ impl LlmClient {
             .json::<ChatResponse>()
             .await
             .map_err(|_| anyhow!("LLM_INVALID_RESPONSE: malformed JSON"))?;
+        if let Some(reported) = &parsed.usage {
+            record_model_usage(estimated_input, reported);
+        }
         let content = parsed
             .choices
             .into_iter()
@@ -505,6 +662,11 @@ pub(crate) fn is_loopback_model_url(value: &str) -> bool {
                 .is_ok_and(|ip| ip.is_loopback())
         })
     })
+}
+
+pub(crate) fn is_ollama_url(value: &str) -> bool {
+    is_loopback_model_url(value) && reqwest::Url::parse(value)
+        .is_ok_and(|url| url.scheme() == "http" && url.port() == Some(11434) && url.path().trim_end_matches('/') == "/v1")
 }
 
 fn model_credential(key: Option<&crate::config::ApiKey>, env: &str, local: bool) -> Credential {
@@ -692,6 +854,47 @@ mod tests {
     async fn empty_embedding_input_does_not_require_credentials() {
         let client = EmbeddingClient::new(EmbeddingConfig::default());
         assert!(client.embed_batch(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn llm_aggregates_usage_for_one_task_without_assuming_cache_counts() {
+        let results = [
+            json!({"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 50}}),
+            json!({"prompt_cache_hit_tokens": 10, "prompt_cache_miss_tokens": 20, "completion_tokens": 4}),
+            json!({"prompt_tokens": 40}),
+            serde_json::Value::Null,
+        ];
+        let server = MockServer::start(results.into_iter().map(|usage| {
+            MockResponse::json(200, json!({
+                "choices": [{"message": {"content": "fact"}}],
+                "usage": usage,
+            }).to_string())
+        }).collect()).await;
+        let client = LlmClient::new(LlmConfig {
+            enabled: true,
+            base_url: server.base_url.clone(),
+            api_key: Some(ApiKey::from("local-test")),
+            ..LlmConfig::default()
+        });
+
+        track_llm_usage(async {
+            for _ in 0..4 {
+                assert_eq!(client.complete("Extract a fact", "Example source").await.unwrap(), "fact");
+            }
+            let usage = task_llm_usage().unwrap();
+            assert_eq!(usage.requests, 4);
+            assert_eq!(usage.input_tokens, Some(170));
+            assert_eq!(usage.output_tokens, Some(14));
+            assert_eq!(usage.cached_input_tokens, Some(60));
+            assert_eq!(usage.cache_reported_input_tokens, 130);
+        }).await;
+        assert!(task_llm_usage().is_none());
+        track_llm_usage(async {
+            let usage = task_llm_usage().unwrap();
+            assert_eq!(usage.requests, 0);
+            assert_eq!(usage.cached_input_tokens, None);
+        }).await;
+        server.finish().await;
     }
 
     #[tokio::test]

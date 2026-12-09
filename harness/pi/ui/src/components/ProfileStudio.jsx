@@ -5,6 +5,7 @@ import { ArrowUpRight, Check, ChevronDown, Copy, Plus, Sparkles, Square, X } fro
 import { cleanText, memoryLabel } from "./memoryText.js";
 import PersonalContextEditor from "./PersonalContextEditor.jsx";
 import SegmentedControl from "./SegmentedControl.jsx";
+import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
 
 const AGENT_NAMES = {
   codex: "Codex",
@@ -15,12 +16,15 @@ const AGENT_NAMES = {
   claude: "Claude Code",
   cursor: "Grok Build",
   "grok-build": "Grok Build",
+  qoder: "Qoder",
+  "gemini-cli": "Gemini CLI",
+  antigravity: "Google Antigravity",
+  kiro: "Kiro",
   copilot: "Copilot",
   codebuddy: "CodeBuddy",
   cline: "Cline",
   pi: "Pi Agent",
   trae: "Trae",
-  antigravity: "Antigravity",
 };
 
 const CATEGORIES = [
@@ -514,6 +518,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     return () => controller.abort();
   }, [active, loadInsights]);
 
+  const [reviewGeneration, setReviewGeneration] = useState(false);
+  const [startingGeneration, setStartingGeneration] = useState(false);
   const running = Boolean(data?.progress?.running);
   const generationOutcome = data?.progress?.outcome;
   const generationCode = data?.progress?.error;
@@ -527,6 +533,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     ? t(generationTimedOut
       ? "The overall summary timed out. Individual impressions are ready."
       : "Individual impressions are ready. The overall summary couldn't be generated.")
+    : generationOutcome === "budget_paused"
+      ? t("Input token budget reached. Completed impressions were saved.")
     : generationOutcome === "failed"
       ? t(generationFailure)
       : "";
@@ -630,17 +638,21 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     }
   };
 
-  const startGenerate = async () => {
+  const startGenerate = async (budget) => {
+    setStartingGeneration(true);
     setError("");
     setNotice("");
     try {
       await daemonRequest("/v1/personal/insights/generate", {
         method: "POST",
-        body: { confirm: true, language },
+        body: { confirm: true, language, max_input_tokens_budget: budget },
       });
+      setReviewGeneration(false);
       await loadInsights();
     } catch (cause) {
       setError(cause.message || t("Could not start generation."));
+    } finally {
+      setStartingGeneration(false);
     }
   };
 
@@ -796,8 +808,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
               <button
                 type="button"
                 className="primary-button"
-                disabled={!data?.model_ready || (!corpus.agents.length && !corpus.confirmed_preferences.length)}
-                onClick={startGenerate}
+                disabled={reviewGeneration || !data?.model_ready || (!corpus.agents.length && !corpus.confirmed_preferences.length)}
+                onClick={() => setReviewGeneration(true)}
               >
                 <Sparkles size={15} />
                 <span>{insights.generated_at ? t("Refresh impressions") : t("Generate AI impressions")}</span>
@@ -827,21 +839,32 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
           </div>
         </header>
 
+        {reviewGeneration && !running && <ModelTaskReview endpoint="/v1/personal/insights/generate"
+          options={{ language }} busy={startingGeneration} onStart={startGenerate}
+          onCancel={() => setReviewGeneration(false)} startLabel={t("Generate AI impressions")} />}
+
         {!loading && data && !data.model_ready && (
           <div className="profile-banner">
             <span>{t("Configure a language model to synthesize per-AI impressions and draft guidelines from your sessions.")}</span>
             <button type="button" className="text-button" onClick={() => onOpenSettings?.("models")}>
               {t("Configure model")}
             </button>
+            <button type="button" className="text-button" onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(t("Use Amem MCP to read my existing profile and search past conversations. Review any suggested changes with me before updating the profile or guidelines."));
+                setNotice(t("Copied"));
+              } catch { setError(t("Could not copy")); }
+            }}>{t("Copy prompt for my agent")}</button>
           </div>
         )}
 
         {running && data?.progress && <ResearchProgress progress={data.progress} t={t} />}
+        <ModelUsage usage={data?.progress?.usage} />
 
         {error && <p role="alert" className="error-banner">{error}</p>}
         {notice && <p role="status" className="profile-notice">{notice}</p>}
-        {generationMessage && <p role={generationOutcome === "partial" ? "status" : "alert"}
-          className={generationOutcome === "partial" ? "profile-notice" : "error-banner"}>{generationMessage}</p>}
+        {generationMessage && <p role={generationOutcome === "failed" ? "alert" : "status"}
+          className={generationOutcome === "failed" ? "error-banner" : "profile-notice"}>{generationMessage}</p>}
 
         {loading ? (
           <div className="profile-loading">{t("Loading AI impressions…")}</div>

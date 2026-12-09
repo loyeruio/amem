@@ -443,6 +443,17 @@ pub(crate) fn overview(
     term: &str,
     offset: usize,
 ) -> Result<ChainOverview> {
+    search_overview(db, agent, term, offset, false, &[])
+}
+
+pub(crate) fn search_overview(
+    db: &Connection,
+    agent: Option<&str>,
+    term: &str,
+    offset: usize,
+    names_only: bool,
+    native_titles: &[String],
+) -> Result<ChainOverview> {
     let mut agents = db.prepare(&format!(
         "SELECT agent_product,COUNT(*),MAX(last_active_at) FROM sessions s WHERE {HAS_NATIVE_SESSION}
          GROUP BY agent_product ORDER BY MAX(last_active_at) DESC",
@@ -460,14 +471,31 @@ pub(crate) fn overview(
     let columns = session_columns(db)?;
     let query = format!("SELECT {columns} FROM sessions s
          WHERE {HAS_NATIVE_SESSION} AND (?1 IS NULL OR s.agent_product=?1)
-           AND (?2='' OR instr(lower(s.session_id || ' ' || s.agent_product || ' ' || COALESCE(s.workspace_path,'') ||
+           AND (CASE WHEN ?2='' THEN 1 WHEN ?7 THEN
+                 CASE WHEN ?9 IS NULL THEN s.rowid IN (
+                    SELECT rowid FROM session_names_fts WHERE instr(lower(entry),lower(?10))>0
+                 ) ELSE s.rowid IN (
+                    SELECT rowid FROM session_names_fts WHERE session_names_fts MATCH ?9
+                 ) END
+                ELSE instr(lower(s.session_id || ' ' || s.agent_product || ' ' || COALESCE(s.workspace_path,'') ||
                 ' ' || COALESCE(project_label,'') || ' ' || s.mission || ' ' || s.rolling_digest),lower(?2))>0
                 OR EXISTS(SELECT 1 FROM memories WHERE source_session_id=s.session_id AND status!='archived'
-                  AND instr(lower(compact_line),lower(?2))>0))
+                  AND instr(lower(compact_line),lower(?2))>0)
+                OR s.session_id IN (SELECT session_id FROM session_turns_fts WHERE NOT ?6
+                    AND session_turns_fts MATCH COALESCE(?5, 'amem_no_search_term'))
+                OR s.session_id IN (SELECT session_id FROM session_turns_fts WHERE ?6 AND ?2 != ''
+                    AND instr(lower(body),lower(?2))>0)
+                END OR EXISTS(SELECT 1 FROM json_each(?8) title WHERE title.value=s.session_id
+                    OR (s.agent_product='codex' AND instr(s.session_id, title.value)>0)))
          ORDER BY s.last_active_at DESC,s.session_id LIMIT ?3 OFFSET ?4");
     let mut statement = db.prepare(&query)?;
+    let phrase = super::transcript_search::search_phrase(term);
+    let short_query = phrase.is_none();
+    let name_term = term.replace('\\', "/");
+    let name_phrase = super::transcript_search::search_phrase(&name_term);
+    let native_titles = serde_json::to_string(native_titles)?;
     let mut sessions = statement
-        .query_map(params![agent, term, LIMIT + 1, offset], indexed_session)?
+        .query_map(params![agent, term, LIMIT + 1, offset, phrase, short_query, names_only, native_titles, name_phrase, name_term], indexed_session)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_offset = (sessions.len() > LIMIT).then_some(offset + LIMIT);
     sessions.truncate(LIMIT);
@@ -482,8 +510,21 @@ pub(super) const CURSOR_TRANSCRIPT_SOURCE: &str = "(i.session_id LIKE 'cursor:%'
     AND replace(i.source_path, char(92), '/') LIKE
         '%/agent-transcripts/' || substr(i.session_id, 8) || '/' || substr(i.session_id, 8) || '.jsonl')";
 
-pub(super) const HAS_NATIVE_SESSION: &str = "(lower(s.agent_product) NOT IN ('copilot', 'trae', 'cursor')
+pub(super) const HAS_NATIVE_SESSION: &str = "(s.agent_product!='opencode' OR EXISTS (
+       SELECT 1 FROM opencode_sources o WHERE o.session_id=s.session_id AND o.active=1
+    )) AND NOT (lower(s.agent_product) = 'claude-code'
+   AND (instr(s.session_id, '/agent-') > 0 OR EXISTS (
+       SELECT 1 FROM ingest_cursors i WHERE i.session_id = s.session_id
+        AND (replace(i.source_path, char(92), '/') LIKE '%/subagents/%'
+             OR lower(i.source_path) LIKE '%.meta.json')
+        AND NOT EXISTS (SELECT 1 FROM ingest_cursors live WHERE live.session_id = s.session_id
+          AND lower(live.source_path) LIKE '%.jsonl'
+          AND replace(live.source_path, char(92), '/') NOT LIKE '%/subagents/%')
+   ))) AND (lower(s.agent_product) NOT IN ('copilot', 'trae', 'cursor', 'cline')
     OR (lower(s.agent_product) IN ('copilot', 'trae') AND trim(s.mission) != '')
+    OR (lower(s.agent_product) = 'cline' AND EXISTS (
+        SELECT 1 FROM ingest_cursors i WHERE i.session_id = s.session_id AND i.adapter_name='cline' AND i.parse_ok_count > 0
+    ))
     OR (lower(s.agent_product) = 'cursor' AND (
         trim(s.mission) != '' OR trim(s.rolling_digest, ' {}[],:') != ''
     ) AND EXISTS (

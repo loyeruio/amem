@@ -1,7 +1,8 @@
 use super::{load_settings, save_personal_context_value, Api, Runtime, MAX_PERSONAL_CONTEXT_CHARS};
+use super::cost::{input_budget, Estimate, DEFAULT_PROFILE_BUDGET};
 use crate::config::{data_dir, now_ts};
 use crate::daemon::server::AppState;
-use crate::embedding::openai_compat::LlmClient;
+use crate::embedding::openai_compat::{task_llm_usage, with_llm_budget, INPUT_BUDGET_REACHED, LlmClient, LlmUsage};
 use crate::prompts::PromptSource;
 use crate::protocol::types::PersonalContext;
 use crate::quality::redact;
@@ -45,6 +46,7 @@ pub(crate) struct InsightsProgress {
     pub outcome: Option<&'static str>,
     pub error: Option<String>,
     pub activity: Vec<ResearchActivity>,
+    pub usage: Option<LlmUsage>,
 }
 
 #[derive(Clone, Serialize)]
@@ -130,6 +132,9 @@ fn default_origin() -> String {
 struct GenerateRequest {
     #[serde(default)]
     confirm: bool,
+    #[serde(default)]
+    dry_run: bool,
+    max_input_tokens_budget: Option<u64>,
     language: Option<String>,
 }
 
@@ -168,9 +173,11 @@ async fn read_progress(Extension(jobs): Extension<Jobs>) -> Api<Json<InsightsPro
 fn set_activity(jobs: &Jobs, activity: pi::Activity<'_>) {
     let mut job = jobs.0.lock().expect("insights job lock");
     let progress = &mut job.status;
+    progress.usage = task_llm_usage();
     let id = progress.activity.last().map_or(1, |previous| previous.id + 1);
     let (kind, tool, query) = match activity {
         pi::Activity::ModelTurn => ("model", None, None),
+        pi::Activity::Usage => return,
         pi::Activity::Reading { tool, query } => ("reading", Some(tool), query),
         pi::Activity::Read { tool, ok } => (if ok { "read" } else { "unavailable" }, Some(tool), None),
     };
@@ -261,7 +268,7 @@ async fn start_generate(
     Extension(jobs): Extension<Jobs>,
     Json(req): Json<GenerateRequest>,
 ) -> Api<(StatusCode, Json<Value>)> {
-    if !req.confirm {
+    if !req.confirm && !req.dry_run {
         return Err((
             StatusCode::PRECONDITION_REQUIRED,
             "Confirm model usage to analyze your local sessions",
@@ -283,10 +290,28 @@ async fn start_generate(
         ));
     }
 
-    let research = pi::Research::prepare(&state.cfg)
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "The built-in Pi research runtime is unavailable"))?;
     let agent_count = corpus.agents.iter().filter(|agent| agent.session_count > 0 || agent.memory_count > 0).count();
     let total_steps = agent_count + 1;
+    let budget = input_budget(req.max_input_tokens_budget, DEFAULT_PROFILE_BUDGET)?;
+    if req.dry_run {
+        let minimum = corpus.agents.iter().map(|agent| {
+            4_000 + agent.sample_sessions.iter().take(4)
+                .map(|session| (session.mission.len() + session.rolling_digest.len()) as u64)
+                .sum::<u64>()
+        }).sum::<u64>() + 6_000;
+        let turns = (pi::TOOL_BUDGET as u64 + 2).saturating_mul(total_steps as u64);
+        let maximum = minimum.saturating_add(turns.saturating_mul(pi::RESPONSE_BUDGET as u64 * 4));
+        let estimate = Estimate {
+            sessions: corpus.total_sessions,
+            requests_min: total_steps as u64, requests_max: turns,
+            estimated_input_tokens_min: minimum, estimated_input_tokens_max: maximum,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(estimate.preview(&model, budget)).map_err(|_| unavailable())?;
+        return Ok((StatusCode::OK, Json(value)));
+    }
+    let research = pi::Research::prepare(&state.cfg)
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "The built-in Pi research runtime is unavailable"))?;
     let keep_running = Arc::new(AtomicBool::new(true));
     {
         let mut job = jobs.0.lock().map_err(|_| unavailable())?;
@@ -305,6 +330,7 @@ async fn start_generate(
             outcome: None,
             error: None,
             activity: Vec::new(),
+            usage: None,
         };
         job.keep_running = Some(keep_running.clone());
     }
@@ -313,7 +339,7 @@ async fn start_generate(
         model.prompt_source().read().language == crate::prompts::PromptLanguage::Chinese,
         |language| language == "zh-CN",
     );
-    tokio::spawn(run_generation(state, model, research, corpus, jobs, keep_running, zh));
+    tokio::spawn(with_llm_budget(Some(budget), run_generation(state, model, research, corpus, jobs, keep_running, zh)));
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
@@ -735,7 +761,7 @@ Give up to three topics. Each needs distinct verbatim excerpts from at least two
             Err(error) => {
                 tracing::warn!(agent = %agent.agent, %error, "Agent impression LLM call failed");
                 failed_reason = Some(error.to_string());
-                if matches!(failed_reason.as_deref(), Some("PI_RUNTIME_UNAVAILABLE" | "PI_MODEL_AUTH" | "PI_STOPPED")) {
+                if matches!(failed_reason.as_deref(), Some("PI_RUNTIME_UNAVAILABLE" | "PI_MODEL_AUTH" | "PI_STOPPED" | INPUT_BUDGET_REACHED)) {
                     break;
                 }
             }
@@ -748,7 +774,9 @@ Give up to three topics. Each needs distinct verbatim excerpts from at least two
         .map(|s| s.personal_context)
         .unwrap_or_default();
 
-    let mut outcome = if !keep_running.load(Ordering::Relaxed) {
+    let mut outcome = if failed_reason.as_deref() == Some(INPUT_BUDGET_REACHED) {
+        "budget_paused"
+    } else if !keep_running.load(Ordering::Relaxed) {
         "stopped"
     } else if impressions.is_empty() && !agents.is_empty() {
         failed_reason.get_or_insert_with(|| "Invalid impression JSON from model".into());
@@ -897,7 +925,7 @@ Write the profile and guidelines in English. Keep quotations in their original l
             }
             Err(error) => {
                 tracing::warn!(%error, "Cross-AI synthesis LLM call failed");
-                outcome = "failed";
+                outcome = if error.to_string() == INPUT_BUDGET_REACHED { "budget_paused" } else { "failed" };
                 failed_reason = Some(error.to_string());
             }
         }
@@ -913,6 +941,7 @@ Write the profile and guidelines in English. Keep quotations in their original l
     job.status.stopping = false;
     job.status.stage = outcome.into();
     job.status.outcome = Some(outcome);
+    job.status.usage = task_llm_usage();
     job.status.error = if matches!(outcome, "failed" | "partial") { failed_reason } else { None };
 }
 
