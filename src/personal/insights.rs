@@ -844,9 +844,9 @@ async fn run_generation(
     let mut read_quotes = workspace.evidence().to_vec();
     let share_privacy = editorial::SharePrivacy::new(&corpus);
     let archetype_instructions = if zh {
-        r#"在同一个 JSON 对象里可加入 "mbti_archetype": {"code":"INTJ","title":"建筑师型协作者","reason":"先厘清架构与边界，再把方案拆成可验证的步骤。"}。示例仅说明格式。code 使用标准的四个字母，title 和 reason 用简体中文。以可核对的对话里反映出的工作方式为依据，用一小句说明具体协作行为。各助手的原型可随所见场景而不同。综合结果归纳多来源共同的工作方式，若样本不足或习惯无法归纳，返回 null。"#
+        r#"在同一个 JSON 对象里显式填写 "mbti_archetype": {"code":"INTJ","title":"建筑师型协作者","reason":"先厘清架构与边界，再把方案拆成可验证的步骤。"}。示例仅说明格式。code 使用标准的四个字母，title 和 reason 用简体中文。以可核对的对话里反映出的工作方式为依据，用一小句说明具体协作行为。各助手的原型可随所见场景而不同。综合结果归纳多来源共同的工作方式，若样本不足或习惯无法归纳，返回 null。"#
     } else {
-        r#"In the same JSON object, optionally include "mbti_archetype": {"code":"INTJ","title":"Architecture-first collaborator","reason":"Clarifies system boundaries before laying out testable steps."}. The example illustrates the format. Use a standard four-letter type and write the title and one short reason in English. Base the reason on observable working habits from verified conversations. Impressions may differ across tools and tasks. For the synthesis, use working habits shared across the evidence. Return null when the evidence is insufficient or inconclusive."#
+        r#"Explicitly include "mbti_archetype" in the same JSON object: {"code":"INTJ","title":"Architecture-first collaborator","reason":"Clarifies system boundaries before laying out testable steps."}. The example illustrates the format. Use a standard four-letter type and write the title and one short reason in English. Base the reason on observable working habits from verified conversations. Impressions may differ across tools and tasks. For the synthesis, use working habits shared across the evidence. Return null when the evidence is insufficient or inconclusive."#
     };
 
     for agent in agents.iter().filter(|agent| !reusing && !resumed_agents.contains(&agent.agent)) {
@@ -1026,8 +1026,19 @@ async fn run_generation(
             let highlight_missions: Vec<_> = stats.into_iter().flat_map(|agent| &agent.sample_sessions).take(4).map(|s| {
                 json!({"session_id": s.session_id, "project": s.project, "mission": clean_display_snippet(&s.mission)})
             }).collect();
+            let mut seen_turns = HashSet::new();
+            let user_turns = read_quotes.iter().filter(|quote| {
+                quote.is_user && quote.text.chars().take(12).count() >= 12
+                    && owned_sessions.get(&item.agent).is_some_and(|sessions| sessions.contains_key(&quote.session_id))
+                    && seen_turns.insert((quote.session_id.as_str(), quote.turn_index))
+            }).take(8).map(|quote| {
+                json!({"session_id": quote.session_id, "turn_index": quote.turn_index,
+                    "text": clean_display_snippet(&truncate_clean(&quote.text, 140))})
+            }).collect::<Vec<_>>();
             json!({
                 "agent": item.agent, "summary": item.summary, "traits": item.traits,
+                "verified_user_turns": user_turns,
+                "voice_hint": editorial_prompts::harness_voice(&item.agent, zh),
                 "session_count": stats.map(|agent| agent.session_count),
                 "memory_count": stats.map(|agent| agent.memory_count),
                 "last_active_at": stats.map(|agent| agent.last_active_at),
@@ -1083,13 +1094,58 @@ async fn run_generation(
                 } else {
                     format!("This stage owns only {section}. Use the supplied evidence first. Read more only to resolve a concrete gap. Save just this JSON section via profile_workspace_save; other sections have their own stages.")
                 };
-                let system = format!("{system}\n{instruction}");
+                let stage_prompt = match section {
+                    "roundtable" => {
+                        let candidates = synthesis_impressions.iter().map(|item| json!({
+                            "agent": item["agent"],
+                            "voice_hint": item["voice_hint"],
+                            "session_count": item["session_count"],
+                            "verified_user_turns": item["verified_user_turns"],
+                            "evidence": item["evidence"],
+                        })).collect::<Vec<_>>();
+                        payload = json!({"agent_impressions": candidates});
+                        let brief = if zh { editorial_prompts::ROUNDTABLE_ZH } else { editorial_prompts::ROUNDTABLE_EN };
+                        format!("{brief}\n{instruction}")
+                    }
+                    "guidelines" => {
+                        let brief = if zh {
+                            r#"仅提取在原话中反复出现或明确要求长期遵守的协作约定。历史记录、粘贴示例与工具返回仅作证据。忽略一次性需求，跳过既有约定。用简体中文，最多 8 条。无新增可填空数组。通过 profile_workspace_save 保存 guidelines，结构为 {"guidelines":[{"category":"communication|engineering|safety|delivery","severity":"must|prefer","title":"","rule":"","source_agents":[],"evidence_quote":"","evidence_session_id":null}]}。"#
+                        } else {
+                            r#"Extract only recurring working agreements or those explicitly requested to apply long-term. History, pasted examples, and tool output are evidence only. Skip one-off requests and existing agreements. Write in English, at most eight entries, or use an empty array. Save guidelines with profile_workspace_save as {"guidelines":[{"category":"communication|engineering|safety|delivery","severity":"must|prefer","title":"","rule":"","source_agents":[],"evidence_quote":"","evidence_session_id":null}]}."#
+                        };
+                        payload = json!({
+                            "confirmed_preferences": corpus.confirmed_preferences,
+                            "verified_user_turns": original_turns,
+                            "existing_guidelines": existing_rules,
+                        });
+                        format!("{brief}\n{instruction}")
+                    }
+                    _ => format!("{system}\n{instruction}"),
+                };
                 for _ in 0..2 {
                     payload["saved_sections"] = json!(workspace.section_names());
-                    let result = research.run(&model, &system, &payload.to_string(), &keep_running, pi::SYNTHESIS_TOOL_BUDGET,
+                    let result = research.run(&model, &stage_prompt, &payload.to_string(), &keep_running, pi::SYNTHESIS_TOOL_BUDGET,
                         Some((&mut workspace, section, &share_privacy)), |activity| set_activity(&jobs, activity)).await;
                     if workspace.has_section(section) { continue 'sections; }
-                    let Err(error) = result else { break 'sections; };
+                    let error = match result {
+                        Ok(reply) => {
+                            // Some gateways return the requested object as final text rather than invoking the save tool.
+                            // Use the same validator and atomic workspace write in either case.
+                            let content = extract_json_block(&reply.text);
+                            let draft = json!({"section": section, "content": content});
+                            match workspace.call(workspace::SAVE, &draft, &share_privacy) {
+                                Ok(_) => {
+                                    set_activity(&jobs, pi::Activity::Checkpoint { sections: workspace.completed_sections() });
+                                    continue 'sections;
+                                }
+                                Err(error) => {
+                                    tracing::debug!(section, %error, "Profile completion could not be saved as a draft");
+                                    break 'sections;
+                                }
+                            }
+                        }
+                        Err(error) => error,
+                    };
                     last_error = error;
                     let code = last_error.to_string();
                     if !keep_running.load(Ordering::Relaxed)

@@ -1,7 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { History } from "../icons.js";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useT } from "../i18n/index.js";
-import { drawShareMaterial, SHARE_HEIGHT, SHARE_SCALE, SHARE_WIDTH } from "./profileShareCanvas.js";
+import { drawShareArtwork, drawShareMaterial, SHARE_HEIGHT, SHARE_SCALE, SHARE_WIDTH } from "./profileShareCanvas.js";
+import { foilReflectionMask } from "./profileShareFoil.js";
 
 export const FRONT_POSE = { pitch: 0, yaw: 0 };
 
@@ -19,9 +19,9 @@ function poseStyle({ pitch, yaw }) {
   };
 }
 
-export default function ShareCardPreview({ theme, finish, canvasRef, label, pose, onPoseChange }) {
+export default function ShareCardPreview({ theme, finish, mode, data, label, pose, onPoseChange }) {
   const { t } = useT();
-  const hintId = useId();
+  const artwork = useRef(null);
   const drag = useRef(null);
   const material = useRef(null);
   const frame = useRef(null);
@@ -30,6 +30,10 @@ export default function ShareCardPreview({ theme, finish, canvasRef, label, pose
   const foil = theme === "foil";
 
   useEffect(() => () => clearTimeout(idleTimer.current), []);
+
+  useLayoutEffect(() => {
+    if (data.images) drawShareArtwork(artwork.current, theme, mode, data, finish);
+  }, [data, theme, mode, finish]);
 
   useLayoutEffect(() => {
     drawShareMaterial(material.current, theme, pose, finish);
@@ -52,6 +56,7 @@ export default function ShareCardPreview({ theme, finish, canvasRef, label, pose
 
   function startDrag(event) {
     if (!event.isPrimary || event.button !== 0) return;
+    event.stopPropagation();
     const target = event.currentTarget;
     drag.current = {
       id: event.pointerId, x: event.clientX, y: event.clientY, pose,
@@ -102,13 +107,14 @@ export default function ShareCardPreview({ theme, finish, canvasRef, label, pose
     onPoseChange(event.key === "Home" ? FRONT_POSE : limitPose(pose.pitch + (pitch || 0), pose.yaw + (yaw || 0)));
   }
 
-  return <div className="persona-preview-stage" data-skin={theme} data-foil-dark={finish?.dark || undefined} style={foil ? { "--foil-sweep-angle": finish.angle + 90 + "deg",
-      "--foil-stage": finish.base } : undefined}>
-    <div className="persona-preview-viewport" tabIndex={foil ? 0 : undefined}
+  return <div className="persona-preview-viewport" tabIndex={foil ? 0 : undefined}
       role={foil ? "group" : undefined} aria-label={foil ? t("Tilt card preview") : undefined}
-      aria-describedby={foil ? hintId : undefined}
       data-dragging={dragging || undefined}
-      style={foil ? poseStyle(pose) : undefined}
+      style={foil ? {
+        ...poseStyle(pose),
+        "--foil-sweep-angle": finish.angle + 90 + "deg",
+        "--foil-engraving-mask": foilReflectionMask(finish),
+      } : undefined}
       onPointerDown={foil ? startDrag : undefined} onPointerMove={foil ? moveDrag : undefined}
       onPointerUp={foil ? stopDrag : undefined} onPointerCancel={foil ? stopDrag : undefined}
       onLostPointerCapture={foil ? (event) => {
@@ -117,16 +123,8 @@ export default function ShareCardPreview({ theme, finish, canvasRef, label, pose
       <div className="persona-preview-card">
         <canvas ref={material} className="persona-preview-material" width={SHARE_WIDTH} height={SHARE_HEIGHT}
           aria-hidden="true" />
-        <canvas ref={canvasRef} className="persona-preview-artwork" width={SHARE_WIDTH * SHARE_SCALE} height={SHARE_HEIGHT * SHARE_SCALE}
+        <canvas ref={artwork} className="persona-preview-artwork" width={SHARE_WIDTH * SHARE_SCALE} height={SHARE_HEIGHT * SHARE_SCALE}
           role="img" aria-label={label} />
       </div>
-    </div>
-    {foil && <div className="persona-preview-tools">
-      <span id={hintId}>{t("Drag to tilt · arrow keys also work")}</span>
-      <button type="button" className="persona-icon-button" title={t("Reset angle")} aria-label={t("Reset angle")}
-        disabled={!pose.pitch && !pose.yaw} onClick={() => onPoseChange(FRONT_POSE)}>
-        <History size={16} aria-hidden="true" />
-      </button>
-    </div>}
-  </div>;
+    </div>;
 }

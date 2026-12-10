@@ -437,23 +437,85 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .settings-modal p { font-size: 13px; color: var(--muted); line-height: 1.6; }
 .settings-modal label { margin: 13px 0; }
 .settings-modal input { width: 100%; }
-.personal-settings { width: min(652px, calc(100% - 32px)); display: flex; flex-direction: column; overflow: hidden; padding: 0; }
-.personal-settings-body { min-height: 110px; overflow: auto; overscroll-behavior: contain; margin: 0 6px 6px 0; padding: 0 14px 12px 20px; }
-.personal-settings-loading { padding-block: 20px; }
-.personal-tabs { display: flex; flex: none; align-items: stretch; gap: 8px; overflow-x: auto; padding: 0 18px; border-bottom: 1px solid var(--line); }
-.personal-tabs button { min-height: 39px; flex: 0 0 auto; padding: 0 7px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); white-space: nowrap; font-size: 13px; font-weight: 550; }
-.personal-tabs button:hover { color: var(--ink); }
-.personal-tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--ink); font-weight: 670; }
-.personal-tabs button:focus-visible { outline-offset: -4px; border-radius: 6px 6px 0 0; }
+.personal-settings {
+  width: min(780px, calc(100% - 32px));
+  height: min(680px, calc(100dvh - 48px));
+  max-height: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  border-radius: 22px;
+  box-shadow: 0 24px 72px rgb(10 18 32 / .16), var(--shadow);
+}
+.personal-settings-layout {
+  display: grid;
+  grid-template-columns: 172px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.personal-settings-body {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 22px clamp(14px, 3.5vw, 30px) 24px;
+}
+.personal-settings-loading { padding-block: 14px; }
+.personal-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 15px 10px;
+  min-width: 0;
+  overflow: auto;
+  border-inline-end: 1px solid var(--line);
+  background: color-mix(in srgb, var(--canvas) 68%, var(--surface));
+}
+.personal-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 38px;
+  flex: 0 0 auto;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  white-space: nowrap;
+  text-align: start;
+  font-size: 13px;
+  font-weight: 550;
+}
+.personal-tabs svg { flex: none; }
+.personal-tabs button:hover { color: var(--ink); background: var(--control); }
+.personal-tabs button[aria-selected="true"] {
+  border-color: var(--line);
+  background: var(--accent-pale);
+  color: var(--ink);
+  font-weight: 620;
+}
+.personal-tabs button:focus-visible { outline-offset: -3px; }
 .personal-settings-body [role="tabpanel"]:not([hidden]) { animation: content-enter 180ms var(--ease-out); }
-.personal-settings fieldset { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 9px; margin: 14px 0; padding: 12px; min-width: 0; }
-.personal-settings legend { font-size: 14px; font-weight: 650; padding-inline: 5px; }
+.personal-settings fieldset { display: grid; gap: 12px; border: 0; margin: 0; padding: 0; min-width: 0; }
+.personal-settings legend { margin: 0 0 8px; padding: 0; font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
+@media (max-width: 635px) {
+  .personal-settings { width: calc(100% - 20px); height: min(680px, calc(100dvh - 20px)); border-radius: 17px; }
+  .personal-settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .personal-tabs { flex-direction: row; flex-wrap: wrap; gap: 2px; padding: 7px 8px; border-inline-end: 0; border-bottom: 1px solid var(--line); }
+  .personal-tabs button { min-height: 34px; padding-inline: 6px; font-size: 12px; }
+  .personal-tabs svg { display: none; }
+  .personal-settings .personal-settings-heading { padding: 14px 13px; }
+}
 .personal-settings label { display: grid; gap: 4px; margin: 0; font-size: 12px; }
 .personal-settings .check-label { display: flex; align-items: center; gap: 7px; }
 .personal-settings input[type="checkbox"] { width: auto; }
 .personal-settings fieldset > button { justify-self: start; }
 .personal-model { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 7px 10px; padding-block: 8px; border-top: 1px solid var(--line); }
-.personal-settings-heading { display: flex; flex-shrink: 0; justify-content: space-between; align-items: center; gap: 12px; padding: 20px 20px 10px; }
+.personal-settings-heading { display: flex; flex-shrink: 0; justify-content: space-between; align-items: center; gap: 12px; padding: 17px 20px; }
 .personal-settings-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .personal-settings-title h2 { margin: 0; }
 .settings-version { padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font: 500 11px/1.35 ui-monospace, Consolas, monospace; white-space: nowrap; }
@@ -466,6 +528,19 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .personal-context-field > span { font-weight: 620; color: var(--ink); }
 .personal-prompt-form textarea { display: block; width: 100%; min-height: 96px; resize: vertical; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--ink); background: var(--canvas); line-height: 1.55; }
 .personal-prompt-form textarea:focus { outline: 0; border-color: var(--focus); }
+.embedding-dimensions {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(110px, .37fr) minmax(0, 1fr);
+  align-items: end;
+  gap: 6px 12px;
+}
+.embedding-dimension-mode { min-width: 0; display: grid; justify-items: start; gap: 4px; font-size: 12px; }
+.embedding-dimension-mode .segmented-control { max-width: 100%; min-height: 36px; }
+.embedding-dimensions > p { grid-column: 1 / -1; margin: 0; font-size: 12px; }
+@media (max-width: 520px) {
+  .embedding-dimensions { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
 .personal-model-heading { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 3px; }
 .personal-model-heading strong { font-size: 13px; font-weight: 650; }
 .personal-model-heading p { font-size: 12px; margin-top: 2px; }

@@ -9,8 +9,12 @@ use crate::daemon::server::{execute_consolidation, AppState};
 use crate::embedding::openai_compat::{input_budget_denied, task_llm_usage, with_llm_budget, INPUT_BUDGET_REACHED, LlmClient, LlmUsage};
 use crate::engine::graph::NeuronGraph;
 use crate::prompts::PromptSource;
-use crate::protocol::types::{ConsolidateRequest, SessionOrganizationAction, SessionOrganizationRequest, SessionOrganizationTarget, SessionSummary, SESSION_ORGANIZATION_PATH};
-use crate::wiki::{distiller::organize_session_wiki, parser::session_wiki_slug};
+use crate::protocol::types::{
+    ConsolidateRequest, SaveSessionAnnotation, SaveSessionWiki, SessionOrganizationAction,
+    SessionOrganizationRequest, SessionOrganizationTarget, SessionSummary, SESSION_ORGANIZATION_PATH,
+    SESSION_SAVE_ANNOTATION_PATH, SESSION_SAVE_WIKI_PATH,
+};
+use crate::wiki::{distiller::{organize_session_wiki, WikiProgress}, parser::session_wiki_slug};
 use anyhow::{ensure, Result};
 use axum::{
     extract::{Query, State},
@@ -55,6 +59,8 @@ struct Progress {
     error_code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<LlmUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wiki_progress: Option<WikiProgress>,
 }
 
 #[derive(Serialize)]
@@ -96,6 +102,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/v1/personal/annotations/stop", post(stop))
         .route("/v1/personal/wiki-organization", get(library_status).post(library_start))
         .route(SESSION_ORGANIZATION_PATH, get(session_status).post(session_start))
+        .route(SESSION_SAVE_ANNOTATION_PATH, post(save_agent_annotation))
+        .route(SESSION_SAVE_WIKI_PATH, post(save_agent_wiki))
 }
 
 async fn library_status(Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
@@ -132,8 +140,10 @@ async fn library_start(
         job.status = Progress { action: SessionOrganizationAction::Wiki, running: true, ..Progress::default() };
     }
     tokio::spawn(with_llm_budget(Some(budget), async move {
-        let progress = |_: &crate::wiki::distiller::WikiProgress| {
-            jobs.0.lock().expect("Wiki organization lock").status.usage = task_llm_usage();
+        let progress = |progress: &WikiProgress| {
+            let mut job = jobs.0.lock().expect("Wiki organization lock");
+            job.status.wiki_progress = Some(progress.clone());
+            job.status.usage = task_llm_usage();
         };
         let result = execute_consolidation(&state, ConsolidateRequest { compact: true, distill: true }, Some(&progress)).await;
         let mut job = jobs.0.lock().expect("Wiki organization lock");
@@ -316,6 +326,38 @@ fn check_target(state: &AppState, target: &SessionOrganizationTarget) -> Api<()>
         }
     }
     Ok(())
+}
+
+async fn save_agent_annotation(
+    State(state): State<AppState>, Json(request): Json<SaveSessionAnnotation>,
+) -> Api<Json<Value>> {
+    if !request.confirm {
+        return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm the annotation with the user before saving"));
+    }
+    check_target(&state, &request.target)?;
+    let id = request.target.session_id;
+    if local_source(&state, &id).is_some_and(|(adapter, _)| adapter == "claude-history") {
+        return Err((StatusCode::NOT_FOUND, "A full source transcript is required for turn annotations"));
+    }
+    super::annotate_turn(
+        State(state),
+        axum::extract::Path(id),
+        Json(super::AnnotateTurnRequest {
+            turn_index: request.turn_index,
+            text: request.text,
+            source_signature: request.source_signature,
+        }),
+    ).await
+}
+
+async fn save_agent_wiki(
+    State(state): State<AppState>, Json(request): Json<SaveSessionWiki>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !request.confirm {
+        return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm the Wiki draft with the user before saving".into()));
+    }
+    check_target(&state, &request.target).map_err(|(status, message)| (status, message.to_owned()))?;
+    crate::wiki::editor::create_session_wiki(&state, request.target.session_id, request.content).await
 }
 
 async fn session_status(

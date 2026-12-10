@@ -151,7 +151,25 @@ enum Commands {
         distill: bool,
     },
     /// Run thin stateless MCP Server over stdio
-    Mcp,
+    Mcp {
+        /// Override the port of the running local Amem daemon
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
+    /// Connect local Amem MCP to one Agent or all detected supported Agents
+    InstallMcp {
+        #[arg(value_enum)]
+        agent: cli::mcp_install::Agent,
+        /// Report the file and planned action without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Use a specific local Amem library
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Connect to a daemon started with a custom port
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
     /// Run native bidirectional lifecycle hook over stdin/stdout (claude-code, codex, cursor)
     Hook {
         /// Target harness name: claude-code, codex, or cursor
@@ -285,6 +303,9 @@ async fn main() -> Result<()> {
     if let Commands::Up { port } = command {
         return personal::start(cli.config, port).await;
     }
+    if let Commands::InstallMcp { agent, dry_run, data_dir, port } = &command {
+        return cli::mcp_install::install(*agent, *dry_run, cli.config.as_deref(), data_dir.as_deref(), *port);
+    }
     let resolved_config_path = cli.config.clone().unwrap_or_else(config::config_path);
     let cfg = match (&command, cli.config) {
         (Commands::Machine { .. } | Commands::Install { .. } | Commands::Data { .. } | Commands::MergeArchive { .. }, _) => config::AppConfig::default(),
@@ -372,7 +393,12 @@ async fn main() -> Result<()> {
         Commands::Consolidate { compact, distill } => {
             cli::commands::cmd_consolidate(&cfg, compact, distill).await
         }
-        Commands::Mcp => mcp::stdio_server::run_mcp_stdio(cfg).await,
+        Commands::Mcp { port } => {
+            let mut cfg = cfg;
+            cfg.daemon.port = port.unwrap_or(cfg.daemon.port);
+            mcp::stdio_server::run_mcp_stdio(cfg).await
+        }
+        Commands::InstallMcp { .. } => unreachable!("handled before loading Amem configuration"),
         Commands::Hook { agent } => cli::hook::cmd_hook(&cfg, &agent).await,
         Commands::Install { agent, dry_run } => cli::hook::cmd_install(&agent, dry_run),
         Commands::Data { action } => match action {

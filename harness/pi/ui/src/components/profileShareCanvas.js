@@ -46,7 +46,7 @@ function rounded(ctx, x, y, width, height, radius, fill, stroke) {
   }
 }
 
-function textBlock(ctx, value, x, y, width, { size, line, limit, color, weight = 500, language }) {
+function textBlock(ctx, value, x, y, width, { size, line, limit, color, weight = 500, language, measureOnly = false }) {
   const text = String(value || "").replace(/\s+/gu, " ").trim();
   if (!text) return 0;
   ctx.font = weight + " " + size + "px " + FONT;
@@ -108,7 +108,7 @@ function textBlock(ctx, value, x, y, width, { size, line, limit, color, weight =
     while (last.length && ctx.measureText(last.join("") + "…").width > width) last.pop();
     visible[limit - 1] = last.join("").trimEnd() + "…";
   }
-  visible.forEach((row, index) => ctx.fillText(row, x, y + index * line));
+  if (!measureOnly) visible.forEach((row, index) => ctx.fillText(row, x, y + index * line));
   return visible.length;
 }
 
@@ -208,29 +208,6 @@ function oneLine(ctx, text, x, y, width, maxSize, minSize, color, weight = 600) 
   ctx.fillText(text, x, y, width);
 }
 
-function twoLineSize(ctx, text, width, size, minimum, weight) {
-  while (size > minimum) {
-    ctx.font = weight + " " + size + "px " + FONT;
-    if (ctx.measureText(text).width <= width * 1.68) break;
-    size -= 1;
-  }
-  return size;
-}
-
-function companionship(ctx, metrics, y, palette) {
-  ruleLine(ctx, LEFT, y, LEFT + WIDTH, y, palette.line);
-  ruleLine(ctx, LEFT, y + 50, LEFT + WIDTH, y + 50, palette.line);
-  const cell = WIDTH / metrics.length;
-  metrics.forEach(({ value, label }, index) => {
-    const divide = LEFT + index * cell;
-    const x = divide + (index ? 15 : 0);
-    if (index) ruleLine(ctx, divide, y + 11, divide, y + 39, palette.line);
-    paint(ctx, value, x, y + 30, 26, palette.ink, 660, MONO);
-    const labelX = x + ctx.measureText(value).width + 8;
-    oneLine(ctx, label, labelX, y + 29, divide + cell - labelX - 8, 13, 10, palette.muted, 550);
-  });
-}
-
 function footer(ctx, agents, palette, theme, images, seed, t) {
   ruleLine(ctx, LEFT, 792, LEFT + WIDTH, 792, palette.line);
   const stride = 24;
@@ -244,73 +221,47 @@ function footer(ctx, agents, palette, theme, images, seed, t) {
   ctx.restore();
 }
 
-function drawShareTags(ctx, traits, y, palette) {
-  let x = LEFT;
-  for (const tag of traits.slice(0, 3)) {
-    ctx.font = "600 13px " + FONT;
-    const width = Math.min(190, ctx.measureText(tag).width + 22);
-    rounded(ctx, x, y, width, 26, 13, null, palette.line);
-    oneLine(ctx, tag, x + 11, y + 17, width - 22, 13, 11, palette.accent);
-    x += width + 8;
-  }
-}
-
-function drawRoundtable(ctx, reviews, palette, theme, data) {
-  paint(ctx, data.t("How they see you"), LEFT, 561, 13, palette.accent, 680);
-  if (!reviews.length) {
-    paint(ctx, data.t("No shareable AI comments yet"), LEFT, 607, 16, palette.muted);
+function drawImpressions(ctx, data, palette, theme, foil) {
+  const { review, images, language, t } = data;
+  if (!review) {
+    textBlock(ctx, t("No shareable Agent impressions yet"), LEFT, 280, WIDTH, {
+      size: 40, line: 52, limit: 3, color: palette.ink, weight: 620, language,
+    });
     return;
   }
-  const gap = 35;
-  const cell = (WIDTH - gap) / 2;
-  for (const [index, { agent, quote, role }] of reviews.slice(0, 4).entries()) {
-    const x = LEFT + (index % 2) * (cell + gap);
-    const y = 589 + Math.floor(index / 2) * 92;
-    ruleLine(ctx, x, y - 9, x + cell, y - 9, palette.line);
-    badge(ctx, agent, x, y + 2, 21, theme, data.images);
-    oneLine(ctx, harnessBrand(agent).label, x + 29, y + 17, 145, 14, 11, palette.ink, 650);
-    ctx.save();
-    ctx.textAlign = "right";
-    oneLine(ctx, role, x + cell, y + 17, cell - 179, 12, 10, palette.muted, 550);
-    ctx.restore();
-    const quoted = "“" + quote + "”";
-    const fontSize = twoLineSize(ctx, quoted, cell, 17, 12.5, 600);
-    textBlock(ctx, quoted, x, y + 45, cell, {
-      size: fontSize, line: 20, limit: 3,
-      color: palette.ink, weight: 600, language: data.language,
-    });
-  }
-}
+  const { agent, role, quote, archetype } = review;
+  badge(ctx, agent, LEFT, 127, 66, theme, images);
+  oneLine(ctx, harnessBrand(agent).label, LEFT + 83, 158, WIDTH - 83, 37, 22, palette.ink, 650);
+  oneLine(ctx, role, LEFT + 83, 184, WIDTH - 83, 17, 13, palette.muted, 550);
+  ruleLine(ctx, LEFT, 226, LEFT + WIDTH, 226, palette.line);
 
-function drawImpressions(ctx, data, palette, theme) {
-  const { title, oneLiner, shareSummary, signatureQuote, reviews, metrics, traits, language, t } = data;
-  oneLine(ctx, title, LEFT, 170, WIDTH, 72, 28, palette.ink, 690);
+  paint(ctx, "“", LEFT - 4, 324, 96, palette.accent, 500, "Georgia, serif");
+  const body = quote.replace(/^[“「『]|[”」』]$/gu, "");
+  const baseline = 374;
+  const bottom = archetype ? 632 : 758;
+  const style = { size: 57, line: 69, limit: Infinity, color: palette.ink, weight: 610, language };
+  const lineCount = () => textBlock(ctx, body, LEFT, baseline, WIDTH, { ...style, measureOnly: true });
+  let rows = lineCount();
+  while (style.size > 24 && baseline + (rows - 1) * style.line > bottom) {
+    style.size -= 2;
+    style.line = style.size * 1.34;
+    rows = lineCount();
+  }
+  style.limit = Math.floor((bottom - baseline) / style.line) + 1;
+  textBlock(ctx, body, LEFT, baseline, WIDTH, style);
 
-  let y = 219;
-  if (oneLiner) {
-    const inset = 34;
-    paint(ctx, "“", LEFT, y - 4, 28, palette.accent, 690);
-    const lines = textBlock(ctx, oneLiner, LEFT + inset, y, WIDTH - inset, {
-      size: twoLineSize(ctx, oneLiner, WIDTH - inset, 28, 19, 640), line: 33, limit: 2,
-      color: palette.ink, weight: 640, language,
-    });
-    y += lines * 33 + 6;
+  if (archetype) {
+    ruleLine(ctx, LEFT, 664, LEFT + WIDTH, 664, palette.line);
+    paint(ctx, t("MBTI archetype"), LEFT, 697, 14, palette.accent, 640);
+    paint(ctx, archetype.code, LEFT - 1, 755, 55, palette.ink, 650, MONO);
+    oneLine(ctx, archetype.title, LEFT + 163, 751, WIDTH - 163, 24, 16, palette.muted, 550);
   }
-  if (shareSummary) {
-    const lines = textBlock(ctx, shareSummary, LEFT, y, WIDTH, {
-      size: twoLineSize(ctx, shareSummary, WIDTH, 17, 14, 500), line: 22, limit: 3, color: palette.muted, language,
-    });
-    y += lines * 22;
-  }
-  if (traits.length) drawShareTags(ctx, traits, Math.min(372, y + 4), palette);
-
-  if (signatureQuote) {
-    rounded(ctx, LEFT, 411, WIDTH, 56, 11, palette.glow, palette.line);
-    paint(ctx, t("In your own words"), LEFT + 14, 430, 11, palette.accent, 650);
-    oneLine(ctx, "“" + signatureQuote + "”", LEFT + 14, 452, WIDTH - 28, 18, 12, palette.ink);
-  }
-  companionship(ctx, metrics, 482, palette);
-  drawRoundtable(ctx, reviews, palette, theme, data);
+  ruleLine(ctx, LEFT, 803, LEFT + WIDTH, 803, palette.line);
+  if (foil) paint(ctx, foil.id, LEFT, 847, 13, palette.muted, 550, MONO);
+  ctx.save();
+  ctx.textAlign = "right";
+  paint(ctx, "Amem", LEFT + WIDTH, 847, 16, palette.ink, 660);
+  ctx.restore();
 }
 
 function drawRules(ctx, data, palette, theme) {
@@ -369,17 +320,26 @@ export function drawShareArtwork(canvas, theme, mode, data, foil) {
   ctx.imageSmoothingQuality = "high";
   ctx.clearRect(0, 0, SHARE_WIDTH, SHARE_HEIGHT);
 
-  paint(ctx, mode === "impressions" ? "CROSS-AI PERSONA" : "AI COLLABORATION CHARTER",
+  paint(ctx, mode === "impressions" && data.review
+    ? data.t("In {0}’s eyes", [harnessBrand(data.review.agent).label])
+    : mode === "impressions" ? data.t("Agent impressions") : "AI COLLABORATION CHARTER",
     LEFT, 77, 14, palette.accent, 700, MONO);
-  if (data.generated) {
+  const stamp = data.review?.submittedAt
+    ? new Intl.DateTimeFormat(data.language, { year: "numeric", month: "short", day: "numeric" })
+      .format(new Date(data.review.submittedAt * 1000))
+    : data.generated;
+  if (stamp) {
     ctx.save();
     ctx.textAlign = "right";
-    paint(ctx, data.generated, LEFT + WIDTH, 77, 13, palette.muted, 500, MONO);
+    paint(ctx, stamp, LEFT + WIDTH, 77, 13, palette.muted, 500, MONO);
     ctx.restore();
   }
-  if (mode === "impressions") drawImpressions(ctx, data, palette, artworkTheme);
-  else drawRules(ctx, data, palette, artworkTheme);
-  footer(ctx, data.agents, palette, artworkTheme, data.images, foil?.seed, data.t);
+  if (mode === "impressions") {
+    drawImpressions(ctx, data, palette, artworkTheme, foil);
+  } else {
+    drawRules(ctx, data, palette, artworkTheme);
+    footer(ctx, data.agents, palette, artworkTheme, data.images, foil?.seed, data.t);
+  }
 }
 
 export function drawShareCard(canvas, theme, artwork, pose, foil) {

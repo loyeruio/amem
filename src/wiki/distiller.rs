@@ -592,7 +592,7 @@ fn validated_new_citations<'a>(
     (!cited.is_empty()).then_some(cited)
 }
 
-fn wiki_citations(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn wiki_citations(text: &str) -> impl Iterator<Item = &str> {
     static ANCHOR: OnceLock<Regex> = OnceLock::new();
     let anchor = ANCHOR.get_or_init(|| {
         Regex::new(r"<!--\s*src:\s*([A-Za-z0-9_-]+(?:\s*[,，\s]\s*[A-Za-z0-9_-]+)*)\s*-->")

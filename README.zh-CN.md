@@ -49,11 +49,14 @@ npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm
 
 **2. 接上你常用的工具**
 
+使用带安装命令的构建时，可以运行 `amem install-mcp all` 接入已检测到的工具，也可以单独接入。加上 `--dry-run` 可先预览。
+
 | 工具 | 接入方式 |
 | --- | --- |
-| Claude Code | `claude mcp add --scope user --transport stdio amem -- amem mcp` |
-| Codex | `codex mcp add amem -- amem mcp` |
-| Cursor | 在 `~/.cursor/mcp.json` 的 `mcpServers` 下加上 `"amem": {"command": "amem", "args": ["mcp"]}`。 |
+| Claude Code | `amem install-mcp claude-code` |
+| Codex | `amem install-mcp codex` |
+| Cursor | `amem install-mcp cursor` |
+| Gemini CLI | `amem install-mcp gemini-cli` |
 
 **3. 打开** [127.0.0.1:47319](http://127.0.0.1:47319/)，从一段会话或一条已经保存的记忆开始。
 

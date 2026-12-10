@@ -1,5 +1,5 @@
 import { currentLanguage, tr, useT } from "../i18n/index.js";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Activity, Box, Crosshair, Layers2, Network, Search, Settings2, Sparkles, X } from "../icons.js";
 import { daemonRequest, streamDaemonEvents } from "../api.js";
 import NodeInspector from "./NodeInspector.jsx";
@@ -82,7 +82,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const [search, setSearch] = useState("");
   const [running, setRunning] = useState(false);
   const [consolidating, setConsolidating] = useState(false);
-  const [showJobFeedback, setShowJobFeedback] = useState(false);
+  const organizationTip = useId();
   const [consolidationJob, setConsolidationJob] = useState(null);
   const [localWiki, setLocalWiki] = useState(null);
   const [reviewWiki, setReviewWiki] = useState(false);
@@ -99,7 +99,16 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     succeeded: tr("最近一次整理已完成"),
     failed: tr("后台整理未完成"),
   }[consolidationJob?.phase];
-  const wikiProgress = consolidationJob?.wiki_progress;
+  const localWikiJob = localWiki?.job;
+  const wikiProgress = localWikiJob?.wiki_progress ?? consolidationJob?.wiki_progress;
+  const organizing = consolidating || jobActive || Boolean(localWikiJob?.running);
+  const organizedPercent = wikiProgress?.total > 0
+    ? Math.min(100, Math.round(100 * wikiProgress.processed / wikiProgress.total)) : null;
+  const organizationStatus = localWikiJob?.running ? tr("整理中…")
+    : localWikiJob?.outcome === "budget_paused" ? tr("Input token budget reached.")
+    : localWikiJob?.outcome === "failed" ? tr("整理记忆失败")
+    : localWikiJob?.outcome === "completed" ? tr("Wiki 本轮写入 {0} 页。", [localWikiJob.completed])
+    : jobLabel || (organizing ? tr("整理中…") : null);
   const legacyWikiCount = consolidationJob?.result?.distilled_wikis;
   const wikiReasons = Object.entries(wikiProgress?.reasons ?? {}).filter(([, count]) => count > 0);
   const [composerOpen, setComposerOpen] = useState(false);
@@ -513,8 +522,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   }, [active, personal, localWikiRevision, refreshAfterMutation]);
 
   const consolidate = async (budget) => {
-    if (consolidating || jobActive) return;
-    setShowJobFeedback(true);
+    if (organizing || localWiki?.busy) return;
     setConsolidating(true);
     setError("");
     setReviewWikiError("");
@@ -539,6 +547,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
       if (personal) {
         await daemonRequest(localWikiEndpoint, { method: "POST",
           body: { confirm_all: true, max_input_tokens_budget: budget } });
+        setLocalWiki({ busy: true, job: { running: true } });
         setReviewWiki(false);
         setLocalWikiRevision((revision) => revision + 1);
         return;
@@ -668,47 +677,42 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
 
           <div className="obs-actions">
             <button type="button" className="obs-glass" onClick={() => setComposerOpen((open) => !open)} aria-expanded={composerOpen}>{tr("+ 记一条")}</button>
-            <button type="button" className="obs-glass" ref={reviewWikiTrigger}
-              onClick={() => {
-                if (personal) {
-                  setReviewWikiError("");
-                  setReviewWiki(true);
-                } else consolidate();
-              }}
-              disabled={consolidating || jobActive || localWiki?.busy || reviewWiki}
-              title={tr(hub ? "后台处理全库符合条件的 Wiki 主题，会使用模型额度" : "Organizes related memories and writes or updates Wiki pages.")}>
-              <Sparkles size={15} />{tr(consolidating || jobActive || localWiki?.job?.running ? "整理中…" : "整理记忆")}
-            </button>
+            <div className="obs-organization">
+              <button type="button" className="obs-glass"
+                ref={reviewWikiTrigger} aria-describedby={organizationTip}
+                aria-disabled={organizing || localWiki?.busy || reviewWiki || undefined}
+                onClick={() => {
+                  if (organizing || localWiki?.busy || reviewWiki) return;
+                  if (personal) {
+                    setReviewWikiError("");
+                    setReviewWiki(true);
+                  } else consolidate();
+                }}>
+                {organizing ? <svg className="obs-organize-ring" data-indeterminate={organizedPercent == null || undefined}
+                  viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
+                  <circle cx="10" cy="10" r="7.2" />
+                  <circle cx="10" cy="10" r="7.2" pathLength="100" strokeDasharray={`${organizedPercent ?? 27} 100`} />
+                </svg> : <Sparkles size={15} aria-hidden="true" />}
+                <span role="status">{tr(organizing ? "整理中…" : "整理记忆")}</span>
+              </button>
+              <div className="obs-organization-tooltip obs-glass" id={organizationTip} role="tooltip">
+                <strong>{organizationStatus ?? tr("Organizes related memories and writes or updates Wiki pages.")}</strong>
+                {wikiProgress?.total > 0 ? <div>{tr(
+                  "Wiki 主题 {0} / {1} · 写入 {2} 页 · 跳过 {3} · 失败 {4}",
+                  [wikiProgress.processed, wikiProgress.total, wikiProgress.written, wikiProgress.skipped, wikiProgress.failed],
+                )}</div> : organizing ? <div>{tr("正在准备 Wiki 主题…")}</div>
+                  : typeof legacyWikiCount === "number" ? <div>{tr("Wiki 本轮写入 {0} 页。", [legacyWikiCount])}</div>
+                  : null}
+                {wikiReasons.length > 0 && <div>{wikiReasons.map(([code, count]) =>
+                  `${wikiOutcomeLabels[code] ?? tr("其他原因")} ${count}`).join(" · ")}</div>}
+                <ModelUsage usage={localWikiJob?.usage} />
+              </div>
+            </div>
           </div>
         </header>
         <div className="obs-content">
           <div className="obs-notices">
-          {localWiki?.job && (localWiki.job.running || showJobFeedback) && <div className="focus-notice" role="status">
-            <strong>{localWiki.job.running ? tr("整理中…")
-              : localWiki.job.outcome === "budget_paused" ? tr("Input token budget reached.")
-              : localWiki.job.outcome === "failed" ? tr("整理记忆失败") : tr("Wiki 本轮写入 {0} 页。", [localWiki.job.completed])}</strong>
-            <ModelUsage usage={localWiki.job.usage} />
-          </div>}
           {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => loadInitial()}>{tr("重试")}</button>{onOpenSettings && <button onClick={onOpenSettings}>{tr("连接设置")}</button>}</div>}
-          {jobLabel && (jobActive || showJobFeedback) && (
-            <div className="focus-notice" role="status">
-              <strong>{jobLabel}</strong>
-              {wikiProgress ? (
-                <>
-                  <div>{wikiProgress.total > 0
-                    ? tr("Wiki 主题 {0} / {1} · 写入 {2} 页 · 跳过 {3} · 失败 {4}", [wikiProgress.processed, wikiProgress.total, wikiProgress.written, wikiProgress.skipped, wikiProgress.failed])
-                    : jobActive ? tr("正在准备 Wiki 主题…") : tr("本轮没有符合条件的 Wiki 主题。")}</div>
-                  {wikiProgress.total > 0 && jobActive && (
-                    <progress aria-label={tr("Wiki 整理进度")} max={wikiProgress.total} value={wikiProgress.processed} style={{ width: "min(100%, 20rem)" }} />
-                  )}
-                  {wikiReasons.length > 0 && (
-                    <div>{wikiReasons.map(([code, count]) => `${wikiOutcomeLabels[code] ?? tr("其他原因")} ${count}`).join(" · ")}</div>
-                  )}
-                </>
-              ) : typeof legacyWikiCount === "number" ? <div>{tr("Wiki 本轮写入 {0} 页。", [legacyWikiCount])}</div>
-                : jobActive ? <div>{tr("正在处理记忆并准备 Wiki 主题，可以关闭页面。")}</div> : null}
-            </div>
-          )}
           {focusNotice && <p className="focus-notice" role="status">{focusNotice}</p>}
           {composerOpen && (
             <form onSubmit={quickRemember} className="quick-memory-form">

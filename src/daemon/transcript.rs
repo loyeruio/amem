@@ -96,6 +96,8 @@ pub(crate) struct TurnSlice {
     start_char: usize,
     end_char: usize,
     truncated_after: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_signature: Option<String>,
     text: String,
 }
 
@@ -109,6 +111,7 @@ fn slice_turn(turn: &TranscriptTurn, start: usize, limit: usize) -> TurnSlice {
         start_char: start,
         end_char: start + text.chars().count(),
         truncated_after: chars.next().is_some(),
+        source_signature: Some(crate::config::sha256_hex(&turn.text)),
         text,
     }
 }
@@ -234,6 +237,11 @@ pub(crate) async fn read(
     tokio::task::spawn_blocking(move || {
         let mut page = read_window(id.clone(), load_visible(&adapter, &source, &id)?, query)?;
         page.partial = adapter == "claude-history";
+        if page.partial {
+            for turn in &mut page.turns {
+                turn.source_signature = None;
+            }
+        }
         Ok(Json(page))
     })
     .await

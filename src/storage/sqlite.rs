@@ -1475,10 +1475,29 @@ impl SqliteStore {
         tags: &[String],
         wikilinks: &[String],
     ) -> Result<(String, bool, Vec<(String, String)>)> {
-        let now = now_ts();
         let mut db = self.conn.lock().expect("sqlite lock poisoned");
-        let conn = db.transaction()?;
+        let tx = db.transaction()?;
+        let result = Self::upsert_wiki_index(&tx, slug, rel_path, title, compact_summary, scope,
+            workspace_hash, headings, content_sha256, tags, wikilinks)?;
+        tx.commit()?;
+        Ok(result)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_wiki_index(
+        conn: &Connection,
+        slug: &str,
+        rel_path: &str,
+        title: &str,
+        compact_summary: &str,
+        scope: &str,
+        workspace_hash: Option<&str>,
+        headings: &[String],
+        content_sha256: &str,
+        tags: &[String],
+        wikilinks: &[String],
+    ) -> Result<(String, bool, Vec<(String, String)>)> {
+        let now = now_ts();
         let existing: Option<(String, String, String)> = conn
             .query_row(
                 "SELECT id, content_sha256, rel_path FROM wiki_pages WHERE slug = ?1",
@@ -1600,8 +1619,37 @@ impl SqliteStore {
             }
         }
 
-        conn.commit()?;
         Ok((wiki_id, true, pending_cues))
+    }
+
+    pub(crate) fn register_session_wiki(
+        &self,
+        session_id: &str,
+        page: &crate::wiki::parser::ParsedWikiPage,
+        sources: &[&str],
+    ) -> Result<Option<String>> {
+        let mut db = self.conn.lock().expect("sqlite lock poisoned");
+        let tx = db.transaction()?;
+        let now = now_ts();
+        for id in sources {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM memories m WHERE m.id=?1 AND m.source_session_id=?2
+                 AND m.scope!='ephemeral' AND (m.status='consolidated' OR
+                 (m.status='active' AND m.valid_from<=?3 AND (m.valid_to IS NULL OR m.valid_to>?3)))
+                 AND NOT EXISTS (SELECT 1 FROM memory_replacements r WHERE r.old_memory_id=m.id))",
+                params![id, session_id, now], |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+        }
+        let owner = crate::wiki::parser::project_wiki_workspace(&page.slug);
+        let (id, _, _) = Self::upsert_wiki_index(&tx, &page.slug, &page.rel_path,
+            &page.title, &page.compact_summary, &page.scope, owner.as_deref(),
+            &page.headings, &page.content_sha256, &page.tags, &page.wikilinks)?;
+        Self::link_wiki_sources(&tx, session_id, &id, sources.iter().copied())?;
+        tx.commit()?;
+        Ok(Some(id))
     }
 
     pub fn list_wiki_pages(&self) -> Result<Vec<WikiHit>> {
@@ -1722,16 +1770,26 @@ impl SqliteStore {
     pub(crate) fn link_session_wiki_sources(&self, session_id: &str, wiki_id: &str, sources: &[String]) -> Result<()> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction()?;
+        Self::link_wiki_sources(&tx, session_id, wiki_id, sources.iter().map(String::as_str))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn link_wiki_sources<'a>(
+        conn: &Connection,
+        session_id: &str,
+        wiki_id: &str,
+        sources: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
         let now = now_ts();
         for id in sources {
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO synapses (src_type, src_id, dst_type, dst_id, edge_type, weight, co_activation_cnt, updated_at)
                  SELECT 'memory', id, 'wiki', ?2, 'distilled_to', 0.85, 1, ?3 FROM memories
                  WHERE id = ?1 AND source_session_id = ?4",
                 params![id, wiki_id, now, session_id],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -2017,6 +2075,28 @@ mod tests {
         drop(connection);
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn session_wiki_index_rejects_foreign_citations_and_reuses_its_existing_page() {
+        use crate::wiki::parser::{parse_wiki_markdown, session_wiki_slug};
+
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        for session in ["local-session", "foreign-session"] {
+            store.upsert_session(session, "codex", None, None, None, "idle").unwrap();
+        }
+        let note = TurnAnnotation { turn_index: 1, text: "Keep the working fix".into(), evidence: "A source turn".into() };
+        let own = store.save_turn_annotation("local-session", &note, "first").unwrap().unwrap();
+        let foreign = store.save_turn_annotation("foreign-session", &note, "other").unwrap().unwrap();
+        let slug = session_wiki_slug("local-session");
+        let path = std::path::PathBuf::from("wiki").join(format!("{slug}.md"));
+        let page = parse_wiki_markdown(Path::new("wiki"), &path, "# A working fix\n\nVerify the result.");
+        assert!(store.register_session_wiki("local-session", &page, &[&own.memory_id, &foreign.memory_id]).unwrap().is_none());
+        assert!(store.wiki_row(&slug, true).unwrap().is_none());
+        let wiki_id = store.register_session_wiki("local-session", &page, &[&own.memory_id]).unwrap().unwrap();
+        assert_eq!(store.register_session_wiki("local-session", &page, &[&own.memory_id]).unwrap(), Some(wiki_id));
+        assert!(store.session_wiki_evidence("local-session", &slug, 4).unwrap().is_empty());
+        assert_eq!(store.session_wiki_evidence("foreign-session", &slug, 4).unwrap().len(), 1);
     }
 
     #[test]

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const PERSONAL_CONTEXT_PATH: &str = "/v1/personal/context";
 pub(crate) const PERSONAL_PROMPTS_PATH: &str = "/v1/personal/prompts";
 pub(crate) const SESSION_ORGANIZATION_PATH: &str = "/v1/personal/session-organization";
+pub(crate) const SESSION_SAVE_ANNOTATION_PATH: &str = "/v1/personal/session-annotation";
+pub(crate) const SESSION_SAVE_WIKI_PATH: &str = "/v1/personal/session-wiki";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PersonalContext {
@@ -41,6 +43,26 @@ pub(crate) struct SessionOrganizationRequest {
     #[serde(default)]
     pub(crate) dry_run: bool,
     pub(crate) max_input_tokens_budget: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SaveSessionAnnotation {
+    #[serde(flatten)]
+    pub(crate) target: SessionOrganizationTarget,
+    pub(crate) turn_index: usize,
+    pub(crate) source_signature: String,
+    pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) confirm: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SaveSessionWiki {
+    #[serde(flatten)]
+    pub(crate) target: SessionOrganizationTarget,
+    pub(crate) content: String,
+    #[serde(default)]
+    pub(crate) confirm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

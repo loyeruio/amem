@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: ["qa/package-*"]
 
 permissions:
   contents: read
@@ -49,7 +50,7 @@ jobs:
           from pathlib import Path
           crate = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
           package = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))["version"]
-          if crate != package or os.environ["GITHUB_REF_NAME"] != f"v{crate}":
+          if crate != package or (os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{crate}"):
               raise SystemExit("The Git tag, Cargo.toml, and npm/package.json must have the same version.")
       - run: rustup toolchain install stable --profile minimal
       - run: rustup target add ${{ matrix.target }} --toolchain stable
@@ -66,7 +67,8 @@ jobs:
           platform="${{ matrix.platform }}"
           binary="target/$target/release/amem"
           if [[ "$platform" == windows_* ]]; then binary="$binary.exe"; fi
-          test "$("$binary" --version)" = "amem ${GITHUB_REF_NAME#v}"
+          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          test "$("$binary" --version)" = "amem $version"
           python scripts/package-personal.py "$target" "$platform"
       - uses: actions/upload-artifact@v4
         with:
@@ -75,6 +77,7 @@ jobs:
           if-no-files-found: error
 
   github-release:
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -82,7 +85,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: amem-*
+          pattern: amem-*_?*
           path: release/
           merge-multiple: true
       - name: Assemble and verify release checksums
@@ -121,8 +124,8 @@ jobs:
             --verify-tag --generate-notes --title "Amem $GITHUB_REF_NAME" \
             release/amem-* release/SHA256SUMS.txt release/manifest.json
 
-  npm-release:
-    needs: github-release
+  npm-package:
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -150,13 +153,35 @@ jobs:
           archive="$(python scripts/package-npm.py release/ dist-npm/)"
           smoke="$(mktemp -d)"
           npm install --global --prefix "$smoke" --offline --ignore-scripts --no-audit --no-fund "./$archive"
-          test "$("$smoke/bin/amem" --version)" = "amem ${GITHUB_REF_NAME#v}"
+          version="$(npm --prefix npm pkg get version | tr -d '"')"
+          test "$("$smoke/bin/amem" --version)" = "amem $version"
+          "$smoke/bin/amem" install-mcp --help >/dev/null
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amem-npm-tarball
+          path: ${{ steps.npm-package.outputs.archive }}
+          if-no-files-found: error
+
+  npm-release:
+    if: github.ref_type == 'tag'
+    needs: [github-release, npm-package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          name: amem-npm-tarball
+          path: dist-npm/
       - name: Publish the npm package when configured
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          ARCHIVE: ${{ steps.npm-package.outputs.archive }}
         run: |
+          ARCHIVE="$(find dist-npm -maxdepth 1 -type f -name '*.tgz')"
+          test -f "$ARCHIVE"
           if [[ -z "$NODE_AUTH_TOKEN" ]]; then
             echo "No NPM_TOKEN configured. Skipping npm publication."
             exit 0

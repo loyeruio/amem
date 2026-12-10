@@ -38,11 +38,16 @@ pub(super) struct EditorialCopy {
 struct EditorialCard {
     agent: String,
     angle: String,
+    #[serde(default)]
     role_badge: String,
     card_comment: String,
     #[serde(default)]
     private_summary: String,
     evidence_session_id: String,
+    #[serde(default)]
+    evidence_turn_index: Option<usize>,
+    #[serde(default)]
+    mbti_archetype: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +65,15 @@ pub(super) fn uses_assistant_voice(text: &str, zh: bool) -> bool {
     let words = lower.split(|c: char| !c.is_alphanumeric()).collect::<HashSet<_>>();
     ["i", "me", "my"].iter().any(|word| words.contains(word))
         && ["you", "your"].iter().any(|word| words.contains(word))
+}
+
+fn reads_like_report(text: &str) -> bool {
+    static REPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)[%％]|百分之|如期交付|\bmet (?:the|all) requirements?\b"
+        )).expect("valid work-report filter")
+    });
+    REPORT.is_match(text)
 }
 
 fn comment_phrases(text: &str, zh: bool) -> HashSet<String> {
@@ -249,20 +263,31 @@ impl SharePrivacy {
     }
 
     pub(super) fn validate_roundtable(&self, cards: &[Value], zh: bool) -> Result<()> {
-        let (min_comment, max_comment) = if zh { (16, 28) } else { (22, 86) };
-        let (min_role, max_role) = if zh { (3, 10) } else { (4, 32) };
+        let (min_comment, max_comment) = if zh { (16, 110) } else { (22, 240) };
+        let (min_role, max_role) = if zh { (2, 10) } else { (4, 32) };
         for card in cards {
             let role = card["role_badge"].as_str().unwrap_or_default();
-            self.validate_public_text("role_badge", role, min_role, max_role)?;
+            if !role.trim().is_empty() {
+                self.validate_public_text("role_badge", role, min_role, max_role)?;
+            }
 
             let comment = card["card_comment"].as_str().unwrap_or_default().trim();
             self.validate_public_text("card_comment", comment, min_comment, max_comment)?;
-
+            ensure!(!reads_like_report(comment), "The share comment reads like a status report. Remove metrics and stock phrases. Use one concrete, recognizable reaction.");
             let summary = card["private_summary"].as_str().unwrap_or_default().trim();
             ensure!(
                 uses_assistant_voice(comment, zh) && uses_assistant_voice(summary, zh),
                 "Both card_comment and private_summary must speak as the assistant in first person, directly to the person as you."
             );
+            ensure!(card["evidence_session_id"].as_str().is_some_and(|id| !id.trim().is_empty())
+                && card["evidence_turn_index"].as_u64().is_some_and(|turn| turn > 0),
+                "Copy evidence_session_id and evidence_turn_index from this Agent's verified original user turn.");
+            if let Some(value) = card.get("mbti_archetype").filter(|value| !value.is_null()) {
+                let archetype = super::parse_mbti_archetype(Some(value.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("Use a standard MBTI code with a title and behavioral reason, or null."))?;
+                self.validate_public_text("mbti_archetype.title", &archetype.title, 2, 44)?;
+            }
+
         }
         Ok(())
     }
@@ -483,23 +508,28 @@ impl SharePrivacy {
             {
                 continue;
             }
-            let max_comment = if zh { 28 } else { 86 };
+            let max_comment = if zh { 110 } else { 240 };
             if card.card_comment.trim().chars().count() > max_comment
                 || !uses_assistant_voice(&card.card_comment, zh)
+                || reads_like_report(&card.card_comment)
             {
                 continue;
             }
             let comment = self.field(&card.card_comment, if zh { 16 } else { 22 }, max_comment, zh);
             let role = self.field(
                 &card.role_badge,
-                if zh { 3 } else { 4 },
+                if zh { 2 } else { 4 },
                 if zh { 10 } else { 32 },
                 zh,
             );
-            if comment.is_empty() || role.is_empty() {
+            if comment.is_empty() {
                 continue;
             }
             let evidence_id = card.evidence_session_id.trim();
+            let Some(evidence) = quotes.iter().find(|turn| turn.is_user && turn.session_id == evidence_id
+                && Some(turn.turn_index) == card.evidence_turn_index) else {
+                continue;
+            };
             let Some(item) = store.agent_impressions.iter_mut().find(|impression| {
                 impression.agent == agent
                     && (impression
@@ -512,28 +542,6 @@ impl SharePrivacy {
             }) else {
                 continue;
             };
-            if !item
-                .evidence_sessions
-                .iter()
-                .any(|source| source.session_id == evidence_id)
-            {
-                if let Some(label) = owned_sessions
-                    .get(agent)
-                    .and_then(|map| map.get(evidence_id))
-                {
-                    let excerpt = quotes
-                        .iter()
-                        .find(|q| q.is_user && q.session_id == evidence_id)
-                        .map(|q| clean_display_snippet(&q.text).chars().take(90).collect::<String>())
-                        .unwrap_or_default();
-                    item.evidence_sessions.push(EvidenceRef {
-                        session_id: evidence_id.to_owned(),
-                        label: clean_display_snippet(label),
-                        quote: excerpt,
-                        turn_index: None,
-                    });
-                }
-            }
             let key = super::norm_text(&comment);
             let phrases = comment_phrases(&comment, zh);
             if seen_comments.contains(&key)
@@ -545,6 +553,25 @@ impl SharePrivacy {
             seen_phrases.extend(phrases);
             seen_agents.insert(agent.to_owned());
             seen_angles.insert(angle.to_owned());
+            if !item.evidence_sessions.iter().any(|source| source.session_id == evidence_id
+                && source.turn_index == Some(evidence.turn_index))
+            {
+                let label = item.evidence_sessions.iter().find(|source| source.session_id == evidence_id)
+                    .map(|source| source.label.as_str())
+                    .or_else(|| owned_sessions.get(agent).and_then(|sessions| sessions.get(evidence_id)).map(String::as_str))
+                    .unwrap_or_default();
+                item.evidence_sessions.push(EvidenceRef {
+                    session_id: evidence_id.to_owned(),
+                    label: clean_display_snippet(label),
+                    quote: clean_display_snippet(&evidence.text).chars().take(90).collect(),
+                    turn_index: Some(evidence.turn_index),
+                });
+            }
+            if let Some(archetype) = super::parse_mbti_archetype(card.mbti_archetype)
+                .filter(|type_| self.safe(&type_.title))
+            {
+                item.mbti_archetype = Some(archetype);
+            }
             item.role_badge = role;
             item.card_comment = comment;
             let summary = redact(card.private_summary.trim());
@@ -620,10 +647,10 @@ mod tests {
             "voice_style": "sharp_partner",
             "persona_title": "证据比嗓门大",
             "cards": [
-                {"agent":"a","angle":"partner","role_badge":"并肩老搭档","card_comment":"我知道你开口就想先看看事情到底做成了没有","evidence_session_id":"s"},
-                {"agent":"b","angle":"partner","role_badge":"另一位搭档","card_comment":"明明想早点收工你偏要多问一句看有没有别的路","evidence_session_id":"s"},
-                {"agent":"b","angle":"focus","role_badge":"问题侦察员","card_comment":"你手上明明有条路偏要再看看拐弯处藏着什么","evidence_session_id":"missing"},
-                {"agent":"b","angle":"first_look","role_badge":"刚见面的我","card_comment":"刚见面我就发现你说起正事从来省去开场白","evidence_session_id":"s"}
+                {"agent":"a","angle":"partner","role_badge":"并肩老搭档","card_comment":"我知道你开口就想先看看事情到底做成了没有","evidence_session_id":"s","evidence_turn_index":2,"mbti_archetype":{"code":"ENTP","title":"好奇心大过进度","reason":"会比较不同做法的效果。"}},
+                {"agent":"b","angle":"partner","role_badge":"另一位搭档","card_comment":"明明想早点收工你偏要多问一句看有没有别的路","evidence_session_id":"s","evidence_turn_index":2},
+                {"agent":"b","angle":"focus","role_badge":"问题侦察员","card_comment":"你手上明明有条路偏要再看看拐弯处藏着什么","evidence_session_id":"missing","evidence_turn_index":2},
+                {"agent":"b","angle":"first_look","role_badge":"刚见面的我","card_comment":"刚见面我就发现你说起正事从来省去开场白","evidence_session_id":"s","evidence_turn_index":2}
             ]
         })).unwrap();
         let policy = SharePrivacy::new(&ProfileCorpus::default());
@@ -637,18 +664,36 @@ mod tests {
             &mut profile,
             raw.editorial,
             &HashSet::from(["a", "b"]),
-            &[],
+            &[ReadQuote { session_id: "s".into(), turn_index: 2, text: "Grounding".into(), is_user: true }],
             &HashMap::new(),
             true,
         );
         assert_eq!(profile.voice_style, "sharp_partner");
         assert_eq!(profile.persona_title, "证据比嗓门大");
         assert_eq!(profile.agent_impressions[0].card_angle, "partner");
+        assert_eq!(profile.agent_impressions[0].mbti_archetype.as_ref().unwrap().code, "ENTP");
+        assert_eq!(profile.agent_impressions[0].evidence_sessions.last().unwrap().turn_index, Some(2));
+        assert!(profile.agent_impressions[1].mbti_archetype.is_none());
         assert_eq!(profile.agent_impressions[1].card_angle, "first_look");
         assert!(profile.agent_impressions[1]
             .card_comment
             .starts_with("刚见面"));
         assert_eq!(profile.agent_impressions[1].headline, "old");
+    }
+
+    #[test]
+    fn roundtable_rejects_metrics_and_weak_anchors() {
+        let policy = SharePrivacy::new(&ProfileCorpus::default());
+        let card = |comment: &str, turn: usize| serde_json::json!({
+            "card_comment": comment, "private_summary": "我看你会先问什么地方没弄明白。",
+            "evidence_session_id": "codex:source", "evidence_turn_index": turn,
+            "mbti_archetype": {"code":"ENTP","title":"好奇心大过进度","reason":"反复比较不同做法。"},
+        });
+        let paragraph = "有时候我以为事情已经可以收尾了，你还会回头看看第一次来用的人会在哪里发愣。我一开始有点着急，后来发现你愿意花时间想这个，才让交出去的东西好用不少。";
+        assert!(paragraph.chars().count() > 28);
+        assert!(policy.validate_roundtable(&[card(paragraph, 2)], true).is_ok());
+        assert!(policy.validate_roundtable(&[card("我对你那百分之五点零五，到现在还记着。", 2)], true).is_err());
+        assert!(policy.validate_roundtable(&[card("我说拿不准，你让我查。我要是装懂，你才追问。", 0)], true).is_err());
     }
 
     #[test]

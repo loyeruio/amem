@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExportIcon } from "@phosphor-icons/react/dist/csr/Export";
+import { ShareNetworkIcon } from "@phosphor-icons/react/dist/csr/ShareNetwork";
 import { TrashIcon } from "@phosphor-icons/react/dist/csr/Trash";
 import { daemonRequest, streamDaemonEvents } from "../api.js";
 import { useT } from "../i18n/index.js";
@@ -852,8 +852,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const researchStatus = hasResearchStatus ? data.progress : updated ? { outcome: "completed" } : null;
 
   const exportData = shareOpen ? {
-    title, oneLiner, shareSummary, signatureQuote: activeSignature?.quote || "", generated: updated, metrics, traits: displayedTags,
-    reviews: exportReviews(reviews),
+    generated: updated,
+    reviews: exportReviews(reviews, corpus),
     agents: corpus.agents.map(({ agent }) => agent),
     ruleCount: activeCount,
     rules: publicRules(insights.guidelines || [], corpus),
@@ -872,7 +872,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
             <button ref={shareTrigger} type="button" className="secondary-button persona-share-launch"
               disabled={loading || (!corpus.agents.length && !displayedSummary && !activeCount)}
               onClick={() => setShareOpen(true)}>
-              <ExportIcon size={16} />{t("Export PNG card")}
+              <ShareNetworkIcon size={17} aria-hidden="true" />{t("Share")}
             </button>
           </div>
         </header>
@@ -1097,7 +1097,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
         dialogTrigger={estimateTrigger} onCancel={() => setReviewGeneration(false)} startLabel={t(generateLabel)}>
         {hasVerifiedEvidence && <label className="persona-reuse-toggle" style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", margin: "8px 0" }}>
           <input type="checkbox" checked={reuseEvidence} onChange={(event) => setReuseEvidence(event.target.checked)} disabled={startingGeneration} />
-          <span>{t("Reuse verified AI session evidence and re-synthesize portrait copy")}</span>
+          <span>{t("Reuse verified conversations to refresh comments and per-Agent MBTI")}</span>
         </label>}
       </ModelTaskReview>}
       {active && editor === "summary" && <ProfileSummaryEditor initial={displayedSummary} saving={saving}

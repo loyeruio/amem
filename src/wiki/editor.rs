@@ -1,4 +1,9 @@
-use super::{parser::parse_wiki_markdown, versioning::WikiRepository, watcher::rebuild_index_md};
+use super::{
+    distiller::wiki_citations,
+    parser::{parse_wiki_markdown, session_wiki_slug},
+    versioning::WikiRepository,
+    watcher::rebuild_index_md,
+};
 use crate::config::sha256_hex;
 use crate::daemon::server::{reload_graph_async, AppState};
 use crate::storage::sqlite::StoredWikiRow;
@@ -7,7 +12,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -140,6 +147,85 @@ async fn publish(state: &AppState, event: &str, outcome: Value) -> Api<Json<Valu
     }
     state.telemetry.publish(event, outcome.clone());
     Ok(Json(outcome))
+}
+
+fn create_page(state: &AppState, session_id: &str, content: &str) -> Api<Value> {
+    if content.trim().is_empty() || content.len() > 512 * 1024 {
+        return Err((StatusCode::BAD_REQUEST, "Provide Markdown between 1 byte and 512 KiB".into()));
+    }
+    let markdown = content.replace("\r\n", "\n");
+    let citations = wiki_citations(&markdown).collect::<BTreeSet<_>>();
+    if citations.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "Use up to 128 source memories".into()));
+    }
+    let citations = citations.into_iter().collect::<Vec<_>>();
+    let _lock = lock_writes();
+    let root = state.cfg.resolved_wiki_dir().canonicalize().map_err(unavailable)?;
+    let slug = session_wiki_slug(session_id);
+    let rel = format!("{slug}.md");
+    let path = file_path(&root, &rel)?;
+    let revision = sha256_hex(&markdown);
+    let existing = state.store.wiki_row(&slug, true).map_err(unavailable)?;
+    let conflict = || (StatusCode::CONFLICT,
+        "This conversation already has a Wiki. Inspect it before editing, or restore it if it was deleted.".into());
+    if existing.as_ref().is_some_and(|row| row.rel_path != rel) {
+        return Err(conflict());
+    }
+
+    let created_file = match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.len() > 512 * 1024
+                || fs::read_to_string(&path).map_err(unavailable)? != markdown {
+                return Err(conflict());
+            }
+            if let Some(existing) = existing.as_ref().filter(|page| page.content_sha256 == revision) {
+                return Ok(json!({"ok": true, "wiki_id": existing.id, "slug": slug, "revision": revision, "created": false}));
+            }
+            false
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if existing.is_some() { return Err(conflict()); }
+            let parent = path.parent().expect("session Wiki path has a parent");
+            fs::create_dir_all(parent).map_err(unavailable)?;
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                .map_err(|error| if error.kind() == ErrorKind::AlreadyExists { conflict() } else { unavailable(error) })?;
+            if let Err(error) = file.write_all(markdown.as_bytes()).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return Err(unavailable(error));
+            }
+            true
+        }
+        Err(error) => return Err(unavailable(error)),
+    };
+    let page = parse_wiki_markdown(&root, &path, &markdown);
+    let wiki_id = match state.store.register_session_wiki(session_id, &page, &citations) {
+        Ok(Some(id)) => id,
+        outcome => {
+            if created_file && fs::read_to_string(&path).is_ok_and(|current| current == markdown) {
+                let _ = fs::remove_file(&path);
+            }
+            return Err(match outcome {
+                Ok(_) => (StatusCode::BAD_REQUEST, "Each Wiki citation must refer to a saved memory from this conversation".into()),
+                Err(error) => unavailable(error),
+            });
+        }
+    };
+    if created_file {
+        let snapshot = WikiRepository::open(&root, state.cfg.wiki.git_versioning).and_then(|repo| {
+            if let Some(repo) = repo { repo.snapshot(&path, "amem: create conversation Wiki")?; }
+            Ok(())
+        });
+        if let Err(error) = snapshot { tracing::warn!(%error, "could not snapshot new Wiki"); }
+    }
+    Ok(json!({"ok": true, "wiki_id": wiki_id, "slug": slug, "revision": revision, "created": existing.is_none()}))
+}
+
+pub(crate) async fn create_session_wiki(state: &AppState, session_id: String, content: String) -> Api<Json<Value>> {
+    let app = state.clone();
+    let outcome = tokio::task::spawn_blocking(move || create_page(&app, &session_id, &content))
+        .await.map_err(unavailable)??;
+    publish(state, "wiki_updated", outcome).await
 }
 
 pub(crate) async fn update(State(state): State<AppState>, RoutePath(slug): RoutePath<String>, Json(input): Json<EditPage>) -> Api<Json<Value>> {

@@ -1,11 +1,20 @@
 export const guides = {
   "zh-CN": {
-    description: "从查找一段旧对话开始。你可以留下一条带出处的记忆，也可以让接手的 Agent 自己查当时的决定。",
+    description: "查旧对话、给结论留出处、让另一个 Agent 接手。可以从已经保存在本机的记录开始。",
     sessions: "浏览会话",
     graph: "打开记忆观测台",
     models: "配置模型",
     contents: "目录",
     sections: [
+      {
+        id: "scenarios", title: "四个常用场景",
+        entries: [
+          ["找回以前的决定", "在会话页搜项目名或标题。留过批注的话，也可以在记忆观测台搜关键词，点出处就能回到当时那一轮，核对为什么这么定。"],
+          ["让另一个 Agent 接手", "从 Claude Code 换到 Codex 或 Antigravity 时，在新 Agent 里接入 Amem MCP。让它先查上次的决定、已验证的结果和下一步，再继续。Amem 可以直接提供可读的原文。"],
+          ["把解决办法留给下一次", "修好一个反复出现的问题后，在关键回复下写批注。可以让接入 MCP 的 Agent 起草 Wiki，经你确认后保存。也可以用 Amem 的语言模型整理。下次按问题就能找到做法和出处。"],
+          ["记得意思，想不起原词", "例如用「上线后怎么确认恢复正常」搜索。配置向量模型后，措辞不同的「发布验收」记忆也有机会被召回。"],
+        ],
+      },
       {
         id: "sessions", title: "查找会话和原文",
         steps: [
@@ -18,7 +27,7 @@ export const guides = {
         id: "notes", title: "写批注，整理 Wiki",
         steps: [
           "悬停在一轮消息上，点击复制旁的加号，也可双击消息来写批注。右侧「记忆批注」可跳回原文，卡片菜单里可以编辑或删除。",
-          "在会话右上角菜单选择「整理本会话」，让语言模型提炼批注。已有批注时，选择「整理本会话 Wiki」，确认用量预估后开始。",
+          "让接入 MCP 的 Agent 先写好批注或 Wiki 草稿，经你确认后保存。也可在会话菜单选择「整理本会话」或「整理本会话 Wiki」，由 Amem 的模型处理，开始前可以核对范围和用量。",
           "在「已收入 Wiki」切换当前会话关联的页面。打开 Wiki 后可以编辑、删除，也可以从出处跳回会话。",
         ],
       },
@@ -35,14 +44,23 @@ export const guides = {
         steps: [
           "在「AI 对你的印象」查看综合画像、各工具的印象和来源。配置语言模型后，可以重新提炼。",
           "协作规范可手动添加、采纳、编辑、停用或删除。启用的规范可通过 MCP 读取，也可以复制为 AGENTS.md。",
-          "「导出印象卡片」支持个人印象和规范两种内容，预览后可下载 PNG 或复制图片。",
+          "点击「分享」，滚轮翻看各 Agent 的印象卡，也可以切换到协作规范。当前卡片可下载为 PNG 或复制为图片。",
         ],
         action: ["profile", "打开 AI 印象"],
       },
       {
+        id: "model-options", title: "配模型，能多做什么？",
+        entries: [
+          ["不配置模型", "浏览会话、按关键词查记忆、手写批注、读已有 Wiki。接入 MCP 后，Agent 可以读原文，用自己的模型整理。你确认后，它能把批注和新会话 Wiki 写入 Amem。"],
+          ["语言模型 · 帮你整理", "Amem 可一键从长会话提炼批注、整理 Wiki，也能生成 AI 印象和协作规范建议。整理会处理所选历史内容。用云端模型时，相关文本会发给服务商并可能计费。"],
+          ["向量模型 · 换个说法也能找", "按含义找已保存的记忆。记不清当时用的词，也有机会找到讲的是同一件事的条目。"],
+          ["重排模型 · 把相关结果放前面", "可选。深度召回候选较多时，进一步调整顺序，减少翻找。"],
+        ],
+        action: ["models", "配置模型"],
+      },
+      {
         id: "models", title: "配置模型和本机存储",
         steps: [
-          "浏览会话、关键词搜索、读已有 Wiki 和手写批注可以直接用。语言模型用于提炼批注、Wiki 和 AI 印象，向量模型用于语义召回，重排模型可按需启用。",
           "在「模型配置」里填写 API 地址和模型名称，按供应商要求填写密钥。可先用「测试模型」检查配置。向量维度应与模型实际输出一致，只有接口接收 dimensions 时才勾选「向 API 指定输出维度」。",
           "已运行 Ollama 时可使用「查找本机 Ollama 模型」。使用托管模型会发送任务所需文本，整理前可检查用量并设置预算。",
           "「提示词」的改动从下次整理生效。「本机存储」可把资料库迁到新的空目录。历史批注会逐批调用语言模型，建议先试一段会话。",
@@ -51,21 +69,32 @@ export const guides = {
       {
         id: "mcp", title: "让另一个 Agent 接手",
         steps: [
-          "在 Agent 的 MCP 配置中加入 stdio 服务，命令填 amem，参数填 mcp。保持本机 Amem 运行，并在新 Agent 中打开同一个项目。",
+          "运行下面的命令接入已检测到的 Codex、Claude Code、Cursor 或 Gemini CLI。重新打开 Agent，保持本机 Amem 运行，并在新 Agent 中打开同一个项目。",
           "可让 Agent 找指定会话、核对某个决定的原文，再继续工作。也可以让它读取已启用的协作规范。",
+          "让 Agent 整理一段会话时，先看它准备写的批注和 Wiki 草稿。你确认后，它可以把批注挂到原轮次，并新建会话 Wiki。这个流程使用 Agent 自己的模型。",
+          "如果改用 Amem 的一键整理，先让 Agent 展示将处理的会话、材料和用量预估，然后再确认。托管模型会收到任务所需文本，处理长会话可能产生费用。生成结果请对照出处检查。",
         ],
-        command: "codex mcp add amem -- amem mcp",
+        command: "amem install-mcp all",
         example: "用 Amem 找到这个项目上次的 Claude Code 会话。核对当时的决定和已通过的测试，给出原文出处，再继续没完成的步骤。",
       },
     ],
   },
   en: {
-    description: "Find a past conversation, save a note linked to its source, or let the next agent look up a decision as it takes over.",
+    description: "Start with the records already on your computer. Find a past conversation, save a decision with its source, or hand work to another agent.",
     sessions: "Browse conversations",
     graph: "Open Memory Observatory",
     models: "Configure models",
     contents: "On this page",
     sections: [
+      {
+        id: "scenarios", title: "Four everyday scenarios",
+        entries: [
+          ["Check an earlier decision", "Search Conversations by project or title. If you left a note, look it up by keyword in Memory Observatory and open the linked turn to see why the decision was made."],
+          ["Hand work to another agent", "When moving from Claude Code to Codex or Antigravity, connect Amem MCP in the new agent. Ask it to check the last decision, what passed, and what remains before it continues. Amem can return the available source messages."],
+          ["Keep a fix for next time", "After fixing a recurring issue, add a note to the key reply. An agent connected through MCP can draft and save a Wiki with your approval. You can also use Amem’s language model. Later, search for the fix and its sources."],
+          ["Search when the exact words escape you", "Try searching for “how did we check everything worked after release?” With an embedding model, a saved memory titled “release verification” can still come up."],
+        ],
+      },
       {
         id: "sessions", title: "Find conversations and messages",
         steps: [
@@ -78,7 +107,7 @@ export const guides = {
         id: "notes", title: "Take notes and organize Wiki pages",
         steps: [
           "Hover over a message and click the plus next to Copy, or double-click the message to write a note. Open the source from Memory notes, or use the note menu to edit or delete it.",
-          "Select Annotate this conversation from the conversation menu to extract notes with a language model. When notes are available, choose Organize this conversation’s Wiki and review the estimate before starting.",
+          "A connected agent can draft notes or a Wiki and save them with your approval. You can also choose Annotate this conversation or Organize this conversation’s Wiki to use Amem’s model. Review the scope and estimate before starting.",
           "Use In Wiki to switch between pages linked to this conversation. Open a page to edit or delete it, or follow a source to the conversation.",
         ],
       },
@@ -95,14 +124,23 @@ export const guides = {
         steps: [
           "Open AI Impressions to see a combined profile and individual impressions with sources. Configure a language model to regenerate them.",
           "Add, adopt, edit, disable, or remove collaboration guidelines. Agents can read active guidelines through MCP, and you can copy them as AGENTS.md.",
-          "Use Export PNG card to preview a profile or guidelines card, then download the PNG or copy the image.",
+          "Select Share and scroll through individual Agent impressions, or switch to collaboration guidelines. Download or copy the current card as a PNG.",
         ],
         action: ["profile", "Open AI Impressions"],
       },
       {
+        id: "model-options", title: "What do models add?",
+        entries: [
+          ["Without a model", "Read conversations, search memories by keyword, write notes, and browse Wiki pages. A connected agent can also read the source, draft notes and a Wiki with its own model, and save them with your approval."],
+          ["Language model · Summarize what matters", "Amem can extract notes from long chats, organize their Wiki, and generate impressions and suggested guidelines. These jobs process the selected history. Hosted providers receive the relevant text and may charge for it."],
+          ["Embedding model · Search by meaning", "Find saved memories that mean the same thing, even when you remember different words."],
+          ["Reranker · Bring relevant results forward", "Optional. When deep recall returns many candidates, reranking can put the more relevant results closer to the top."],
+        ],
+        action: ["models", "Configure models"],
+      },
+      {
         id: "models", title: "Configure models and local storage",
         steps: [
-          "Browse conversations, run keyword searches, read existing Wiki pages, and write notes without a model. A language model extracts notes and generates Wiki pages and impressions. An embedding model enables semantic recall. Reranking is optional.",
           "In Models, enter the API base URL, model name, and any required key. Use Test model to check the draft before saving. Set the embedding dimensions to match the actual model output. Send the dimensions parameter only if the provider accepts it.",
           "Use Find local Ollama models if Ollama is running. Hosted providers receive the text needed for the task. Review the estimate and set a budget before model jobs.",
           "Prompt changes apply to later runs. Use Local storage to move the library to a new empty folder. Historical annotation makes model calls in batches, so try one conversation first.",
@@ -111,10 +149,12 @@ export const guides = {
       {
         id: "mcp", title: "Let another agent take over",
         steps: [
-          "Add a stdio MCP server to your agent with amem as the command and mcp as the argument. Keep Amem running locally and open the same project in the new agent.",
+          "Run the command below to register Amem with detected installs of Codex, Claude Code, Cursor, or Gemini CLI. Reopen your agent, keep Amem running, and open the same project.",
           "Ask the agent to find a specific conversation and verify a decision against its source before continuing. It can also read your active collaboration guidelines.",
+          "When asking the agent to summarize a chat, review its proposed notes and Wiki before approving. It can pin a note to the original turn and create a Wiki with content drafted using its own model.",
+          "For one-click organization in Amem, have the agent show the conversation, source material, and usage estimate before you approve. Hosted models receive the text needed for the task, and processing a long conversation may incur charges. Check generated results against their sources.",
         ],
-        command: "codex mcp add amem -- amem mcp",
+        command: "amem install-mcp all",
         example: "Use Amem to find the last Claude Code conversation for this project. Verify the decisions and completed checks, link the source messages, and continue the next unfinished step.",
       },
     ],

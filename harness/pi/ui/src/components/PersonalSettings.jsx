@@ -4,7 +4,8 @@ import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
 import HelpTip, { keepDialogOpenForHelp } from "./HelpTip.jsx";
 import OptionMenu from "./OptionMenu.jsx";
-import { X } from "../icons.js";
+import SegmentedControl from "./SegmentedControl.jsx";
+import { BookOpen, History, Layers2, Network, Settings2, X } from "../icons.js";
 import AnnotationActions from "./AnnotationActions.jsx";
 import PromptEditor from "./PromptEditor.jsx";
 
@@ -38,11 +39,11 @@ const languageChoices = [
 ];
 
 const tabs = [
-  ["prompts", "Prompts"],
-  ["models", "Models"],
-  ["sources", "Harness directories"],
-  ["storage", "Local storage"],
-  ["history", "Historical annotations"],
+  ["prompts", "Prompts", BookOpen],
+  ["models", "Models", Settings2],
+  ["sources", "Harness directories", Network],
+  ["storage", "Local storage", Layers2],
+  ["history", "Historical annotations", History],
 ];
 
 export default function PersonalSettings({ onClose, onSaved, initialTab = "prompts" }) {
@@ -207,19 +208,21 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             <Dialog.Close className="icon-button" disabled={busy} aria-label={t("Close")} title={t("Close")}><X size={19} /></Dialog.Close>
           </div>
         </header>
+        <div className="personal-settings-layout">
         <div className="personal-tabs" role="tablist" aria-label={t("Personal settings")} onKeyDown={(event) => {
           const index = tabs.findIndex(([value]) => value === tab);
           const next = { Home: 0, End: tabs.length - 1,
-            ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length }[event.key];
+            ArrowRight: (index + 1) % tabs.length, ArrowDown: (index + 1) % tabs.length,
+            ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowUp: (index + tabs.length - 1) % tabs.length }[event.key];
           if (next === undefined) return;
           event.preventDefault();
           const value = tabs[next][0];
           selectTab(value);
           event.currentTarget.querySelectorAll("[role=tab]")[next].focus();
         }}>
-          {tabs.map(([value, label]) => <button key={value} id={id + value} type="button" role="tab"
+          {tabs.map(([value, label, Icon]) => <button key={value} id={id + value} type="button" role="tab"
             aria-selected={tab === value} aria-controls={id + "-panel-" + value} tabIndex={tab === value ? 0 : -1}
-            onClick={() => selectTab(value)}>{t(label)}</button>)}
+            onClick={() => selectTab(value)}><Icon size={16} aria-hidden="true" /><span>{t(label)}</span></button>)}
         </div>
         <div className="personal-settings-body" ref={scroll}>
           {error && <p role="alert" className="error-banner">{error}</p>}
@@ -274,14 +277,22 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                   <label>{t("Model name")}<input value={settings[name].model} onChange={(e) => editModel(name, "model", e.target.value)} /></label>
                   <label>{t("API key")}<input type="password" autoComplete="off" value={settings[name].api_key ?? ""}
                     placeholder={settings[name].configured ? t("Key configured") : ""} onChange={(e) => editModel(name, "api_key", e.target.value)} /></label>
-                  {name === "embedding" && <>
-                    <label>{t("Vector dimensions")}<input type="number" required min={1} max={settings.embedding.max_dimensions}
-                      value={settings.embedding.dimensions} onChange={(e) => editModel(name, "dimensions", e.target.value)} /></label>
-                    <label className="check-label" title={t("Enable when the model API accepts a dimensions parameter.")}>
-                      <input type="checkbox" checked={settings.embedding.request_dimensions}
-                        onChange={(e) => editModel(name, "request_dimensions", e.target.checked)} />{t("Send dimensions to the API")}
+                  {name === "embedding" && <div className="embedding-dimensions">
+                    <label>{t("Expected vector dimensions")}
+                      <input type="number" required min={1} max={settings.embedding.max_dimensions}
+                        value={settings.embedding.dimensions} onChange={(e) => editModel(name, "dimensions", e.target.value)} />
                     </label>
-                  </>}
+                    <div className="embedding-dimension-mode">
+                      <span>{t("Dimensions mode")}</span>
+                      <SegmentedControl label={t("Dimensions mode")}
+                        value={settings.embedding.request_dimensions ? "explicit" : "native"}
+                        items={[{ value: "native", label: t("Model default") }, { value: "explicit", label: t("Request this size") }]}
+                        onChange={(mode) => editModel(name, "request_dimensions", mode === "explicit")} />
+                    </div>
+                    <p>{t(settings.embedding.request_dimensions
+                      ? "Amem requests this size from the API and checks the returned vectors. The model must support custom dimensions."
+                      : "Enter the model’s native vector size. Amem checks this length locally and leaves the dimensions parameter out of the API request.")}</p>
+                  </div>}
                   {modelTests[name] && <p className="personal-model-test-result" data-ok={modelTests[name].ok} role="status">
                     {modelTests[name].message}
                   </p>}
@@ -339,6 +350,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             </form>
             )}
           </div>
+        </div>
         </div>
       </Dialog.Content>
     </Dialog.Portal>

@@ -196,6 +196,41 @@
 }
 .obs-actions button:enabled:hover { background: #22314ce0; border-color: var(--line-strong); color: var(--ink); }
 .obs-actions button svg { color: var(--accent); }
+.obs-organization { position: relative; z-index: 7; }
+.obs-organization > button[aria-disabled="true"] { cursor: default; }
+.obs-organization-tooltip {
+  position: absolute;
+  z-index: 1;
+  inset: calc(100% + 7px) 0 auto auto;
+  width: min(340px, calc(100vw - 38px));
+  padding: 11px 13px;
+  display: grid;
+  gap: 5px;
+  border-radius: 11px;
+  background: #141e30f5;
+  color: var(--body-ink);
+  font-size: 12px;
+  line-height: 1.55;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-3px);
+  transition: opacity 160ms ease, transform 160ms ease, visibility 160ms;
+  pointer-events: none;
+}
+.obs-organization:is(:hover, :has(button:focus-visible)) .obs-organization-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+}
+.obs-organize-ring { transform: rotate(-90deg); }
+.obs-organize-ring circle { fill: none; stroke: currentColor; stroke-width: 2; }
+.obs-organize-ring circle:first-child { opacity: .23; }
+.obs-organize-ring circle:last-child { stroke-linecap: round; transition: stroke-dasharray 220ms ease; }
+.obs-organize-ring[data-indeterminate] { animation: obs-organize-spin 1.2s linear infinite; }
+@keyframes obs-organize-spin { to { transform: rotate(270deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .obs-organize-ring[data-indeterminate] { animation: none; }
+}
 .obs-notices {
   position: absolute;
   z-index: 6;

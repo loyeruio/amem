@@ -13,67 +13,113 @@ function seededRandom(seed) {
 
 const between = (random, low, high) => low + (high - low) * random();
 
-const engravers = [
-  (path, n, width, flow) => {
-    const radius = 25 + n * width;
-    path.moveTo(720 + radius, 18);
-    path.ellipse(720, 18, radius, radius * flow, 0, 0, Math.PI * 2);
-    path.moveTo(-20 + radius, 905);
-    path.ellipse(-20, 905, radius, radius / flow, 0, 0, Math.PI * 2);
-  },
-  (path, n, width, flow) => {
-    path.moveTo(110 + n * width, -20);
-    path.bezierCurveTo(680 - flow * 220, 150, 460 * flow, 490 + n * width, 750, 320 + n * width);
-    path.moveTo(-30, 420 + n * width);
-    path.bezierCurveTo(flow * 255, 430, 312, 690 + n * width, 350 + n * width, 935);
-  },
-  (path, n, width, flow) => {
-    path.moveTo(235 + n * width, -40);
-    path.lineTo(375 + flow * n * width, 110 + n * width);
-    path.lineTo(745, 41 + n * width * 1.22);
-    path.moveTo(-40, 490 + n * width);
-    path.lineTo(130 + n * width, 716 - n * width * .35);
-    path.lineTo(74 + n * width * flow, 935);
-  },
-  (path, n, width, flow) => {
-    path.moveTo(-40, n * width - 90);
-    path.lineTo(760, n * width + 470 * flow);
-    path.moveTo(760, n * width + 550);
-    path.lineTo(-40, n * width + 850 * flow);
-  },
-  (path, n, width, flow) => {
-    const radius = 42 + n * width;
-    const waves = 3 + Math.round(flow * 3);
-    for (let point = 0; point <= 84; point += 1) {
-      const angle = point / 84 * Math.PI * 2;
-      const r = radius * (1 + .14 * Math.sin(waves * angle + n * .22));
-      const x = 674 + Math.cos(angle) * r;
-      const y = 116 + Math.sin(angle) * r;
-      if (point === 0) path.moveTo(x, y);
-      else path.lineTo(x, y);
-    }
-  },
-];
+const TAU = Math.PI * 2;
+const cache = new WeakMap();
 
-function engrave(random, draw, count) {
+function engrave(random) {
   const path = new Path2D();
-  const spacing = between(random, 7, 17);
-  const flow = between(random, .55, 1.5);
-  for (let index = 0; index < count; index += 1) draw(path, index, spacing, flow);
+  const centerX = between(random, .24, .78);
+  const centerY = between(random, .3, .65);
+  const gear = 3 + Math.floor(random() * 6);
+  const lobes = 2 + Math.floor(random() * 5);
+  const phase = between(random, 0, TAU);
+  const tilt = between(random, -.9, .9);
+  const stretch = between(random, .68, 1.1);
+  const ripple = between(random, .12, .37);
+  for (let band = 0; band < 27; band += 1) {
+    const radius = 95 + band * 15.8;
+    for (let step = 0; step <= 216; step += 1) {
+      const angle = step * TAU / 216;
+      // Nested guilloché curves from two coupled rotating radii.
+      const r = radius * (1 + ripple * Math.cos(gear * angle + phase + band * .078));
+      const x = r * Math.cos(angle) + 33 * Math.cos(lobes * angle + band * .13);
+      const y = r * Math.sin(angle) * stretch + 28 * Math.sin(lobes * angle + band * .17);
+      const px = centerX * 720 + x * Math.cos(tilt) - y * Math.sin(tilt);
+      const py = centerY * 900 + x * Math.sin(tilt) + y * Math.cos(tilt);
+      if (step === 0) path.moveTo(px, py);
+      else path.lineTo(px, py);
+    }
+  }
   return path;
 }
 
-export function foilFromSeed(seed) {
+function weave(random) {
+  const path = new Path2D();
+  const phase = between(random, 0, TAU);
+  const frequency = between(random, 1.0, 2.9);
+  const reach = between(random, 125, 250);
+  const slant = between(random, -.64, .75);
+  for (let ribbon = 0; ribbon < 30; ribbon += 1) {
+    for (let step = 0; step <= 135; step += 1) {
+      const t = step / 135;
+      const x = -18 + t * 756;
+      const y = 155 + slant * (x - 360) + ribbon * 19 +
+        Math.sin(t * TAU * frequency + phase + ribbon * .106) * reach;
+      if (step === 0) path.moveTo(x, y);
+      else path.lineTo(x, y);
+    }
+  }
+  return path;
+}
+
+function engravingLayers(finish) {
+  if (cache.has(finish)) return cache.get(finish);
+  const canvas = () => Object.assign(document.createElement("canvas"), { width: 720, height: 900 });
+  const base = canvas();
+  const mask = canvas();
+  const reflection = canvas();
+  const ctx = base.getContext("2d");
+  const cut = mask.getContext("2d");
+  for (const layer of [ctx, cut]) {
+    layer.beginPath();
+    layer.roundRect(21, 21, 678, 858, finish.radius);
+    layer.clip();
+  }
+
+  ctx.lineWidth = .64;
+  ctx.strokeStyle = finish.dark ? "rgba(218,231,255,.10)" : "rgba(42,46,81,.065)";
+  ctx.stroke(finish.grain);
+  ctx.lineWidth = .84;
+  ctx.strokeStyle = `hsl(${finish.secondary} 33% ${finish.dark ? 71 : 35}% / .24)`;
+  ctx.stroke(finish.underlay);
+  ctx.strokeStyle = `hsl(${finish.hue} 44% ${finish.dark ? 76 : 28}% / .34)`;
+  ctx.stroke(finish.engraving);
+  ctx.translate(0, 1.2);
+  ctx.strokeStyle = finish.dark ? "rgba(3,5,10,.58)" : "rgba(255,255,255,.73)";
+  ctx.stroke(finish.engraving);
+  ctx.fillStyle = `hsl(${finish.secondary} 52% ${finish.dark ? 86 : 35}% / .35)`;
+  ctx.fill(finish.flecks);
+  cut.lineWidth = 1.28;
+  cut.strokeStyle = "#fff";
+  cut.stroke(finish.engraving);
+  cut.lineWidth = .84;
+  cut.stroke(finish.underlay);
+  cut.fillStyle = "#fff";
+  cut.fill(finish.flecks);
+
+  const result = { base, mask, reflection, brush: reflection.getContext("2d"), url: null };
+  cache.set(finish, result);
+  return result;
+}
+
+export function foilReflectionMask(finish) {
+  const layers = engravingLayers(finish);
+  if (!layers.url) layers.url = `url("${layers.mask.toDataURL()}")`;
+  return layers.url;
+}
+
+export function foilFromSeed(seed, agent = "") {
   if (!seed) return null;
-  const random = seededRandom(seed);
+  let hash = 2166136261;
+  for (const character of agent) hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
+  const variant = ((Number.parseInt(seed.slice(24), 16) ^ hash) >>> 0).toString(16).padStart(8, "0");
+  const random = seededRandom(seed.slice(0, 24) + variant);
   const hue = between(random, 0, 360);
   const secondary = hue + between(random, 32, 226);
   const dark = random() < .31;
   const saturation = between(random, 28, 63);
-  const primary = Math.floor(random() * engravers.length);
-  const secondaryPattern = (primary + 1 + Math.floor(random() * (engravers.length - 1))) % engravers.length;
-  const engraving = engrave(random, engravers[primary], Math.round(between(random, 17, 29)));
-  const underlay = engrave(random, engravers[secondaryPattern], Math.round(between(random, 10, 18)));
+  const engraving = engrave(random);
+  const underlay = weave(random);
   const grain = new Path2D();
   for (let row = 0; row < 150; row += 1) {
     const y = 34 + row * 5.65;
@@ -89,7 +135,7 @@ export function foilFromSeed(seed) {
     flecks.arc(x, y, size, 0, Math.PI * 2);
   }
   return {
-    seed, dark, hue, secondary, saturation,
+    seed, id: (seed.slice(0, 6) + '·' + variant.slice(0, 6)).toUpperCase(), dark, hue, secondary, saturation,
     base: `hsl(${hue} ${saturation * .6}% ${dark ? 12 : 91}%)`,
     angle: between(random, -180, 180),
     offset: between(random, -108, 108),
@@ -125,31 +171,27 @@ export function paintFoil(ctx, width, height, { pitch, yaw }, finish) {
   sheen.addColorStop(0, "transparent");
   sheen.addColorStop(split - beam * 2.5, "transparent");
   sheen.addColorStop(split - beam, `hsl(${secondary} 58% ${finish.dark ? 55 : 75}% / .47)`);
-  sheen.addColorStop(split, finish.dark ? "rgba(247,247,255,.27)" : "rgba(255,255,250,.89)");
+  sheen.addColorStop(split, finish.dark ? "rgba(247,247,255,.20)" : "rgba(255,255,250,.61)");
   sheen.addColorStop(split + beam, `hsl(${hue} 61% ${finish.dark ? 56 : 76}% / .43)`);
   sheen.addColorStop(split + beam * 2.5, "transparent");
   sheen.addColorStop(1, "transparent");
   ctx.fillStyle = sheen;
   ctx.fillRect(0, 0, width, height);
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(19, 19, width - 38, height - 38, finish.radius);
-  ctx.clip();
-  ctx.lineWidth = .56;
-  ctx.strokeStyle = finish.dark ? "rgba(218,231,255,.10)" : "rgba(42,46,81,.064)";
-  ctx.stroke(finish.grain);
-  ctx.lineWidth = .8;
-  ctx.strokeStyle = `hsl(${secondary} 42% ${finish.dark ? 77 : 36}% / .23)`;
-  ctx.stroke(finish.underlay);
-  ctx.strokeStyle = `hsl(${hue} 46% ${finish.dark ? 84 : 35}% / .27)`;
-  ctx.stroke(finish.engraving);
-  ctx.translate(0, 1.15);
-  ctx.strokeStyle = finish.dark ? "rgba(5,7,13,.35)" : "rgba(255,255,255,.57)";
-  ctx.stroke(finish.engraving);
-  ctx.fillStyle = `hsl(${secondary} 55% ${finish.dark ? 84 : 38}% / .35)`;
-  ctx.fill(finish.flecks);
-  ctx.restore();
+  const { base, mask, reflection, brush } = engravingLayers(finish);
+  ctx.drawImage(base, 0, 0, width, height);
+  const glint = brush.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
+  glint.addColorStop(split - beam * 1.8, "transparent");
+  glint.addColorStop(split - beam * .62, `hsl(${secondary} 62% 82% / .55)`);
+  glint.addColorStop(split, "rgba(255,254,243,.94)");
+  glint.addColorStop(split + beam * .65, `hsl(${hue} 67% 85% / .64)`);
+  glint.addColorStop(split + beam * 1.8, "transparent");
+  brush.globalCompositeOperation = "copy";
+  brush.drawImage(mask, 0, 0);
+  brush.globalCompositeOperation = "source-in";
+  brush.fillStyle = glint;
+  brush.fillRect(0, 0, width, height);
+  ctx.drawImage(reflection, 0, 0, width, height);
 
   const metal = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
   metal.addColorStop(0, `hsl(${secondary} 27% 62%)`);

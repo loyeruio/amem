@@ -1125,10 +1125,48 @@
   display: grid;
   place-items: center;
   gap: 5px;
-  padding: clamp(11px, 2.2vw, 19px);
+  padding: clamp(10px, 2vw, 17px);
   background: #e9e5da;
   border: 1px solid var(--persona-line);
   border-radius: 13px;
+}
+/* Keep a single full-size card in front and show only the edges of the stack. */
+.persona-preview-stage > .persona-deck {
+  width: 100%;
+  gap: 1px;
+  --deck-card-width: min(calc(max(190px, 100dvh - 288px) * .8), 370px);
+  --deck-perspective: clamp(17px, 5vw, 48px);
+  --deck-round: 11px;
+  --deck-rear-paper: color-mix(in srgb, var(--foil-stage, #e9e5da) 62%, var(--persona-muted));
+}
+.persona-preview-stage .persona-deck-stage { padding-block: 5px 8px; }
+.persona-preview-stage .persona-deck-pagination .persona-deck-count {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.persona-preview-stage .persona-deck-back,
+.persona-preview-stage .persona-deck-back::before {
+  inset: 3% 0;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--deck-rear-paper) 83%, white), var(--deck-rear-paper));
+  border-color: rgb(255 255 255 / .24);
+  box-shadow: 0 9px 19px rgb(10 15 25 / .14);
+}
+.persona-preview-stage[data-foil-dark] .persona-deck,
+.persona-preview-stage[data-skin="dark"] .persona-deck {
+  color: #c9d3e3;
+  --deck-rear-paper: color-mix(in srgb, var(--foil-stage, #252630) 60%, #4c5870);
+  --persona-accent: #e2efff;
+}
+.persona-preview-stage .persona-deck-entry[data-motion] {
+  --deck-sweep: clamp(72px, 16vw, 148px);
+  --deck-sweep-angle: 5deg;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .persona-preview-stage .persona-deck-entry[data-motion="enter"] { animation-duration: 310ms; }
+  .persona-preview-stage .persona-deck-entry[data-motion="exit"] { animation-duration: 270ms; }
 }
 .persona-preview-stage[data-skin="dark"] { background: #252630; }
 .persona-preview-stage[data-skin="foil"] { background: radial-gradient(ellipse at 65% 8%, var(--foil-stage, #edeaf3),
@@ -1150,11 +1188,11 @@
 .persona-preview-material { position: absolute; inset: 0; }
 .persona-preview-artwork { position: relative; z-index: 2; }
 .persona-preview-stage[data-skin="foil"] .persona-preview-viewport {
-  width: min(100%, calc(max(205px, 100dvh - 248px) * .8), 376px);
   cursor: grab;
   touch-action: none;
   user-select: none;
 }
+.persona-preview-stage .persona-deck .persona-preview-viewport { width: 100%; }
 .persona-preview-stage[data-skin="foil"] .persona-preview-card {
   transform: rotateX(var(--card-pitch, 0deg)) rotateY(var(--card-yaw, 0deg));
   box-shadow: 0 13px 28px rgb(7 12 21 / .24), 0 1px 4px rgb(7 12 21 / .16);
@@ -1175,6 +1213,9 @@
   background: linear-gradient(var(--foil-sweep-angle, 118deg), transparent 37%, rgba(213, 201, 245, .18) 45%,
     rgba(255, 255, 255, .43) 48%, rgba(255, 254, 250, .83) 50%, rgba(187, 232, 222, .26) 54%, transparent 65%);
   background-size: 270% 100%;
+  mask-image: var(--foil-engraving-mask);
+  mask-size: 100% 100%;
+  mask-repeat: no-repeat;
 }
 .persona-preview-tools {
   display: flex;
@@ -1199,6 +1240,7 @@
   .persona-preview-stage[data-skin="foil"] .persona-preview-viewport:not([data-dragging], [data-pointer-active]) .persona-preview-card::after {
     animation: persona-foil-sweep 8.6s linear infinite;
   }
+  .persona-preview-stage .persona-deck-entry[aria-hidden] .persona-preview-card::after { animation: none !important; }
 }
 @keyframes persona-foil-reveal {
   from { transform: translateY(6px) scale(.976); opacity: .72; }

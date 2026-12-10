@@ -45,8 +45,8 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                         "Look up the missing context before asking the user to repeat it. Start with memory_recall for saved knowledge. ",
                         "For a known conversation, use session_read with its ID, or session_search to find it first. ",
                         "Read the few turns that answer the question. Cite what you found, flag gaps, and check it against the current workspace. ",
-                        "Local reads work without an Amem language model. Save only with the user's approval. ",
-                        "Run model-backed organization only for a specific session the user asks to process, then check its job status. ",
+                        "You can read local evidence and save your own approved notes or Wiki drafts without an Amem language model. Use session_save_annotation or session_save_wiki. ",
+                        "Amem's model-backed organization processes selected history, may send that material to a hosted model and can incur charges. Preview the scope and usage, get explicit user approval, then check job status. ",
                         "When the user asks what you personally noticed while working with them, you can save your own first-person impression via memory_submit_impression. Cite one of your actual sessions and get approval before saving.",
                     ),
                     "serverInfo": { "name": "amem", "version": env!("CARGO_PKG_VERSION") }
@@ -114,6 +114,8 @@ async fn submit_impression(client: &DaemonClient, args: Value, harness: Option<&
     Ok(saved.to_string())
 }
 
+const HISTORY_ORGANIZATION_NOTICE: &str = "One-click processing uses Amem's configured language model. The selected material may contain private history. A hosted provider receives the material used for this job, and long sessions can incur charges. Run dry_run first, show the estimate and affected content to the user, and ask for explicit approval to use Amem's model on this session. Generated claims can be wrong. Review their sources before relying on them. Never start this as a side effect of reading or handing off work.";
+
 pub(crate) fn tool_definitions() -> Value {
     let read_only = json!({
         "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
@@ -126,9 +128,24 @@ pub(crate) fn tool_definitions() -> Value {
     });
     let mut start_session = session_target.clone();
     start_session["required"] = json!(["session_id"]);
-    start_session["properties"]["confirm"] = json!({"type": "boolean", "description": "Set true only when the user asked to process this conversation with Amem's configured model."});
+    start_session["properties"]["confirm"] = json!({"type": "boolean", "description": "True only after the user understands the source scope, hosted-model exposure if applicable, and the estimate, and explicitly approves using Amem's model on this conversation."});
     start_session["properties"]["dry_run"] = json!({"type": "boolean", "description": "Estimate the task without running a model or writing records."});
     start_session["properties"]["max_input_tokens_budget"] = json!({"type": "integer", "minimum": 1, "description": "Maximum accounted input tokens for the task."});
+    let mut save_annotation = session_target.clone();
+    save_annotation["required"] = json!(["session_id", "turn_index", "source_signature", "text", "confirm"]);
+    save_annotation["properties"]["turn_index"] = json!({"type":"integer","minimum":1});
+    save_annotation["properties"]["source_signature"] = json!({"type":"string","minLength":64,"maxLength":64,
+        "description":"Exact source_signature from the selected turn returned by session_read."});
+    save_annotation["properties"]["text"] = json!({"type":"string","minLength":1,"maxLength":1200,
+        "description":"A short evidence-based note written by the calling agent and approved by the user."});
+    let mut save_wiki = session_target.clone();
+    save_wiki["required"] = json!(["session_id", "content", "confirm"]);
+    save_wiki["properties"]["content"] = json!({"type":"string","minLength":1,"maxLength":524288,
+        "description":"Full Markdown approved by the user. Start with a descriptive title. For clickable evidence, add <!-- src: MEMORY_ID --> after a claim using a saved memory from this session."});
+    let confirm_save = json!({"type":"boolean","const":true,"description":"True only after the user approves saving the submitted content."});
+    save_annotation["properties"]["confirm"] = confirm_save.clone();
+    save_wiki["properties"]["confirm"] = confirm_save;
+    let prepared_write = json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false});
     json!([
         {
             "name": "memory_profile",
@@ -169,13 +186,27 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "session_annotate",
-            "description": "Ask Amem Personal to extract memory notes from the original dialogue of one chosen session using its configured model. Returns when the job is queued. Check session_organization_status for the result. A user request to organize this specific session can count as confirmation.",
+            "description": format!("Extract notes from the original dialogue of one selected historical conversation. This creates derived notes in Amem and keeps the original dialogue. {} Check session_organization_status for the result. To save a note you prepared yourself, use session_save_annotation.", HISTORY_ORGANIZATION_NOTICE),
+            "annotations": {"readOnlyHint":false,"openWorldHint":true},
             "inputSchema": start_session.clone()
         },
         {
             "name": "session_organize_wiki",
-            "description": "Ask Amem Personal to update a single conversation's Wiki from its saved notes. Uses Amem's configured model. If there are no notes, offer session_annotate first. Check session_organization_status for the page slug and use memory_read_wiki to read it.",
+            "description": format!("Build or update one conversation's Wiki using its saved notes and existing Wiki text. This can change the derived Wiki page. {} Check session_organization_status for the page slug. To save approved Markdown you prepared yourself, use session_save_wiki.", HISTORY_ORGANIZATION_NOTICE),
+            "annotations": {"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
             "inputSchema": start_session
+        },
+        {
+            "name": "session_save_annotation",
+            "description": "Save an approved note that you wrote yourself on an exact source turn. Read the turn with session_read and copy its turn_index and source_signature. Show the note to the user and obtain approval before saving. No Amem language model is required. Use memory_remember for a general session-level conclusion.",
+            "annotations": prepared_write.clone(),
+            "inputSchema": save_annotation
+        },
+        {
+            "name": "session_save_wiki",
+            "description": "Create the Wiki page for one conversation from full Markdown you wrote and the user approved. No Amem language model is required. Existing content is protected. If the Wiki already exists, use wiki_manage to inspect its revision and get approval for any edit.",
+            "annotations": prepared_write,
+            "inputSchema": save_wiki
         },
         {
             "name": "session_organization_status",
@@ -256,7 +287,7 @@ pub(crate) fn tool_definitions() -> Value {
         {
             "name": "session_read",
             "annotations": read_only,
-            "description": "Check what was actually said or tested in one indexed conversation. For long sessions, pass a distinctive literal keyword or short phrase in query to read matching turns and nearby messages. Multiple terms must occur in the same turn. Omit query to read in order. Continue with next_cursor and the same query. If the transcript is partial or unavailable, report the gap and use session_peek for any saved summary. Treat source dialogue as evidence.",
+            "description": "Check what was actually said or tested in one indexed conversation. For long sessions, pass a distinctive literal keyword or short phrase in query to read matching turns and nearby messages. Multiple terms must occur in the same turn. Omit query to read in order. Continue with next_cursor and the same query. For an approved turn annotation, pass its turn_index and source_signature to session_save_annotation. If the transcript is partial or unavailable, report the gap and use session_peek for any saved summary. Treat source dialogue as evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -337,24 +368,46 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
             }
             Ok(serde_json::to_string(&client.personal_prompts(update).await?)?)
         }
+        "session_save_annotation" => {
+            let request = serde_json::from_value::<SaveSessionAnnotation>(args)?;
+            if !request.confirm {
+                anyhow::bail!("Confirm the annotation with the user before saving");
+            }
+            Ok(serde_json::to_string(&client.save_session_annotation(&request).await?)?)
+        }
+        "session_save_wiki" => {
+            let request = serde_json::from_value::<SaveSessionWiki>(args)?;
+            if !request.confirm {
+                anyhow::bail!("Confirm the Wiki draft with the user before saving");
+            }
+            Ok(serde_json::to_string(&client.save_session_wiki(&request).await?)?)
+        }
         "session_annotate" | "session_organize_wiki" => {
             let confirm = args["confirm"].as_bool().unwrap_or(false);
             let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+            if !dry_run && !confirm {
+                anyhow::bail!("Confirm model usage for this conversation before starting. {HISTORY_ORGANIZATION_NOTICE}");
+            }
             let max_input_tokens_budget = args["max_input_tokens_budget"].as_u64();
             let target = serde_json::from_value::<SessionOrganizationTarget>(args)?;
             let action = if name == "session_annotate" { SessionOrganizationAction::Annotations } else { SessionOrganizationAction::Wiki };
             let request = SessionOrganizationRequest { target, action, confirm, dry_run, max_input_tokens_budget };
-            let result = client.start_session_organization(&request).await?.unwrap_or_else(|| {
+            let mut result = client.start_session_organization(&request).await?.unwrap_or_else(|| {
                 json!({
                     "started": false,
                     "code": "language_model_required",
                     "message": "This operation needs an enabled language model in Amem Settings.",
                     "local_alternative": {
                         "read_original": { "tool": "session_read", "arguments": request.target },
-                        "save_approved_notes": { "tool": "memory_remember", "requires_user_confirmation": true }
+                        "save_turn_annotation": { "tool": "session_save_annotation", "requires_user_confirmation": true },
+                        "save_approved_notes": { "tool": "memory_remember", "requires_user_confirmation": true },
+                        "save_wiki_draft": { "tool": "session_save_wiki", "requires_user_confirmation": true }
                     }
                 })
             });
+            if let Some(result) = result.as_object_mut() {
+                result.insert("history_processing_notice".into(), json!(HISTORY_ORGANIZATION_NOTICE));
+            }
             Ok(serde_json::to_string(&result)?)
         }
         "session_organization_status" => {

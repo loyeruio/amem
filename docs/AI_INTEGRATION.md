@@ -14,7 +14,9 @@ MCP 与 HTTP 可以和旁路采集同时使用。比如 Codex 的日志进入采
 
 ## 方式一 · MCP
 
-本机运行 AMEM Daemon。在支持 JSON `mcpServers` 配置的宿主中，添加一个 stdio 服务。`command` 填本机可执行文件的绝对路径。以下是通用配置，具体放置位置按宿主说明。
+本机运行 AMEM Daemon。新版可用 `amem install-mcp all` 注册已检测到的 Codex、Claude Code、Cursor 和 Gemini CLI，也可以把 `all` 换成目标名称。加 `--dry-run` 可预览。若 Amem 用自定义端口或资料库启动，用 `--port` 和 `--data-dir` 指向同一个实例。
+
+在支持 JSON `mcpServers` 配置的宿主中，添加一个 stdio 服务。`command` 填本机可执行文件的绝对路径。以下是通用配置，具体放置位置按宿主说明。
 
 ```json
 {
@@ -30,6 +32,9 @@ MCP 与 HTTP 可以和旁路采集同时使用。比如 Codex 的日志进入采
 | 工具 | 建议用法 |
 | --- | --- |
 | `memory_recall` | 直接传用户的任务文本作为 `query`。有项目或会话 ID 时一并传入。返回当前相关记忆、来源会话和 Wiki 指针。命中的个人偏好带 `user_preference` 召回原因。 |
+| `session_save_annotation` | 用 `session_read` 读原文，取目标的 `turn_index` 和 `source_signature`。Agent 提炼后先让用户看批注，经确认再保存。Amem 无需配置语言模型。 |
+| `session_save_wiki` | 将用户确认的 Markdown 保存为指定会话的 Wiki。已有页面可用 `wiki_manage` 检查并编辑。正文中的 `<!-- src: MEMORY_ID -->` 可引用同一会话的已保存记忆。 |
+| `session_annotate` / `session_organize_wiki` | 由 Amem 的模型提炼一场会话或整理它的 Wiki。先用 `dry_run` 看估算，再向用户说明所选历史、云端发送和用量费用，得到同意后启动。 |
 | `memory_read_wiki` | 用召回结果的 `slug` 阅读相关页，可传 `section` 只打开需要的章节。 |
 | `session_peek` | 输入来源 `session_id` 查看会话摘要。输入 `list` 时可加 `workspace_path` 查看该项目的会话。 |
 | `memory_remember` | 按用户要求写入事实。用户明确设定全局默认时，用 `preference_topic` 选择 `writing`、`review`、`diagnosis` 或 `collaboration`，并提供 `content`。同类新设定保留原值的历史链。项目事实可继续提供 `scope: "project"`、`workspace_path`、`keywords` 和 `session_id`。 |

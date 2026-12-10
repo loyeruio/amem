@@ -49,11 +49,14 @@ npm includes the Windows x64 and Linux x64 binaries. Installs and updates downlo
 
 **2. Add Amem to your client**
 
+With a build that provides the installer, run `amem install-mcp all` to register detected clients, or run one of the commands below. Add `--dry-run` to preview.
+
 | Client | Setup |
 | --- | --- |
-| Claude Code | `claude mcp add --scope user --transport stdio amem -- amem mcp` |
-| Codex | `codex mcp add amem -- amem mcp` |
-| Cursor | Add `"amem": {"command": "amem", "args": ["mcp"]}` under `mcpServers` in `~/.cursor/mcp.json`. |
+| Claude Code | `amem install-mcp claude-code` |
+| Codex | `amem install-mcp codex` |
+| Cursor | `amem install-mcp cursor` |
+| Gemini CLI | `amem install-mcp gemini-cli` |
 
 **3. Open the workspace** at [127.0.0.1:47319](http://127.0.0.1:47319/). Start with a conversation or a saved memory.
 

@@ -8,7 +8,7 @@ use ulid::Ulid;
 
 const MAX_SECTION_BYTES: usize = 20_000;
 const MAX_EVIDENCE_TURNS: usize = 160;
-const COPY_REVISION: u32 = 4;
+const COPY_REVISION: u32 = 8;
 const SECTIONS: &[&str] = &["notes", "portrait", "roundtable", "guidelines"];
 pub(super) const FINAL_SECTIONS: &[&str] = &["portrait", "roundtable", "guidelines"];
 
@@ -260,7 +260,7 @@ mod tests {
         assert!(workspace.synthesis().is_none());
         let too_long = json!({"cards":[{
             "agent":"codex","angle":"partner","role_badge":"Teammate","evidence_session_id":"test",
-            "card_comment":"This line exceeds the character cap. ".repeat(4)
+            "card_comment":"This line exceeds the character cap. ".repeat(8)
         }]});
         assert!(write(&mut workspace, "roundtable", too_long).unwrap_err().to_string().contains("complete"));
         let third_person = json!({"cards":[{

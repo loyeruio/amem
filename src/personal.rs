@@ -49,6 +49,7 @@ pub(crate) struct Runtime {
     pending: Arc<Mutex<Option<Change>>>,
     edit: Arc<tokio::sync::Mutex<()>>,
     cfg: AppConfig,
+    explicit_config_path: Option<PathBuf>,
 }
 
 enum Change {
@@ -118,6 +119,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()
                 pending: Arc::new(Mutex::new(None)),
                 edit: Arc::new(tokio::sync::Mutex::new(())),
                 cfg: cfg.clone(),
+                explicit_config_path: config_path.clone(),
             };
             let pending = runtime.pending.clone();
             executor.block_on(server::run_local(cfg, link, Some(runtime)))?;
@@ -445,6 +447,7 @@ async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
     let prompts = runtime.prompts.read();
     let context = runtime.personal_context.read().expect("personal context").clone();
     let cfg = runtime.cfg;
+    let install_command = crate::cli::mcp_install::guide_command(runtime.explicit_config_path.as_deref(), cfg.daemon.port);
     let (hub, machine) = edge::binding_summary().unzip();
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -462,6 +465,7 @@ async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
         headers,
         Json(json!({
             "data_dir":config::data_dir(), "hub":hub, "machine_id":machine, "sources":cfg.collector.sources,
+            "mcp_install_command": install_command,
             "prompts":prompts, "prompt_defaults":PromptInstructions::defaults(prompts.language), "prompt_limit":MAX_PROMPT_CHARS,
             "personal_context":context, "personal_context_limit":MAX_PERSONAL_CONTEXT_CHARS,
             "llm":model!(llm), "embedding":embedding, "reranker":model!(reranker)

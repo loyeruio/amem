@@ -9,7 +9,7 @@ function DeckArrow({ previous }) {
   </svg>;
 }
 
-export default function ProfileCardDeck({ label, compact = false, wheel = false, children }) {
+export default function ProfileCardDeck({ label, compact = false, wheel = false, onSelect, children }) {
   const { t } = useT();
   const cards = Children.toArray(children);
   const [current, setCurrent] = useState(null);
@@ -25,7 +25,9 @@ export default function ProfileCardDeck({ label, compact = false, wheel = false,
 
   function move(direction, offset = 0) {
     const next = cards[index + direction];
-    if (next && next !== card) setCurrent({ key: next.key, direction: Math.sign(direction), outgoingKey: card.key, offset });
+    if (!next || next === card) return;
+    setCurrent({ key: next.key, direction: Math.sign(direction), outgoingKey: card.key, offset });
+    onSelect?.(next.props["data-deck-id"]);
   }
 
   useEffect(() => {

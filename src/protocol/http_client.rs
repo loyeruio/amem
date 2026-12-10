@@ -92,6 +92,18 @@ impl DaemonClient {
         parse_json(resp).await
     }
 
+    pub(crate) async fn save_session_annotation(&self, request: &SaveSessionAnnotation) -> Result<serde_json::Value> {
+        let response = self.http.post(format!("{}{}", self.base_url, SESSION_SAVE_ANNOTATION_PATH))
+            .bearer_auth(&self.token).json(request).send().await?;
+        parse_json(response).await
+    }
+
+    pub(crate) async fn save_session_wiki(&self, request: &SaveSessionWiki) -> Result<serde_json::Value> {
+        let response = self.http.post(format!("{}{}", self.base_url, SESSION_SAVE_WIKI_PATH))
+            .bearer_auth(&self.token).json(request).send().await?;
+        parse_json(response).await
+    }
+
     pub(crate) async fn manage_content(&self, wiki: bool, id: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
         let kind = if wiki { "wiki" } else { "memories" };
         let mut url = reqwest::Url::parse(&format!("{}/v1/{kind}", self.base_url))?;

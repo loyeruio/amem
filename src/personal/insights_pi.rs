@@ -196,7 +196,10 @@ impl Research {
                             }
                             json!({"id":call.id,"text":text})
                         }
-                        Err(error) => json!({"id":call.id,"error":error.to_string()}),
+                        Err(error) => {
+                            tracing::debug!(section = *target, tool = %call.name, %error, "Profile draft tool rejected an action");
+                            json!({"id":call.id,"error":error.to_string()})
+                        }
                     };
                     send(&mut stdin, &response).await?;
                     if workspace.has_section(target) { return Ok(result); }

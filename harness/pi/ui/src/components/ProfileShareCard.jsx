@@ -1,26 +1,27 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { Check, Copy, X } from "../icons.js";
+import { Check, Copy, History, X } from "../icons.js";
 import { DownloadSimpleIcon } from "@phosphor-icons/react/dist/csr/DownloadSimple";
 import { ShuffleIcon } from "@phosphor-icons/react/dist/csr/Shuffle";
 import { useT } from "../i18n/index.js";
 import { daemonRequest } from "../api.js";
 import OptionMenu from "./OptionMenu.jsx";
+import ProfileCardDeck from "./ProfileCardDeck.jsx";
+import { harnessBrand } from "./harnessBrands.js";
 import ShareCardPreview, { FRONT_POSE } from "./ShareCardPreview.jsx";
-import { drawShareArtwork, drawShareCard, loadShareCardImages } from "./profileShareCanvas.js";
+import { drawShareArtwork, drawShareCard, loadShareCardImages, SHARE_HEIGHT, SHARE_SCALE, SHARE_WIDTH } from "./profileShareCanvas.js";
 import { foilFromSeed } from "./profileShareFoil.js";
 
 const FOIL_PATH = "/v1/personal/share-foil";
 
-function pngBlob(artwork, theme, pose, finish) {
+function pngBlob(theme, mode, data, pose, finish) {
   return new Promise((resolve, reject) => {
-    if (!artwork) {
-      reject(new Error("Preview is unavailable"));
-      return;
-    }
-    const canvas = document.createElement("canvas");
-    canvas.width = artwork.width;
-    canvas.height = artwork.height;
+    const createCanvas = () => Object.assign(document.createElement("canvas"), {
+      width: SHARE_WIDTH * SHARE_SCALE, height: SHARE_HEIGHT * SHARE_SCALE,
+    });
+    const artwork = createCanvas();
+    drawShareArtwork(artwork, theme, mode, data, finish);
+    const canvas = createCanvas();
     drawShareCard(canvas, theme, artwork, pose, finish);
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
@@ -31,24 +32,32 @@ function pngBlob(artwork, theme, pose, finish) {
 
 export default function ProfileShareCard({ data, initialMode, onClose, triggerRef }) {
   const { t, language } = useT();
-  const [canvas, setCanvas] = useState(null);
   const [selection, setSelection] = useState(null);
   const [supply, setSupply] = useState(null);
   const [drawError, setDrawError] = useState(false);
   const [drawing, setDrawing] = useState(false);
   const drawInFlight = useRef(false);
   const supplyRevision = useRef(0);
-  const [foilPose, setFoilPose] = useState(FRONT_POSE);
+  const [poses, setPoses] = useState({});
+  const [reviewKey, setReviewKey] = useState(null);
   const [images, setImages] = useState(null);
   const [mode, setMode] = useState(initialMode);
   const [feedback, setFeedback] = useState("");
   const [copied, setCopied] = useState(false);
-  const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const skin = selection ?? supply?.cards.at(-1) ?? "light";
   const seed = /^(?:[0-9a-f]{32})$/.test(skin) ? skin : null;
   const theme = seed ? "foil" : skin;
-  const finish = useMemo(() => foilFromSeed(seed), [seed]);
+  const artwork = useMemo(() => {
+    const card = (review) => {
+      const key = review?.agent ?? (mode === "guidelines" ? "guidelines" : "empty");
+      return { key, finish: foilFromSeed(seed, key), data: { ...data, review, images, language, t } };
+    };
+    return mode === "impressions" && data.reviews.length ? data.reviews.map(card) : [card(null)];
+  }, [data, images, language, mode, seed, t]);
+  const active = artwork.find(({ key }) => key === reviewKey) ?? artwork[0];
+  const pose = poses[active.key] ?? FRONT_POSE;
+  const ready = Boolean(images && (mode === "guidelines" || active.data.review));
   const cards = supply?.cards ?? [];
   const selectableCards = seed && !cards.includes(seed) ? [...cards, seed] : cards;
 
@@ -94,17 +103,6 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
     return () => { current = false; };
   }, [data]);
 
-  useLayoutEffect(() => {
-    if (!canvas || !images) return;
-    try {
-      drawShareArtwork(canvas, theme, mode, { ...data, images, language, t }, finish);
-      setReady(true);
-    } catch {
-      setReady(false);
-      setFeedback(t("Could not render the share card."));
-    }
-  }, [canvas, theme, mode, data, images, language, t, finish]);
-
   const updateOption = (setter, next) => {
     setFeedback("");
     setCopied(false);
@@ -113,7 +111,7 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
 
   const chooseSkin = (next) => {
     updateOption(setSelection, next);
-    setFoilPose(FRONT_POSE);
+    setPoses({});
   };
 
   const drawAgain = async () => {
@@ -139,15 +137,23 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
     : supply ? t("Draw a foil card · {0} left today", [supply.remaining]) : t("Draw a foil card");
 
 
+  const setPose = (key, next) => setPoses((previous) => ({ ...previous, [key]: next }));
+
+  const chooseMode = (next) => {
+    updateOption(setMode, next);
+    setReviewKey(null);
+  };
+
   const download = async () => {
     setBusy(true);
     setFeedback("");
     try {
-      const blob = await pngBlob(canvas, theme, foilPose, finish);
+      const blob = await pngBlob(theme, mode, active.data, pose, active.finish);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = "amem-" + (mode === "impressions" ? "persona" : "guidelines") + "-" + theme + (seed ? "-" + seed : "") + ".png";
+      const slug = active.key.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+      link.download = `amem-${slug}-${theme}${seed ? "-" + seed.slice(0, 8) : ""}.png`;
       document.body.append(link);
       link.click();
       link.remove();
@@ -165,7 +171,7 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
     setCopied(false);
     try {
       if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") throw new Error("PNG clipboard unavailable");
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob(canvas, theme, foilPose, finish) })]);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob(theme, mode, active.data, pose, active.finish) })]);
       setCopied(true);
       setFeedback(t("Image copied"));
     } catch {
@@ -173,6 +179,16 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
     } finally {
       setBusy(false);
     }
+  };
+
+  const renderPreview = ({ key, finish, data: cardData }) => {
+    const review = cardData.review;
+    const name = review && harnessBrand(review.agent).label;
+    const description = name ? [
+      t("In {0}’s eyes", [name]), review.quote, review.archetype?.code, review.archetype?.title,
+    ].filter(Boolean).join(" · ") : t(mode === "guidelines" ? "My AI collaboration guardrails" : "No shareable Agent impressions yet");
+    return <ShareCardPreview key={key} data-deck-id={key} data-deck-label={name} theme={theme} finish={finish} mode={mode}
+      data={cardData} pose={poses[key] ?? FRONT_POSE} onPoseChange={(next) => setPose(key, next)} label={description} />;
   };
 
   return (
@@ -183,7 +199,7 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
           onCloseAutoFocus={(event) => { event.preventDefault(); triggerRef.current?.focus(); }}>
           <header className="persona-share-top">
             <div>
-              <Dialog.Title>{t("Export PNG card")}</Dialog.Title>
+              <Dialog.Title>{t("Share cards")}</Dialog.Title>
               <Dialog.Description>{t("Portrait PNG · 4:5 · 1440 × 1800")}</Dialog.Description>
             </div>
             <Dialog.Close asChild>
@@ -191,15 +207,27 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
             </Dialog.Close>
           </header>
           <div className="persona-share-body">
-            <ShareCardPreview key={seed ?? "print"} theme={theme} finish={finish} canvasRef={setCanvas} pose={foilPose} onPoseChange={setFoilPose}
-              label={t(mode === "impressions" ? "AI eyes on me" : "My AI collaboration guardrails")} />
+            <div className="persona-preview-stage" data-skin={theme} data-foil-dark={active.finish?.dark || undefined}
+              style={active.finish ? { "--foil-stage": active.finish.base } : undefined}>
+              {mode === "impressions" ? <ProfileCardDeck wheel label={t("Agent impressions")}
+                onSelect={(key) => updateOption(setReviewKey, key)}>
+                {artwork.map(renderPreview)}
+              </ProfileCardDeck> : renderPreview(active)}
+              {theme === "foil" && <div className="persona-preview-tools">
+                <span>{t(artwork.length > 1 ? "Scroll to flip · drag to tilt" : "Drag to tilt · arrow keys also work")}</span>
+                <button type="button" className="persona-icon-button" title={t("Reset angle")} aria-label={t("Reset angle")}
+                  disabled={!pose.pitch && !pose.yaw} onClick={() => setPose(active.key, FRONT_POSE)}>
+                  <History size={16} aria-hidden="true" />
+                </button>
+              </div>}
+            </div>
             <div className="persona-share-toolbar">
               <div className="persona-share-selects">
                 <OptionMenu menuClassName="persona-share-menu" label={t("Card content")} value={mode}
                   options={[
                     { value: "impressions", label: t("AI eyes on me") },
                     { value: "guidelines", label: t("My AI collaboration guardrails") },
-                  ]} onChange={(next) => updateOption(setMode, next)} />
+                  ]} onChange={chooseMode} />
                 <OptionMenu menuClassName="persona-share-menu" label={t("Card theme")} value={skin}
                   options={[
                     ...selectableCards.map((id) => ({ value: id, label: t("Foil · {0}", [id.slice(0, 8).toUpperCase()]) })),
