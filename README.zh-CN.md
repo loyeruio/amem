@@ -1,6 +1,11 @@
 <p align="center"><a href="https://github.com/loyeruio/amem/blob/main/README.md">English</a> | <strong>简体中文</strong></p>
 
-<p align="center"><img src="./harness/pi/ui/src/assets/amem-mark.svg" width="64" height="64" alt="Amem 标志"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./harness/pi/ui/src/assets/amem-mark.svg">
+    <img src="./harness/pi/ui/src/assets/amem-mark-light.svg" width="64" height="64" alt="Amem 标志">
+  </picture>
+</p>
 <h1 align="center">Amem</h1>
 <p align="center">在 Claude Code 聊过的事，换到 Codex、Cursor 或 Cline 还能接着做。Amem 通过 MCP 让这些工具共用一份本地记忆。</p>
 
@@ -12,7 +17,7 @@
 </p>
 
 <p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem 的全量 3D 记忆星图，右侧显示命中的会话原文"></p>
-<p align="center"><em>全量 3D 记忆星图，右侧是搜索结果和对应的会话原文。截图使用演示数据。</em></p>
+<p align="center"><em>暗色模式下的全量 3D 记忆星图，右侧可查看搜索结果和对应的会话原文。截图使用演示数据。</em></p>
 
 ## 能做什么
 

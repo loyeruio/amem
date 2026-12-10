@@ -1,6 +1,11 @@
 <p align="center"><strong>English</strong> | <a href="https://github.com/loyeruio/amem/blob/main/README.zh-CN.md">简体中文</a></p>
 
-<p align="center"><img src="./harness/pi/ui/src/assets/amem-mark.svg" width="64" height="64" alt="Amem logo"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./harness/pi/ui/src/assets/amem-mark.svg">
+    <img src="./harness/pi/ui/src/assets/amem-mark-light.svg" width="64" height="64" alt="Amem logo">
+  </picture>
+</p>
 <h1 align="center">Amem</h1>
 <p align="center">Pick up in Codex, Cursor, or Cline where you left off in Claude Code. Amem gives them one local memory layer over MCP.</p>
 
@@ -12,7 +17,7 @@
 </p>
 
 <p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem 3D memory map in Full graph mode with an original conversation on the right"></p>
-<p align="center"><em>The full 3D memory graph, with a search result and its original conversation. Screenshot uses demo data.</em></p>
+<p align="center"><em>The full 3D memory graph in dark mode, with a search result and its original conversation. Screenshot uses demo data.</em></p>
 
 ## What you get
 

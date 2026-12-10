@@ -3,8 +3,11 @@ import { memo, useState } from "react";
 import { AudioLines, Check, Copy } from "../icons.js";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { PaperclipIcon } from "@phosphor-icons/react/dist/csr/Paperclip";
+import remarkTranscriptAttachments from "./remarkTranscriptAttachments.js";
 
 const plugins = [remarkGfm];
+const transcriptPlugins = [remarkTranscriptAttachments, remarkGfm];
 
 export function CopyButton({ text, label }) {
   useT();
@@ -39,7 +42,14 @@ const markdownComponents = {
   table({ children }) { return <div className="table-scroll"><table>{children}</table></div>; },
 };
 
-export function ConversationText({ text, verbatim = false, wikiSources, onWikiSource }) {
+const transcriptComponents = {
+  ...markdownComponents,
+  "amem-attachment"({ title, children }) {
+    return <span className="transcript-attachment" title={title}><PaperclipIcon size={14} aria-hidden="true" /><span>{children}</span></span>;
+  },
+};
+
+export function ConversationText({ text, verbatim = false, wikiSources, onWikiSource, attachments = false }) {
   const { t } = useT();
   if (verbatim) return <div className="excerpt-text">{text}</div>;
   const components = wikiSources ? {
@@ -53,8 +63,8 @@ export function ConversationText({ text, verbatim = false, wikiSources, onWikiSo
         aria-label={t("Open source {0}", [number])} title={source.title || t("View conversation")}
         onClick={() => onWikiSource(number)}>{children}</button>;
     },
-  } : markdownComponents;
-  return <div className="message-body"><Markdown remarkPlugins={plugins} skipHtml={!!wikiSources} components={components}>{text}</Markdown></div>;
+  } : attachments ? transcriptComponents : markdownComponents;
+  return <div className="message-body"><Markdown remarkPlugins={attachments ? transcriptPlugins : plugins} skipHtml={!!wikiSources} components={components}>{text}</Markdown></div>;
 }
 
 export const ChatMessage = memo(function ChatMessage({ role, text, assistant = "AMEM", streaming = false, pendingLabel = tr("正在处理…"), failed = false, sources, onCite }) {

@@ -1,44 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="glass" x2="95%" y2="100%">
-      <stop stop-color="#f9fdff" stop-opacity=".92"/>
-      <stop offset=".47" stop-color="#eaf4ff" stop-opacity=".72"/>
-      <stop offset="1" stop-color="#c8dafa" stop-opacity=".81"/>
+    <linearGradient id="amem-bg-indigo" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#283552" />
+      <stop offset="52%" stop-color="#172038" />
+      <stop offset="100%" stop-color="#0E1426" />
     </linearGradient>
-    <linearGradient id="glass-rim" x2="95%" y2="100%">
-      <stop stop-color="#fff" stop-opacity=".96"/>
-      <stop offset=".51" stop-color="#deeaf8" stop-opacity=".85"/>
-      <stop offset="1" stop-color="#819cc9" stop-opacity=".65"/>
-    </linearGradient>
-    <clipPath id="star">
-      <path d="M21.179 3.191 24.982 14.113 36.398 15.962 27.186 22.953 28.956 34.382 19.459 27.781 9.137 32.996 12.48 21.925 4.331 13.719 15.893 13.478Z"/>
-    </clipPath>
-    <radialGradient id="recall" cx="20" cy="20.15" r="12" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#f7fcff" stop-opacity=".34"/>
-      <stop offset=".42" stop-color="#f7fcff" stop-opacity=".12"/>
-      <stop offset="1" stop-color="#f7fcff" stop-opacity="0"/>
+    <radialGradient id="amem-glow" cx="50%" cy="46%" r="50%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0" />
     </radialGradient>
+    <linearGradient id="amem-bd" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2E8F0" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
+    </linearGradient>
   </defs>
-  <rect x=".7" y=".7" width="38.6" height="38.6" rx="10" fill="url(#glass)" stroke="url(#glass-rim)" stroke-width="1"/>
-  <path d="M2.2 12.2V10.5a8.3 8.3 0 0 1 8.3-8.3h12.8" fill="none" stroke="#fff" stroke-opacity=".72" stroke-width=".8" stroke-linecap="round"/>
-  <g clip-path="url(#star)">
-    <path d="M0 0h40v40H0z" fill="#aebcea"/>
-    <path fill="#77addd" d="M20 20.15 17.138 -3.679 26.555 -2.938Z"/>
-    <path fill="#659ecc" d="M20 20.15 26.474 -2.96 34.891 1.328Z"/>
-    <path fill="#558fbe" d="M20 20.15 34.825 1.276 40.96 8.46Z"/>
-    <path fill="#53a3b2" d="M20 20.15 40.919 8.387 43.839 17.371Z"/>
-    <path fill="#60ada1" d="M20 20.15 43.829 17.288 43.088 26.705Z"/>
-    <path fill="#78ae94" d="M20 20.15 43.11 26.624 38.822 35.041Z"/>
-    <path fill="#99b274" d="M20 20.15 38.874 34.975 31.69 41.11Z"/>
-    <path fill="#c6ab86" d="M20 20.15 31.763 41.069 22.779 43.989Z"/>
-    <path fill="#d8948b" d="M20 20.15 22.862 43.979 13.445 43.238Z"/>
-    <path fill="#cc729a" d="M20 20.15 13.526 43.26 5.109 38.972Z"/>
-    <path fill="#bb75b5" d="M20 20.15 5.175 39.024 -0.96 31.84Z"/>
-    <path fill="#a47bc4" d="M20 20.15 -0.919 31.913 -3.839 22.929Z"/>
-    <path fill="#867ece" d="M20 20.15 -3.829 23.012 -3.088 13.595Z"/>
-    <path fill="#7c88cd" d="M20 20.15 -3.11 13.676 1.178 5.259Z"/>
-    <path fill="#7897d3" d="M20 20.15 1.126 5.325 8.31 -0.81Z"/>
-    <path fill="#78a6d7" d="M20 20.15 8.237 -0.769 17.221 -3.689Z"/>
-    <path d="M0 0h40v40H0z" fill="url(#recall)"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#amem-bg-indigo)" stroke="url(#amem-bd)" stroke-width="1.5" />
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#amem-glow)" />
+  <g transform="rotate(-38 64 64)">
+    <path d="M 28.8 66.4 A 39.0 26.5 0 1 1 98.4 74.7 A 36.2 22.8 0 1 0 28.8 66.4 Z" fill="#F8FAFC" />
+    <path d="M 99.2 61.6 A 39.0 26.5 0 1 1 29.6 53.3 A 36.2 22.8 0 1 0 99.2 61.6 Z" fill="#F8FAFC" />
+    <path d="M 43.8 53.2 A 24.5 17.5 0 0 1 85.1 52.0 A 22.3 15.5 0 0 0 43.8 53.2 Z" fill="#F8FAFC" opacity="0.88" />
+    <path d="M 84.2 74.8 A 24.5 17.5 0 0 1 42.9 76.0 A 22.3 15.5 0 0 0 84.2 74.8 Z" fill="#F8FAFC" opacity="0.88" />
   </g>
+  <circle cx="64" cy="64" r="10.5" fill="#F8FAFC" />
+  <circle cx="81.5" cy="46.5" r="5.2" fill="#FF6347" />
 </svg>

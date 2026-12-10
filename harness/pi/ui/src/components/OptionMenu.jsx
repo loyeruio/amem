@@ -1,7 +1,7 @@
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown } from "../icons.js";
 
-export default function OptionMenu({ label, value, options, onChange, icon: Icon, className = "" }) {
+export default function OptionMenu({ label, value, options, onChange, icon: Icon, className = "", menuClassName = "" }) {
   const selected = options.find((option) => option.value === value);
   return <div className={`option-menu ${className}`}>
     <Menu.Root modal={false}>
@@ -13,7 +13,7 @@ export default function OptionMenu({ label, value, options, onChange, icon: Icon
         </button>
       </Menu.Trigger>
       <Menu.Portal>
-        <Menu.Content className="option-list" aria-label={label} align="start" sideOffset={5} collisionPadding={8}>
+        <Menu.Content className={("option-list " + menuClassName).trim()} aria-label={label} align="start" sideOffset={5} collisionPadding={8}>
           <Menu.RadioGroup value={value} onValueChange={onChange}>
             {options.map((option) => <Menu.RadioItem value={option.value} className="option-item" key={option.value}>
               <span>{option.label}</span>

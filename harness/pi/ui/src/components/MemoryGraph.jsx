@@ -1,16 +1,41 @@
 import { tr, useT } from "../i18n/index.js";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ForceGraph3D from "3d-force-graph";
 import { forceCollide, forceX, forceY, forceZ } from "d3-force-3d";
 import { ACESFilmicToneMapping, BufferGeometry, Color, Float32BufferAttribute, MOUSE, Plane, Points, PointsMaterial, Raycaster, Vector2, Vector3 } from "three";
 import { createStarmap, mergeTopology } from "./starmapScene.js";
-import { harnessStyle } from "./starmapPaths.js";
 import { chainDistances, frameMs, maxPullPixels, pullWeight, springStrength } from "./starmapMotion.js";
 
 const idleOrbitDelay = 1500;
 const idleOrbitSpeed = 0.50;
 
-function starField() {
+const workerEdgeKinds = ["contains", "synonym", "wikilink", "distilled_to"];
+
+function createLayoutInput(topology) {
+  const indexById = new Map();
+  const positions = new Float32Array(topology.nodes.size * 3);
+  const nodeSizes = new Float32Array(topology.nodes.size);
+  const layers = new Uint8Array(topology.nodes.size);
+  for (const [id, node] of topology.nodes) {
+    const index = indexById.size;
+    indexById.set(id, index);
+    positions.set([node.x, node.y, node.z], index * 3);
+    nodeSizes[index] = node.starSize;
+    layers[index] = node.layer === "neocortex" ? 1 : 0;
+  }
+  const endpoints = new Uint32Array(topology.links.size * 2);
+  const kinds = new Uint8Array(topology.links.size);
+  let index = 0;
+  for (const link of topology.links.values()) {
+    endpoints[index * 2] = indexById.get(typeof link.source === "object" ? link.source.id : link.source);
+    endpoints[index * 2 + 1] = indexById.get(typeof link.target === "object" ? link.target.id : link.target);
+    const kind = workerEdgeKinds.indexOf(link.kind);
+    kinds[index++] = link.liveOnly ? 5 : kind < 0 ? 4 : kind;
+  }
+  return { positions, nodeSizes, layers, endpoints, kinds };
+}
+
+function starField(observatory) {
   let seed = 1183;
   const random = () => {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
@@ -30,7 +55,8 @@ function starField() {
   const geometry = new BufferGeometry().setAttribute("position", new Float32BufferAttribute(stars, 3))
     .setAttribute("color", new Float32BufferAttribute(colors, 3));
   return new Points(geometry, new PointsMaterial({
-    size: 1.15, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.63, depthWrite: false,
+    size: observatory ? 1.25 : 1.15, sizeAttenuation: false, vertexColors: true, transparent: true,
+    opacity: observatory ? 0.76 : 0.63, depthWrite: false,
   }));
 }
 
@@ -111,7 +137,7 @@ function fitVisibleStars(graph, nodes, duration, resetView, { minDistance = 240,
   graph.cameraPosition(center.clone().addScaledVector(forward, -distance), center, duration);
 }
 
-export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelect, resetKey, colorByMachine, machineColors, onUse2D, layoutRef, active = true, intro = false }) {
+export default function MemoryGraph({ data, highlight, lens = null, selectedNode, onNodeSelect, resetKey, colorByMachine, machineColors, onUse2D, layoutRef, active = true, intro = false }) {
   useT();
   const container = useRef(null);
   const labelLayer = useRef(null);
@@ -119,19 +145,9 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
   const lastReset = useRef(resetKey);
   const props = useRef(null);
   const [error, setError] = useState(false);
-  const [activeHarnesses, setActiveHarnesses] = useState([]);
-  const shownHarnesses = useMemo(() => {
-    const sources = new Map(data.nodes.map((node) => [node.id, node.source_agent]));
-    const styles = new Map();
-    for (const { source, target, edge_type } of data.links) {
-      if (edge_type === "co_occur") continue;
-      const style = harnessStyle(sources.get(source) || sources.get(target));
-      if (style) styles.set(style.id, style);
-    }
-    return [...styles.values()].sort((a, b) => a.label.localeCompare(b.label));
-  }, [data]);
+  const [layoutProgress, setLayoutProgress] = useState(null);
   const canvasLabel = tr("三维记忆星图：左键拖动节点，拖动空白旋转，滚轮缩放。");
-  props.current = { active, highlight, selectedNode, onNodeSelect, colorByMachine, machineColors };
+  props.current = { active, highlight, lens, selectedNode, onNodeSelect, colorByMachine, machineColors };
 
   useEffect(() => {
     const mount = container.current;
@@ -139,19 +155,21 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
     const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
     const motion = !motionPreference.matches;
     let graph;
+    let backdrop;
     let hovered = null;
     let lastFocused = null;
     let topology;
+    let pendingLayout;
+    let largeGraph = false;
     let dirtyColors = true;
     let positionsDirty = true;
     let userMoved = false;
     let framed = false;
     let initialFit = false;
     let framedRecall = "";
-    let legendKey = "";
     let orbitGesture = false;
     let orbitAfter = 0;
-    const starmap = createStarmap();
+    const starmap = createStarmap(!intro);
     const tips = projectedLabels(labels);
 
     const pauseOrbit = () => {
@@ -189,11 +207,12 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
     };
 
     try {
-      graph = new ForceGraph3D(mount, { controlType: "orbit", rendererConfig: { antialias: true, alpha: false, powerPreference: "high-performance" } })
+      graph = new ForceGraph3D(mount, { controlType: "orbit", rendererConfig: { antialias: true, alpha: !intro, powerPreference: "high-performance" } })
         .width(mount.clientWidth).height(mount.clientHeight)
-        .backgroundColor("#090c13")
+        .backgroundColor(intro ? "#090c13" : "rgba(0, 0, 0, 0)")
         .showNavInfo(false)
         .enableNodeDrag(false)
+        .enablePointerInteraction(false)
         .nodeVisibility(false)
         .linkVisibility(false)
         .warmupTicks(0)
@@ -235,23 +254,33 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
       controls.rotateSpeed = 0.78;
       controls.zoomSpeed = 0.9;
       controls.panSpeed = 0.85;
+      controls.mouseButtons.LEFT = MOUSE.ROTATE;
       controls.mouseButtons.MIDDLE = MOUSE.ROTATE;
       controls.addEventListener("start", () => {
         orbitGesture = true;
+        graph.renderer().domElement.style.cursor = "grabbing";
         userMoved = true;
         pauseOrbit();
       });
       controls.addEventListener("end", () => {
         orbitGesture = false;
+        graph.renderer().domElement.style.cursor = hovered ? "pointer" : "grab";
         pauseOrbit();
       });
 
       const renderer = graph.renderer();
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
       renderer.toneMapping = ACESFilmicToneMapping;
-      graph.scene().background = new Color("#090c13");
+      graph.scene().background = intro ? new Color("#090c13") : null;
+      if (!intro) {
+        // Keep the canvas clear transparent so the nebula remains visible under the star field.
+        const renderPass = graph.postProcessingComposer().passes[0];
+        renderPass.clearColor = new Color(0);
+        renderPass.clearAlpha = 0;
+      }
       starmap.configure(renderer);
-      graph.scene().add(starField(), starmap.group);
+      backdrop = starField(!intro);
+      graph.scene().add(backdrop, starmap.group);
 
       const canvas = renderer.domElement;
       canvas.tabIndex = 0;
@@ -374,7 +403,7 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
     const onPointerDown = (event) => {
       pauseOrbit();
       if (event.button !== 0 || !event.isPrimary || drag) return;
-      downPos = { x: event.clientX, y: event.clientY };
+      downPos = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
       if (event.pointerType !== "mouse" || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
       stopSpring();
       const node = pickAt(event);
@@ -387,6 +416,7 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
       drag = { node, pointerId: event.pointerId, moved: false, controlsEnabled: graph.controls().enabled,
         originalPins: [node.fx, node.fy, node.fz], origin: readPoint(node) };
       graph.controls().enabled = false;
+      canvas.style.cursor = "grabbing";
       canvas.setPointerCapture(event.pointerId);
       event.stopImmediatePropagation();
     };
@@ -443,8 +473,7 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
       }
     };
     const onPointerUp = (event) => {
-      if (drag && drag.pointerId !== event.pointerId) return;
-      if (!downPos) return;
+      if (downPos?.pointerId !== event.pointerId) return;
       const dist = Math.hypot(event.clientX - downPos.x, event.clientY - downPos.y);
       const original = drag?.node;
       const moved = drag?.moved;
@@ -454,8 +483,10 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
       const hit = original ?? pickAt(event);
       if (hit) {
         focusCamera(hit);
-        props.current.onNodeSelect(hit);
+        props.current.onNodeSelect?.(hit);
         dirtyColors = true;
+      } else if (!intro) {
+        props.current.onNodeSelect?.(null);
       }
     };
     const onDblClick = (event) => {
@@ -476,9 +507,9 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
     };
 
     const onPointerCancel = (event) => {
-      if (drag?.pointerId !== event.pointerId) return;
-      finishDrag(true);
+      if (downPos?.pointerId !== event.pointerId) return;
       downPos = null;
+      finishDrag(true);
     };
     canvas.addEventListener("pointerdown", onPointerDown, true);
     canvas.addEventListener("pointercancel", onPointerCancel);
@@ -509,14 +540,9 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
       if (topology) {
         animateSpring(now);
         if (dirtyColors) {
-          const { highlight, selectedNode, colorByMachine, machineColors } = props.current;
+          const { highlight, lens, selectedNode, colorByMachine, machineColors } = props.current;
           const selected = selectedNode?.id;
-          const legend = starmap.updateColors(topology, hovered, selected, highlight, colorByMachine, machineColors);
-          const nextLegend = legend.map(({ id }) => id).join("|");
-          if (legendKey !== nextLegend) {
-            legendKey = nextLegend;
-            setActiveHarnesses(legend);
-          }
+          starmap.updateColors(topology, hovered, selected, highlight, colorByMachine, machineColors, lens, now);
           tips.update(topology, hovered, selected, highlight.hits);
           const traces = new Set([...highlight.paths.values()].flatMap((path) => [...path.colors.keys()]));
           const recall = [...traces].sort().join("|");
@@ -532,6 +558,7 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
           starmap.syncPositions();
           positionsDirty = false;
         }
+        starmap.updateLegendMotion(now, allowMotion);
         starmap.drawPulses(now, motion);
         tips.draw(graph, topology);
       }
@@ -541,25 +568,88 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
     };
     frame = requestAnimationFrame(draw);
 
+    const cancelLayout = () => {
+      pendingLayout?.terminate();
+      pendingLayout = null;
+    };
+
+    const displayTopology = (next, large) => {
+      if (drag && next.changed) {
+        finishDrag(true);
+        downPos = null;
+      }
+      if (next.changed) stopSpring();
+      topology = next;
+      if (layoutRef) layoutRef.current = topology.nodes;
+      if (hovered && !topology.nodes.has(hovered)) hovered = null;
+      if (next.changed) {
+        starmap.rebuild(topology);
+        if (large) {
+          // WebGL owns the stars and lines. Leave the main-thread force engine idle.
+          if (!largeGraph) graph.graphData({ nodes: [], links: [] });
+          frameGraph(!framed);
+        } else {
+          graph.cooldownTicks(topology.nodes.size > 600 ? 48 : 70);
+          graph.graphData({ nodes: [...topology.nodes.values()], links: [...topology.links.values()] });
+        }
+        positionsDirty = true;
+      }
+      largeGraph = large;
+      dirtyColors = true;
+    };
+
     runtime.current = {
       graph,
       frameGraph,
       update(nextData) {
-        topology = mergeTopology(nextData, topology);
-        if (layoutRef) layoutRef.current = topology.nodes;
-        if (drag && topology.changed) {
-          finishDrag(true);
-          downPos = null;
+        const previous = topology?.nodes ?? layoutRef?.current;
+        const next = mergeTopology(nextData, topology);
+        const large = next.nodes.size > 1800 || next.links.size > 6500;
+        cancelLayout();
+        let unplaced = 0;
+        if (large) {
+          for (const node of next.nodes.values()) {
+            const old = previous?.get(node.id);
+            if (old) {
+              if (old !== node) { node.x = old.x; node.y = old.y; node.z = old.z; }
+            } else unplaced += 1;
+          }
         }
-        if (hovered && !topology.nodes.has(hovered)) hovered = null;
-        if (topology.changed) {
-          stopSpring();
-          starmap.rebuild(topology);
-          graph.cooldownTicks(topology.nodes.size > 1500 ? 24 : topology.nodes.size > 600 ? 48 : 70);
-          graph.graphData({ nodes: [...topology.nodes.values()], links: [...topology.links.values()] });
-          positionsDirty = true;
+        if (large && unplaced > Math.max(100, next.nodes.size * .04)) {
+          setLayoutProgress({ count: next.nodes.size, progress: 0 });
+          let worker;
+          const finishLayout = (positions) => {
+            cancelLayout();
+            if (positions) {
+              let index = 0;
+              for (const node of next.nodes.values()) {
+                node.x = positions[index++];
+                node.y = positions[index++];
+                node.z = positions[index++];
+              }
+            }
+            displayTopology(next, true);
+            runtime.current?.updateFocus(props.current.selectedNode?.id);
+            setLayoutProgress(null);
+          };
+          try {
+            worker = new Worker(new URL("./graphLayoutWorker.js", import.meta.url), { type: "module" });
+            pendingLayout = worker;
+            worker.onmessage = ({ data: result }) => {
+              if (pendingLayout !== worker) return;
+              if (result.positions) finishLayout(result.positions);
+              else setLayoutProgress({ count: next.nodes.size, progress: result.progress });
+            };
+            worker.onerror = () => { if (pendingLayout === worker) finishLayout(); };
+            const input = createLayoutInput(next);
+            worker.postMessage(input, Object.values(input).map((array) => array.buffer));
+          } catch {
+            finishLayout();
+          }
+          return;
         }
-        dirtyColors = true;
+        displayTopology(next, large);
+        setLayoutProgress(null);
       },
       updateFocus(id) {
         dirtyColors = true;
@@ -571,6 +661,7 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
 
     return () => {
       observer.disconnect();
+      cancelLayout();
       cancelAnimationFrame(resizeFrame);
       cancelAnimationFrame(frame);
       finishDrag();
@@ -584,7 +675,9 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
       canvas.removeEventListener("pointerleave", onPointerLeave);
       canvas.removeEventListener("keydown", pauseOrbit, true);
       graph.controls().stopListenToKeyEvents();
-      graph.scene().remove(starmap.group);
+      graph.scene().remove(backdrop, starmap.group);
+      backdrop.geometry.dispose();
+      backdrop.material.dispose();
       starmap.dispose();
       graph._destructor();
       mount.replaceChildren();
@@ -601,7 +694,7 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
   }, [active]);
   useEffect(() => { runtime.current?.update(data); }, [data]);
   useEffect(() => { runtime.current?.updateFocus(selectedNode?.id); }, [selectedNode?.id]);
-  useEffect(() => { runtime.current?.redraw(); }, [highlight, colorByMachine, machineColors]);
+  useEffect(() => { runtime.current?.redraw(); }, [highlight, lens, colorByMachine, machineColors]);
   useEffect(() => { runtime.current?.graph.renderer().domElement.setAttribute("aria-label", canvasLabel); }, [canvasLabel]);
   useEffect(() => {
     if (lastReset.current === resetKey) return;
@@ -612,9 +705,10 @@ export default function MemoryGraph({ data, highlight, selectedNode, onNodeSelec
   return <div className={intro ? "memory-graph" : "memory-graph graph-mode-enter"} aria-label={tr("三维记忆图")}>
     <div className="starmap-canvas" ref={container} />
     <div className="starmap-labels" ref={labelLayer} aria-hidden="true" />
-    {!intro && shownHarnesses.length > 0 && <div className="layer-legend harness-legend" role="group" aria-label={tr("Harness line colors")}>
-      <strong>{tr("Harness line colors")}</strong>
-      {shownHarnesses.map(({ id, label, color }) => <span key={id} data-highlighted={activeHarnesses.some((source) => source.id === id)}><i style={{ backgroundColor: color }} />{label}</span>)}
+    {layoutProgress && <div className="obs-graph-progress" role="status">
+      <span className="obs-loading-spinner" aria-hidden="true" />
+      <span>{tr("正在布局 {0} 个节点…", [layoutProgress.count.toLocaleString()])}</span>
+      <progress aria-label={tr("正在读取全量图谱…")} max="1" value={layoutProgress.progress} />
     </div>}
     {error && <div className="graph-loading graph-fallback" role="status">{tr("三维渲染不可用")}<button className="secondary-button" onClick={onUse2D}>{tr("切换二维")}</button></div>}
   </div>;

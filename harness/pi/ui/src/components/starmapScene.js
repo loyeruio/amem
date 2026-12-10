@@ -1,8 +1,9 @@
 import {
-  AdditiveBlending, BufferAttribute, BufferGeometry, CanvasTexture, Color, DynamicDrawUsage, Group, LineBasicMaterial,
+  AdditiveBlending, BufferAttribute, BufferGeometry, CanvasTexture, Color, DynamicDrawUsage, Group,
   LineSegments, Points, PointsMaterial, ShaderMaterial, Vector3,
 } from "three";
 import { memoryLabel } from "./memoryText.js";
+import { lensGlow, lensLine, lensProgress, mixLens } from "./graphLens.js";
 import { harnessStyle, starPairKey, starTints, traceStarPaths } from "./starmapPaths.js";
 
 const LINK_OPACITY = 0.22;
@@ -106,10 +107,11 @@ const starVertex = `
   uniform float pixelRatio;
   uniform float maxPointSize;
   uniform float breathTime;
+  uniform float legendProgress;
   attribute vec3 starColor;
   attribute float starSize;
   attribute float starShape;
-  attribute float starGlow;
+  attribute vec2 starGlow;
   attribute vec2 starBreath;
   varying vec3 vColor;
   varying float vShape;
@@ -120,7 +122,7 @@ const starVertex = `
     gl_PointSize = clamp(starSize * pixelRatio * 320.0 / max(1.0, -view.z), 6.0, maxPointSize);
     vColor = starColor;
     vShape = starShape;
-    vGlow = starGlow;
+    vGlow = mix(starGlow.x, starGlow.y, legendProgress);
     if (breathTime >= 0.0) {
       float cycle = fract(breathTime / starBreath.y + starBreath.x);
       float amount = starShape < 0.5 ? 0.46 : 0.42;
@@ -161,20 +163,44 @@ const starFragment = `
   }
 `;
 
+const lineVertex = `
+  attribute vec3 color;
+  attribute vec2 lineGlow;
+  uniform float legendProgress;
+  varying vec3 vColor;
+  void main() {
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vColor = color * mix(lineGlow.x, lineGlow.y, legendProgress);
+  }
+`;
+const lineFragment = `
+  varying vec3 vColor;
+  uniform float lineOpacity;
+  void main() {
+    gl_FragColor = vec4(vColor, lineOpacity);
+    #include <colorspace_fragment>
+  }
+`;
+
 const dynamic = (count, size) => new BufferAttribute(new Float32Array(count * size), size).setUsage(DynamicDrawUsage);
 const finitePoint = (node) => node && Number.isFinite(node.x) && Number.isFinite(node.y) && Number.isFinite(node.z);
 
-export function createStarmap() {
+export function createStarmap(observatory = false) {
   const group = new Group();
+  const blend = { value: 1 };
+  let fromLens = null;
+  let currentLens = null;
+  let lensStarted = -Infinity;
   const stars = new Points(new BufferGeometry(), new ShaderMaterial({
     vertexShader: starVertex,
     fragmentShader: starFragment,
-    uniforms: { pixelRatio: { value: 1 }, maxPointSize: { value: 72 }, breathTime: { value: -1 } },
+    uniforms: { pixelRatio: { value: 1 }, maxPointSize: { value: 72 }, breathTime: { value: -1 }, legendProgress: blend },
     transparent: true, depthWrite: false, blending: AdditiveBlending, toneMapped: false,
   }));
-  const edges = new LineSegments(new BufferGeometry(), new LineBasicMaterial({
-    vertexColors: true, transparent: true, depthWrite: false, blending: AdditiveBlending,
-    opacity: LINK_OPACITY, toneMapped: false,
+  const edges = new LineSegments(new BufferGeometry(), new ShaderMaterial({
+    vertexShader: lineVertex, fragmentShader: lineFragment, transparent: true, depthWrite: false,
+    blending: AdditiveBlending, toneMapped: false,
+    uniforms: { legendProgress: blend, lineOpacity: { value: observatory ? 0.26 : LINK_OPACITY } },
   }));
   const particles = new Points(new BufferGeometry()
     .setAttribute("position", dynamic(maxParticles, 3))
@@ -206,10 +232,11 @@ export function createStarmap() {
       .setAttribute("starSize", new BufferAttribute(new Float32Array(nodes.length), 1))
       .setAttribute("starShape", new BufferAttribute(new Float32Array(nodes.length), 1))
       .setAttribute("starBreath", new BufferAttribute(new Float32Array(nodes.length * 2), 2))
-      .setAttribute("starGlow", dynamic(nodes.length, 1));
+      .setAttribute("starGlow", dynamic(nodes.length, 2));
     edges.geometry = new BufferGeometry()
       .setAttribute("position", dynamic((structuralEdges.length + maxPaths) * 2, 3))
-      .setAttribute("color", dynamic((structuralEdges.length + maxPaths) * 2, 3));
+      .setAttribute("color", dynamic((structuralEdges.length + maxPaths) * 2, 3))
+      .setAttribute("lineGlow", dynamic((structuralEdges.length + maxPaths) * 2, 2));
     edges.geometry.setDrawRange(0, 0);
     const { starSize, starShape, starBreath } = stars.geometry.attributes;
     maxStarSize = 0;
@@ -227,7 +254,12 @@ export function createStarmap() {
     });
   }
 
-  function updateColors(topology, hoveredId, selectedId, highlight, colorByMachine, machineColors) {
+  function updateColors(topology, hoveredId, selectedId, highlight, colorByMachine, machineColors, nextLens, now) {
+    if (currentLens !== nextLens) {
+      fromLens = currentLens;
+      currentLens = nextLens;
+      lensStarted = now;
+    }
     const recalled = highlight.nodeColors.size > 0;
     const center = hoveredId ?? (recalled ? null : selectedId);
     const activePaths = new Map();
@@ -252,8 +284,8 @@ export function createStarmap() {
       if (picked || hit) tint.lerp(highlightWhite, 0.35);
       starColor.setXYZ(index, tint.r, tint.g, tint.b);
       const glow = focus ? (node.id === center ? 1 : focus.nodes.has(node.id) ? 0.94 : 0.12)
-        : recalled ? (picked || hit ? 1 : seed ? 0.9 : onPath ? 0.7 : 0.13) : 0.94;
-      starGlow.setX(index, glow);
+        : recalled ? (picked || hit ? 1 : seed ? 0.9 : onPath ? 0.7 : 0.13) : observatory ? 1.04 : 0.94;
+      starGlow.setXY(index, lensGlow(fromLens, node.id, glow), lensGlow(currentLens, node.id, glow));
     });
     starColor.needsUpdate = true;
     starGlow.needsUpdate = true;
@@ -268,7 +300,8 @@ export function createStarmap() {
       for (const color of path.pulseColors.values()) {
         if (pulses.length >= maxParticles) break;
         tint.set(color).multiplyScalar(topology.hidden.has(key) ? 0.32 : 0.85);
-        pulses.push({ from, to, red: tint.r, green: tint.g, blue: tint.b });
+        pulses.push({ from, to, red: tint.r, green: tint.g, blue: tint.b,
+          fromGlow: lensLine(fromLens, from.id, to.id, 1, 1), toGlow: lensLine(currentLens, from.id, to.id, 1, 1) });
       }
     }
 
@@ -295,7 +328,7 @@ export function createStarmap() {
       } else {
         const recallColors = !focus && active ? [...active.colors.values()] : null;
         const brightness = recallColors?.length ? (structural ? 1 : topology.hidden.has(key) ? 0.18 : 0.68)
-          : focus || recalled ? 0.025 : 0.32;
+          : focus || recalled ? 0.025 : observatory ? 0.37 : 0.32;
         visibleEdges.push({ from, to, start: 0, end: 1, color: recallColors?.[0] ?? fallback,
           mixed: recallColors?.slice(1), brightness });
       }
@@ -308,18 +341,23 @@ export function createStarmap() {
       edges.geometry.dispose();
       edges.geometry = new BufferGeometry()
         .setAttribute("position", dynamic(Math.ceil(vertexCount * 1.25), 3))
-        .setAttribute("color", dynamic(Math.ceil(vertexCount * 1.25), 3));
+        .setAttribute("color", dynamic(Math.ceil(vertexCount * 1.25), 3))
+        .setAttribute("lineGlow", dynamic(Math.ceil(vertexCount * 1.25), 2));
     }
-    const color = edges.geometry.attributes.color;
+    const { color, lineGlow } = edges.geometry.attributes;
     visibleEdges.forEach((edge, index) => {
       tint.set(edge.color);
       for (const next of edge.mixed ?? []) tint.lerp(otherColor.set(next), 0.5);
-      tint.multiplyScalar(edge.brightness);
+      const previous = lensLine(fromLens, edge.from.id, edge.to.id, edge.brightness, 0.76);
+      const next = lensLine(currentLens, edge.from.id, edge.to.id, edge.brightness, 0.76);
       color.setXYZ(index * 2, tint.r, tint.g, tint.b);
       color.setXYZ(index * 2 + 1, tint.r, tint.g, tint.b);
+      lineGlow.setXY(index * 2, previous, next);
+      lineGlow.setXY(index * 2 + 1, previous, next);
     });
     edges.geometry.setDrawRange(0, vertexCount);
     color.needsUpdate = true;
+    lineGlow.needsUpdate = true;
     return focus?.legend ?? [];
   }
 
@@ -351,10 +389,11 @@ export function createStarmap() {
   function drawPulses(now, motion) {
     const { position, color } = particles.geometry.attributes;
     let count = 0;
-    pulses.forEach(({ from, to, red, green, blue }, index) => {
+    pulses.forEach(({ from, to, red, green, blue, fromGlow, toGlow }, index) => {
       if (!finitePoint(from) || !finitePoint(to)) return;
       const phase = ((motion ? now / 1250 : 0) + index * 0.618034) % 1;
-      color.setXYZ(count, red, green, blue);
+      const glow = mixLens(fromGlow, toGlow, blend.value);
+      color.setXYZ(count, red * glow, green * glow, blue * glow);
       position.setXYZ(count++, from.x + (to.x - from.x) * phase, from.y + (to.y - from.y) * phase, from.z + (to.z - from.z) * phase);
     });
     particles.geometry.setDrawRange(0, count);
@@ -374,7 +413,14 @@ export function createStarmap() {
     if (!nodes.length || !height) return null;
     const { pixelRatio, maxPointSize } = stars.material.uniforms;
     const worldPerPixel = 2 * Math.tan(camera.fov * Math.PI / 360) / (height * pixelRatio.value);
-    raycaster.params.Points.threshold = Math.max(4, worldPerPixel * maxStarSize * pixelRatio.value * 320 * 0.34);
+    if (!stars.geometry.boundingSphere) stars.geometry.computeBoundingSphere();
+    const bounds = stars.geometry.boundingSphere;
+    const farDepth = -viewPoint.copy(bounds.center).applyMatrix4(camera.matrixWorldInverse).z + bounds.radius;
+    const minPickPixels = 7;
+    raycaster.params.Points.threshold = Math.max(
+      worldPerPixel * farDepth * minPickPixels * pixelRatio.value,
+      worldPerPixel * maxStarSize * pixelRatio.value * 320 * 0.38,
+    );
     let best = null;
     let nearest = Infinity;
     for (const hit of raycaster.intersectObject(stars, false)) {
@@ -383,8 +429,8 @@ export function createStarmap() {
       const depth = -viewPoint.set(node.x, node.y, node.z).applyMatrix4(camera.matrixWorldInverse).z;
       if (depth <= 0) continue;
       const size = stars.geometry.attributes.starSize.getX(hit.index) * 320 * pixelRatio.value / depth;
-      const radius = Math.min(maxPointSize.value, Math.max(6, size)) * worldPerPixel * depth * 0.34;
-      const score = hit.distanceToRay / Math.max(radius, worldPerPixel * depth * 4);
+      const radius = Math.min(maxPointSize.value, Math.max(6, size)) * worldPerPixel * depth * 0.38;
+      const score = hit.distanceToRay / Math.max(radius, worldPerPixel * depth * minPickPixels * pixelRatio.value);
       if (score <= 1 && score < nearest) {
         best = node;
         nearest = score;
@@ -405,5 +451,6 @@ export function createStarmap() {
     stars.material.uniforms.breathTime.value = enabled ? now / 1000 : -1;
   };
 
-  return { group, configure, rebuild, updateColors, syncPositions, updateStarBreathing, drawPulses, pick, dispose };
+  const updateLegendMotion = (now, motion) => { blend.value = lensProgress(now, lensStarted, motion); };
+  return { group, configure, rebuild, updateColors, syncPositions, updateStarBreathing, updateLegendMotion, drawPulses, pick, dispose };
 }

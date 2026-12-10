@@ -35,7 +35,7 @@ export function WikiNodePreview({ node, onClose, onOpenSource, onContentChange, 
       <small>{t("Wiki page")}</small>
       <div className="content-edit-buttons">
         <ContentActions kind="wiki" id={node.slug} title={node.label} onChange={onContentChange} />
-        <button type="button" className="icon-button" aria-label={t("关闭节点详情")} onClick={onClose}><X size={15} /></button>
+        {onClose && <button type="button" className="icon-button" aria-label={t("关闭节点详情")} onClick={onClose}><X size={15} /></button>}
       </div>
     </header>
     <h2>{page?.title || node.label}</h2>

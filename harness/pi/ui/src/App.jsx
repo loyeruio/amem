@@ -40,7 +40,7 @@ export default function App() {
   const [logoutError, setLogoutError] = useState("");
   const hub = mode === "hub";
   const personal = mode === "personal";
-  const mark = personal && theme === "light" ? amemLightMark : amemMark;
+  const mark = theme === "light" ? amemLightMark : amemMark;
   const showingIntro = personal && firstVisit;
   useEffect(() => {
     if (!personal) return;

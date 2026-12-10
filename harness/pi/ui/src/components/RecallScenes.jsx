@@ -121,7 +121,7 @@ export function StarContext({ node, graph, onClose, onOpenSource, onContentChang
     const sessions = node.source_session_id ? [node] : graph.nodes.filter((item) => item.source_session_id && connected.has(item.id));
     const label = { local_session: "Conversation", local_project: "Project", local_harness: "Harness", local_topic: "关键词" }[node.scope];
     return <section className="recall-scenes star-context">
-      <button type="button" className="recall-scene-link" onClick={onClose}>← {t("Search results")}</button>
+      {onClose && <button type="button" className="recall-scene-link" onClick={onClose}>← {t("Back to search results")}</button>}
       <header className="star-context-title"><small>{t(label)}</small><h2>{node.label}</h2></header>
       {sessions.slice(0, 8).map((item) => <button className="recall-scene-link" type="button" key={item.id}
         onClick={() => onOpenSource({ sessionId: item.source_session_id })}>
@@ -152,7 +152,7 @@ export function StarContext({ node, graph, onClose, onOpenSource, onContentChang
   const active = expanded === undefined ? (memory ? scenes[0]?.id : null) : expanded;
 
   return <section className="recall-scenes star-context">
-    <button type="button" className="recall-scene-link" onClick={onClose}>← {t("Search results")}</button>
+    {onClose && <button type="button" className="recall-scene-link" onClick={onClose}>← {t("Back to search results")}</button>}
     <header className="star-context-title">
       <div className="content-actions-heading"><small>{t(memory ? "Saved memory" : cue ? "关键词" : "Wiki page")}</small>
         {!cue && !actual.live_only && (memory || actual.slug) && <ContentActions kind={memory ? "memory" : "wiki"}

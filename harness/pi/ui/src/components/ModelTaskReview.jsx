@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { daemonRequest } from "../api.js";
+import { Sparkles } from "../icons.js";
 import { useT } from "../i18n/index.js";
+import ProfileEditorDialog from "./ProfileEditorDialog.jsx";
 
 export function ModelUsage({ usage }) {
   const { t, language } = useT();
@@ -22,7 +24,9 @@ export function ModelUsage({ usage }) {
   </div>;
 }
 
-export default function ModelTaskReview({ endpoint, options, busy, onStart, onCancel, startLabel, title, showSessions = true }) {
+export default function ModelTaskReview({
+  endpoint, options, busy, onStart, onCancel, startLabel, title, showSessions = true, dialogTrigger, startError,
+}) {
   const { t, language } = useT();
   const [preview, setPreview] = useState(null);
   const [budget, setBudget] = useState("");
@@ -45,33 +49,67 @@ export default function ModelTaskReview({ endpoint, options, busy, onStart, onCa
   const range = (min, max) => min === max ? format(min) : `${format(min)}–${format(max)}`;
   const value = Number(budget);
   const valid = Number.isSafeInteger(value) && value > 0;
+  const estimatePending = !error && !preview;
+  const reviewTitle = title || t("Review model usage");
+  const confirmLabel = startLabel || t("Start task");
+  const requestRange = preview && range(preview.requests_min, preview.requests_max);
+  const tokenRange = preview && range(preview.estimated_input_tokens_min, preview.estimated_input_tokens_max);
+  const extra = preview && <>
+    {preview.skipped > 0 && <span>{t("{0} conversations already processed or unavailable", [format(preview.skipped)])}</span>}
+    {preview.chunks != null && <span>{t("{0} transcript segments", [format(preview.chunks)])}</span>}
+    {preview.repeated_prefix_tokens > 0 && <span>{t("Repeated prompt prefix · {0} estimated input tokens", [format(preview.repeated_prefix_tokens)])}</span>}
+  </>;
+  const price = preview && (preview.price ? <span>
+    {t("Estimated API cost · {0}", [new Intl.NumberFormat(language, {
+      style: "currency", currency: preview.price.currency, maximumFractionDigits: 5,
+    }).formatRange(preview.price.minimum, preview.price.maximum)])}
+    {preview.price.source && <> · <a href={preview.price.source} target="_blank" rel="noreferrer">{t("Provider pricing")}</a></>}
+  </span> : preview.requests_max > 0 && <span>{t("Pricing is unavailable for this endpoint. Your provider may charge for usage.")}</span>);
+  const budgetField = <label className="model-budget-input">
+    {t("Maximum input tokens for this task")}
+    <input type="number" min="1" step="1" value={budget} onChange={(event) => setBudget(event.target.value)} disabled={busy} />
+  </label>;
+  const pauseHint = preview && valid && value < preview.estimated_input_tokens_max &&
+    <span>{t("The task can pause when it reaches this budget.")}</span>;
+
+  if (dialogTrigger) {
+    return <ProfileEditorDialog title={reviewTitle} icon={Sparkles} triggerRef={dialogTrigger}
+      description={t("Review estimated usage and set a budget before starting.")}
+      onClose={onCancel} saving={busy} changed={Boolean(preview) && valid}
+      submitLabel={confirmLabel} busyLabel={t("Starting task…")} error={error || startError}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy && preview && valid) onStart(value);
+      }}>
+      {estimatePending && <p className="persona-estimate-status" role="status">{t("Estimating from local records…")}</p>}
+      {preview && <>
+        {preview.model && <div className="persona-estimate-model"><span>{t("Model")}</span><strong>{preview.model}</strong></div>}
+        <dl className="persona-estimate-metrics">
+          {showSessions && <div><dt>{t("Conversations")}</dt><dd>{format(preview.sessions)}</dd></div>}
+          <div><dt>{t("Estimated requests")}</dt><dd>{requestRange}</dd></div>
+          <div className="persona-estimate-tokens"><dt>{t("Estimated input tokens")}</dt><dd>{tokenRange}</dd></div>
+        </dl>
+        <div className="persona-estimate-notes">{extra}{price}</div>
+        <div className="persona-estimate-budget">{budgetField}{pauseHint}</div>
+      </>}
+    </ProfileEditorDialog>;
+  }
+
   return <div className="annotation-cost" role="group" aria-label={t("Review model usage")}>
-    <strong>{title || t("Review model usage")}</strong>
-    {!error && !preview && <span role="status">{t("Estimating from local records…")}</span>}
+    <strong>{reviewTitle}</strong>
+    {estimatePending && <span role="status">{t("Estimating from local records…")}</span>}
     {error && <span role="alert">{t(error)}</span>}
     {preview && <>
       {preview.model && <span>{preview.model}</span>}
       <span>{showSessions
-        ? t("{0} conversations · {1} estimated requests", [format(preview.sessions), range(preview.requests_min, preview.requests_max)])
-        : t("Estimated model requests · {0}", [range(preview.requests_min, preview.requests_max)])}</span>
-      {preview.skipped > 0 && <span>{t("{0} conversations already processed or unavailable", [format(preview.skipped)])}</span>}
-      {preview.chunks != null && <span>{t("{0} transcript segments", [format(preview.chunks)])}</span>}
-      <span>{t("Estimated input tokens · {0}", [range(preview.estimated_input_tokens_min, preview.estimated_input_tokens_max)])}</span>
-      {preview.repeated_prefix_tokens > 0 && <span>{t("Repeated prompt prefix · {0} estimated input tokens", [format(preview.repeated_prefix_tokens)])}</span>}
-      {preview.price ? <span>
-        {t("Estimated API cost · {0}", [new Intl.NumberFormat(language, {
-          style: "currency", currency: preview.price.currency, maximumFractionDigits: 5,
-        }).formatRange(preview.price.minimum, preview.price.maximum)])}
-        {preview.price.source && <> · <a href={preview.price.source} target="_blank" rel="noreferrer">{t("Provider pricing")}</a></>}
-      </span> : preview.requests_max > 0 && <span>{t("Pricing is unavailable for this endpoint. Your provider may charge for usage.")}</span>}
-      <label className="model-budget-input">{t("Maximum input tokens for this task")}
-        <input type="number" min="1" step="1" value={budget} onChange={(event) => setBudget(event.target.value)} disabled={busy} />
-      </label>
-      {valid && value < preview.estimated_input_tokens_max && <span>{t("The task can pause when it reaches this budget.")}</span>}
+        ? t("{0} conversations · {1} estimated requests", [format(preview.sessions), requestRange])
+        : t("Estimated model requests · {0}", [requestRange])}</span>
+      <span>{t("Estimated input tokens · {0}", [tokenRange])}</span>
+      {extra}{price}{budgetField}{pauseHint}
     </>}
     <div className="annotation-action-buttons">
       <button type="button" className="primary-button" disabled={busy || !preview || !valid} onClick={() => onStart(value)}>
-        {startLabel || t("Start task")}
+        {confirmLabel}
       </button>
       <button type="button" className="text-button" disabled={busy} onClick={onCancel}>{t("取消")}</button>
     </div>

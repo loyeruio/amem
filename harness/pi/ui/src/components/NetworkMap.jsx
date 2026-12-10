@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { lensGlow, lensLine, lensProgress, mixLens } from "./graphLens.js";
 import { useT } from "../i18n/index.js";
 import { mergeTopology } from "./starmapScene.js";
 import { starPairKey, starTints, traceStarPaths } from "./starmapPaths.js";
@@ -73,7 +75,48 @@ function zoomAt(view, x, y, factor) {
   return { zoom, x: x + (view.x - x) * scale, y: y + (view.y - y) * scale };
 }
 
-export default function NetworkMap({ data, highlight, selected, onSelect, resetKey, layoutRef, colorByMachine, machineColors }) {
+function buildPaintLayers({ positions, edges, paths, topology, route, highlight, from, to, sprites, colorByMachine, machineColors }) {
+  const tracing = highlight.seeds.size + highlight.hits.size + highlight.active.size > 0;
+  const dimmed = tracing || Boolean(route);
+  const lines = new Map();
+  for (const edge of edges.values()) {
+    const source = positions.get(edge.source), target = positions.get(edge.target);
+    if (!source || !target) continue;
+    const recall = paths.get(edge.key);
+    const branch = route?.links.get(edge.key);
+    const origin = topology.harnesses.get(source.id) ?? topology.harnesses.get(target.id);
+    const color = recall ? recall.colors?.values().next().value ?? glow.active : branch?.[0] ?? origin?.color ?? "#8393ad";
+    const base = recall ? .76 : branch ? .54 : dimmed ? .055 : .20;
+    const first = lensLine(from, source.id, target.id, base, .58);
+    const last = lensLine(to, source.id, target.id, base, .58);
+    const width = recall || branch ? 1.25 : .75;
+    const dashed = !!recall?.direct;
+    const key = color + "|" + first + "|" + last + "|" + width + "|" + dashed;
+    let batch = lines.get(key);
+    if (!batch) {
+      batch = { path: new Path2D(), color, first, last, width, dashed };
+      lines.set(key, batch);
+    }
+    batch.path.moveTo(source.x, source.y);
+    batch.path.lineTo(target.x, target.y);
+  }
+  const stars = [];
+  for (const node of positions.values()) {
+    const hit = highlight.hits.has(node.id), seed = highlight.seeds.has(node.id), onPath = highlight.active.has(node.id);
+    const active = hit || seed || onPath;
+    const kind = node.node_type in starTints ? node.node_type : "cue";
+    const base = (colorByMachine && machineColors.get(node.origin_machine_id)) || starTints[kind];
+    const tint = hit ? glow.hit : seed ? glow.seed : onPath ? glow.active : base;
+    const key = kind + tint;
+    if (!sprites.has(key)) sprites.set(key, starSprite(kind, tint));
+    const brightness = active ? 1 : tracing || (route && !route.nodes.has(node.id)) ? .16 : .86;
+    stars.push({ node, sprite: sprites.get(key), radius: Math.min(12, 2 + node.starSize * 1.3), active,
+      first: lensGlow(from, node.id, brightness), last: lensGlow(to, node.id, brightness) });
+  }
+  return { lines: [...lines.values()], stars };
+}
+
+export default function NetworkMap({ data, highlight, lens = null, selected, onSelect, resetKey, layoutRef, colorByMachine, machineColors, zoomHost }) {
   const { t } = useT();
   const surface = useRef(null);
   const canvas = useRef(null);
@@ -83,9 +126,18 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
   const lastFrame = useRef(0);
   const springs = useRef(new Map());
   const sprites = useRef(new Map());
+  const lensMotion = useRef({ from: null, to: null, started: -Infinity });
+  const paintCache = useRef(null);
+  const viewFrame = useRef(0);
+  const targetView = useRef(initialView);
+  const paintedView = useRef(null);
+  const viewportIdle = useRef(null);
+  const movingViewport = useRef(false);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [view, setView] = useState(initialView);
+  const [settledView, repaintViewport] = useState(0);
   const [hover, setHover] = useState(null);
+  const [settledHover, setSettledHover] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [placement, setPlacement] = useState(0);
   const { width, height } = size;
@@ -113,15 +165,34 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
     }
     return result;
   }, [topology, paths]);
-  const route = useMemo(() => topology.nodes.has(focus) ? traceStarPaths(topology, focus, highlight.paths) : null, [topology, focus, highlight.paths]);
-  const origins = useMemo(() => {
-    const known = new Map();
-    for (const edge of topology.links.values()) {
-      const origin = topology.harnesses.get(edge.source) ?? topology.harnesses.get(edge.target);
-      if (origin) known.set(origin.id, origin);
+  const manyStars = topology.nodes.size > 1800;
+  const overscan = manyStars ? 144 : 0;
+  const routeFocus = manyStars && hover !== settledHover ? selected?.id : focus;
+  const route = useMemo(() => topology.nodes.has(routeFocus) ? traceStarPaths(topology, routeFocus, highlight.paths) : null,
+    [topology, routeFocus, highlight.paths]);
+
+  useEffect(() => {
+    if (!manyStars || !hover) return;
+    const timer = setTimeout(() => setSettledHover(hover), 115);
+    return () => clearTimeout(timer);
+  }, [manyStars, hover]);
+
+  function changeView(update) {
+    targetView.current = typeof update === "function" ? update(targetView.current) : update;
+    if (manyStars) {
+      movingViewport.current = true;
+      clearTimeout(viewportIdle.current);
+      viewportIdle.current = setTimeout(() => {
+        movingViewport.current = false;
+        repaintViewport((version) => version + 1);
+      }, 110);
     }
-    return [...known.values()].sort((a, b) => a.label.localeCompare(b.label));
-  }, [topology]);
+    if (viewFrame.current) return;
+    viewFrame.current = requestAnimationFrame(() => {
+      viewFrame.current = 0;
+      setView(targetView.current);
+    });
+  }
 
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => {
@@ -134,13 +205,13 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
       if (!event.cancelable) return;
       event.preventDefault();
       if (pointer.current) return;
-      const bounds = element.getBoundingClientRect();
+      const bounds = surface.current.getBoundingClientRect();
       setHover(null);
-      setView((current) => zoomAt(current, event.clientX - bounds.left, event.clientY - bounds.top, Math.exp(-event.deltaY * 0.0014)));
+      changeView((current) => zoomAt(current, event.clientX - bounds.left, event.clientY - bounds.top, Math.exp(-event.deltaY * 0.0014)));
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => { observer.disconnect(); element.removeEventListener("wheel", wheel); };
-  }, []);
+  }, [manyStars]);
 
   function resetLayout() {
     nodeMoves.current.clear();
@@ -149,6 +220,11 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
     moveFrame.current = 0;
     lastFrame.current = 0;
     pointer.current = null;
+    cancelAnimationFrame(viewFrame.current);
+    viewFrame.current = 0;
+    clearTimeout(viewportIdle.current);
+    movingViewport.current = false;
+    targetView.current = initialView;
     setView(initialView);
     setHover(null);
     setDragging(false);
@@ -159,7 +235,11 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
     resetLayout();
   }, [resetKey]);
 
-  useEffect(() => () => cancelAnimationFrame(moveFrame.current), []);
+  useEffect(() => () => {
+    cancelAnimationFrame(moveFrame.current);
+    cancelAnimationFrame(viewFrame.current);
+    clearTimeout(viewportIdle.current);
+  }, []);
 
   function moveNode(id, offset) {
     if (offset) nodeMoves.current.set(id, offset);
@@ -196,63 +276,91 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
     if (!width || !height) return;
     const ctx = canvas.current.getContext("2d");
     if (!ctx) return;
-    const ratio = Math.min(1.5, window.devicePixelRatio || 1);
-    const pixelWidth = Math.round(width * ratio);
-    const pixelHeight = Math.round(height * ratio);
-    if (ctx.canvas.width !== pixelWidth) ctx.canvas.width = pixelWidth;
-    if (ctx.canvas.height !== pixelHeight) ctx.canvas.height = pixelHeight;
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = "#8097b157";
-    for (let index = 1; index <= 65; index++) {
-      const x = (Math.sin(index * 12.9898) * 43758.5453) % 1;
-      const y = (Math.sin(index * 42.7184) * 22578.2314) % 1;
-      ctx.fillRect(Math.abs(x) * width, Math.abs(y) * height, index % 8 === 0 ? 1.3 : 0.65, index % 8 === 0 ? 1.3 : 0.65);
+    const transition = lensMotion.current;
+    if (lens !== transition.to) {
+      transition.from = transition.to;
+      transition.to = lens;
+      transition.started = performance.now();
     }
-    ctx.translate(view.x, view.y);
-    ctx.scale(view.zoom, view.zoom);
-    const tracing = highlight.seeds.size + highlight.hits.size + highlight.active.size > 0;
-    for (const edge of edges.values()) {
-      const source = positions.get(edge.source), target = positions.get(edge.target);
-      if (!source || !target) continue;
-      const recall = paths.get(edge.key);
-      const branch = route?.links.get(edge.key);
-      const origin = topology.harnesses.get(source.id) ?? topology.harnesses.get(target.id);
-      ctx.strokeStyle = recall ? recall.colors?.values().next().value ?? glow.active : branch?.[0] ?? origin?.color ?? "#8393ad";
-      ctx.globalAlpha = recall ? 0.76 : branch ? 0.54 : tracing || focus ? 0.055 : 0.16;
-      ctx.lineWidth = (recall || branch ? 1.25 : 0.75) / view.zoom;
-      ctx.setLineDash(recall?.direct ? [4 / view.zoom, 4 / view.zoom] : []);
-      ctx.beginPath();
-      ctx.moveTo(source.x, source.y);
-      ctx.lineTo(target.x, target.y);
-      ctx.stroke();
+    const dependencies = [positions, edges, paths, topology, route, highlight, lens, colorByMachine, machineColors];
+    if (!paintCache.current || dependencies.some((value, index) => paintCache.current.dependencies[index] !== value)) {
+      paintCache.current = {
+        dependencies,
+        paint: buildPaintLayers({ positions, edges, paths, topology, route, highlight, sprites: sprites.current,
+          from: transition.from, to: transition.to, colorByMachine, machineColors }),
+      };
     }
-    ctx.globalCompositeOperation = "lighter";
-    for (const node of positions.values()) {
-      const hit = highlight.hits.has(node.id), seed = highlight.seeds.has(node.id);
-      const onPath = highlight.active.has(node.id);
-      const active = node.id === focus || hit || seed || onPath;
-      const kind = node.node_type in starTints ? node.node_type : "cue";
-      const base = (colorByMachine && machineColors.get(node.origin_machine_id)) || starTints[kind];
-      const tint = hit ? glow.hit : seed ? glow.seed : onPath ? glow.active : base;
-      const key = kind + tint;
-      if (!sprites.current.has(key)) sprites.current.set(key, starSprite(kind, tint));
-      const radius = Math.min(12, 2 + node.starSize * 1.3) * (active ? 1.42 : 1) / Math.sqrt(view.zoom);
-      ctx.globalAlpha = active ? 1 : tracing || (focus && !route?.nodes.has(node.id)) ? 0.16 : 0.78;
-      ctx.drawImage(sprites.current.get(key), node.x - radius, node.y - radius, radius * 2, radius * 2);
+    const { paint } = paintCache.current;
+    const motion = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const previous = paintedView.current;
+    if (movingViewport.current && previous?.paint === paint && previous.width === width && previous.height === height
+        && previous.focus === focus && lensProgress(performance.now(), transition.started, motion) === 1) {
+      const scale = view.zoom / previous.view.zoom;
+      const x = view.x - previous.view.x * scale;
+      const y = view.y - previous.view.y * scale;
+      if (scale >= .8 && scale <= 1.25 && x <= overscan * scale && y <= overscan * scale
+          && x + (width + overscan) * scale >= width && y + (height + overscan) * scale >= height) {
+        const padding = overscan * (1 - scale);
+        ctx.canvas.style.transform = "translate(" + (x + padding) + "px," + (y + padding) + "px) scale(" + scale + ")";
+        return;
+      }
     }
-    ctx.globalCompositeOperation = "source-over";
-  }, [width, height, positions, topology, view, highlight, focus, edges, paths, route, colorByMachine, machineColors]);
+    let frame = 0;
+    function draw(now) {
+      const progress = lensProgress(now, transition.started, motion);
+      const ratio = Math.min(manyStars ? 1 : 1.5, window.devicePixelRatio || 1);
+      const drawWidth = width + overscan * 2, drawHeight = height + overscan * 2;
+      const pixelWidth = Math.round(drawWidth * ratio);
+      const pixelHeight = Math.round(drawHeight * ratio);
+      if (ctx.canvas.width !== pixelWidth) ctx.canvas.width = pixelWidth;
+      if (ctx.canvas.height !== pixelHeight) ctx.canvas.height = pixelHeight;
+      ctx.canvas.style.transform = "";
+      ctx.setTransform(ratio, 0, 0, ratio, overscan * ratio, overscan * ratio);
+      ctx.clearRect(-overscan, -overscan, drawWidth, drawHeight);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#9bb7d372";
+      for (let index = 1; index <= 65; index++) {
+        const x = (Math.sin(index * 12.9898) * 43758.5453) % 1;
+        const y = (Math.sin(index * 42.7184) * 22578.2314) % 1;
+        ctx.fillRect(Math.abs(x) * width, Math.abs(y) * height, index % 8 === 0 ? 1.3 : 0.65, index % 8 === 0 ? 1.3 : 0.65);
+      }
+      ctx.translate(view.x, view.y);
+      ctx.scale(view.zoom, view.zoom);
+      const zoom = view.zoom;
+      const left = (-view.x - overscan) / zoom - 24, right = (width - view.x + overscan) / zoom + 24;
+      const top = (-view.y - overscan) / zoom - 24, bottom = (height - view.y + overscan) / zoom + 24;
+      for (const line of paint.lines) {
+        ctx.strokeStyle = line.color;
+        ctx.globalAlpha = mixLens(line.first, line.last, progress);
+        ctx.lineWidth = line.width / zoom;
+        ctx.setLineDash(line.dashed ? [4 / zoom, 4 / zoom] : []);
+        ctx.stroke(line.path);
+      }
+      ctx.globalCompositeOperation = "lighter";
+      const size = 1 / Math.sqrt(zoom);
+      for (const { node, sprite, radius, active, first, last } of paint.stars) {
+        if (node.x < left || node.x > right || node.y < top || node.y > bottom) continue;
+        const hovered = node.id === focus;
+        const extent = radius * size * (active || hovered ? 1.42 : 1);
+        ctx.globalAlpha = hovered && !lens ? 1 : Math.min(1, mixLens(first, last, progress));
+        ctx.drawImage(sprite, node.x - extent, node.y - extent, extent * 2, extent * 2);
+      }
+      ctx.globalCompositeOperation = "source-over";
+      if (progress < 1) frame = requestAnimationFrame(draw);
+      else paintedView.current = { paint, view, focus, width, height };
+    }
+    draw(performance.now());
+    return () => cancelAnimationFrame(frame);
+  }, [width, height, positions, topology, view, highlight, lens, focus, edges, paths, route, colorByMachine, machineColors, manyStars, overscan, settledView]);
 
   const nearest = (event) => {
     const bounds = surface.current.getBoundingClientRect();
     const x = (event.clientX - bounds.left - view.x) / view.zoom;
     const y = (event.clientY - bounds.top - view.y) / view.zoom;
     let result = null;
-    let distance = (event.pointerType === "touch" ? 16 : 10) / view.zoom;
+    let distance = ((event.pointerType === "touch" ? 16 : 10) / view.zoom) ** 2;
     for (const node of positions.values()) {
-      const delta = Math.hypot(x - node.x, y - node.y);
+      const delta = (x - node.x) ** 2 + (y - node.y) ** 2;
       if (delta < distance) { result = node; distance = delta; }
     }
     return result;
@@ -290,6 +398,7 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
 
   return <div className="network-surface graph-mode-enter" ref={surface}>
     <canvas ref={canvas} aria-label={t("二维记忆图，亦可通过节点列表选择")} role="img"
+      style={overscan ? { top: -overscan, left: -overscan, width: width + overscan * 2, height: height + overscan * 2, transformOrigin: "top left" } : undefined}
       data-hover-node={hover ?? undefined} data-dragging={dragging ? "true" : undefined} onPointerDown={(event) => {
       if (event.button !== 0 || pointer.current) return;
       const node = nearest(event)?.id;
@@ -319,7 +428,7 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
       }
       const { offset, node, followers } = drag;
       if (!node) {
-        setView({ ...offset, x: offset.x + dx, y: offset.y + dy });
+        changeView({ ...offset, x: offset.x + dx, y: offset.y + dy });
         return;
       }
       if (followers) {
@@ -342,17 +451,11 @@ export default function NetworkMap({ data, highlight, selected, onSelect, resetK
       left: Math.max(8, Math.min(width - 180, label.x * view.zoom + view.x + 12)),
       top: Math.max(8, Math.min(height - 42, label.y * view.zoom + view.y - 34)),
     }}>{label.starLabel}</div>}
-    <div className="flat-map-controls">
-    {origins.length > 0 && <div className="layer-legend harness-legend flat-harness-legend" role="group" aria-label={t("Harness line colors")}>
-      <strong>{t("Harness line colors")}</strong>
-      {origins.map(({ id, label, color }) => <span key={id}><i style={{ backgroundColor: color }} />{label}</span>)}
-    </div>}
-    <div className="zoom-controls" aria-label={t("缩放图谱")}>
+    {zoomHost && createPortal(<div className="zoom-controls" aria-label={t("缩放图谱")}>
       {[["−", t("缩小"), 0.8], ["+", t("放大"), 1.25]].map(([symbol, text, scale]) => <button key={symbol} aria-label={text} type="button" onClick={() => {
         setHover(null);
-        setView((current) => zoomAt(current, width / 2, height / 2, scale));
+        changeView((current) => zoomAt(current, width / 2, height / 2, scale));
       }}>{symbol}</button>)}
-    </div>
-    </div>
+    </div>, zoomHost)}
   </div>;
 }

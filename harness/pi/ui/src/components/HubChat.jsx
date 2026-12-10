@@ -12,7 +12,9 @@ import SessionWikiActions from "./SessionWikiActions.jsx";
 import TurnNote from "./TurnNote.jsx";
 import { WikiDocument, WikiPages, useWikiLibrary } from "./WikiBrowser.jsx";
 import { cleanText, memoryLabel } from "./memoryText.js";
-import OptionMenu from "./OptionMenu.jsx";
+import HarnessIcon from "./HarnessIcon.jsx";
+import HarnessRotaryTuner from "./HarnessRotaryTuner.jsx";
+import "./workbench.css";
 import SegmentedControl from "./SegmentedControl.jsx";
 import WorkspacePanel, { SidebarToggle, useResizableWidth, useWorkspaceSidebar, WorkspaceScrim } from "./WorkspacePanel.jsx";
 
@@ -31,10 +33,10 @@ const turnTarget = (turn) => "session-turn-" + turn;
 const originalTurn = (turn) => turn.source_turn_index ?? turn.turn_index;
 const originalSession = (turn, sessionId) => turn.source_session_id ?? sessionId;
 
-function scrollTranscript(scroll, top) {
+function scrollTranscript(scroll, top, smoothJump = false) {
   const distance = Math.abs(scroll.scrollTop - Math.min(top, scroll.scrollHeight - scroll.clientHeight));
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  scroll.scrollTo({ top, behavior: reduceMotion || distance > scroll.clientHeight ? "instant" : "smooth" });
+  scroll.scrollTo({ top, behavior: reduceMotion || (!smoothJump && distance > scroll.clientHeight) ? "instant" : "smooth" });
 }
 
 function receivedExcerpt({ line, text }) {
@@ -62,7 +64,30 @@ function TraeSummaries({ summaries, formatTurnTime }) {
   </>;
 }
 
-function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, waiting, indexError, formatTurnTime, onAddNote }) {
+function MemoryTimeline({ transcript, annotations, references, highlighted, onReveal }) {
+  const { t } = useT();
+  const anchors = useMemo(() => {
+    const order = new Map(transcript.map((turn, index) => [turnTarget(turn.turn_index), index]));
+    return [...Map.groupBy(annotations.filter((memory) => order.has(references.get(memory.id))), (memory) => references.get(memory.id))]
+      .sort(([a], [b]) => order.get(a) - order.get(b))
+      .map(([target, memories]) => ({
+        target,
+        position: transcript.length === 1 ? 50 : order.get(target) * 100 / (transcript.length - 1),
+        title: memories.map((memory) => memoryLabel(memory.line)).join(" · "),
+      }));
+  }, [transcript, annotations, references]);
+  return <div className="memory-timeline" role="group" aria-label={t("Memory timeline")}>
+    {anchors.map(({ target, position, title }) => <button key={target} type="button" className="memory-timeline-anchor"
+      style={{ "--position": position + "%" }} aria-label={title}
+      data-align={position < 22 ? "start" : position > 78 ? "end" : undefined}
+      aria-current={highlighted === target ? "location" : undefined}
+      onClick={() => onReveal(target, true)}>
+      <span aria-hidden="true" className="memory-timeline-label">{title}</span>
+    </button>)}
+  </div>;
+}
+
+function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, pulse, waiting, indexError, formatTurnTime, onAddNote }) {
   const { t } = useT();
   if (!session) return <div className="transcript-empty" role="status">
     <h1>{t(waiting ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No conversations to display")}</h1>
@@ -79,7 +104,7 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
       {from > 0 && <button type="button" className="secondary-button transcript-earlier" onClick={onEarlier}>{t("Show earlier turns")} · {from}</button>}
       {turns.slice(from).map((turn) => {
       const id = turnTarget(turn.turn_index);
-      const entry = <ConversationText text={turn.text} />;
+      const entry = <ConversationText text={turn.text} attachments={turn.role === "user" || turn.role === "assistant"} />;
       const date = new Date((turn.timestamp ?? NaN) * 1000);
       const hasTime = Number.isFinite(date.getTime());
       const hasActions = onAddNote && ["user", "assistant", "agent_handoff"].includes(turn.role);
@@ -89,6 +114,7 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
           if (event.target.closest("a, button, input, textarea, select, summary, [role='button'], [contenteditable='true']")) return;
           onAddNote(turn, event.currentTarget, new DOMRect(event.clientX, event.clientY, 0, 0));
         } : undefined}>
+        {highlighted === id && <span key={pulse} className="transcript-anchor-pulse" aria-hidden="true" />}
         <div className="transcript-message">
           <header className="transcript-role">
             {turn.role === "assistant" && <span className="transcript-avatar" aria-hidden="true"><Sparkles size={15} /></span>}
@@ -133,6 +159,7 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
         const quote = cleanText(quotes[memory.id] ?? memory.source_evidence);
         return <article className="transcript-entry transcript-quote" id={id} key={id} tabIndex={-1}
           data-referenced="true" data-highlighted={highlighted === id}>
+          {highlighted === id && <span key={pulse} className="transcript-anchor-pulse" aria-hidden="true" />}
           <header className="transcript-role"><span>{t(quote ? "Source excerpt" : "Indexed memory")}</span></header>
           <blockquote><ConversationText text={quote} verbatim /></blockquote>
         </article>;
@@ -154,6 +181,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const [searchTranscript, setSearchTranscript] = useState(false);
   const [indexedOnly, setIndexedOnly] = useState(false);
   const [overview, setOverview] = useState(emptyIndex);
+  const [appliedHarness, setAppliedHarness] = useState(null);
   const [loading, setLoading] = useState(true);
   const [indexError, setIndexError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -168,6 +196,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const [chainFailed, setChainFailed] = useState(false);
   const [pageFailure, setPageFailure] = useState(null);
   const [highlighted, setHighlighted] = useState(null);
+  const [pulse, setPulse] = useState(0);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const [machines, setMachines] = useState({});
   const [wikiReader, setWikiReader] = useState(null);
@@ -178,6 +207,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const actionTrigger = useRef(null);
   const annotationToSettings = useRef(false);
   const transcriptView = useRef(null);
+  const sessionList = useRef(null);
+  const harnessDirection = useRef(1);
   const annotationList = useRef(null);
   const annotationTail = useRef(null);
   const detailToggle = useRef(null);
@@ -221,6 +252,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
         const result = await daemonRequest("/v1/memory/chain?" + indexKey, { signal: controller.signal });
         if (controller.signal.aborted) return;
         setOverview(result);
+        const direction = harnessDirection.current;
+        setAppliedHarness((previous) => (previous?.value ?? "") === harness ? previous : { value: harness, direction });
         setIndexError(false);
       } catch {
         if (!controller.signal.aborted) setIndexError(true);
@@ -229,7 +262,19 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       }
     }, personal && !searchTranscript ? 45 : 125);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [active, indexKey, personal, revision, searchTranscript, tokenRevision]);
+  }, [active, indexKey, harness, personal, revision, searchTranscript, tokenRevision]);
+
+  useLayoutEffect(() => {
+    const viewport = sessionList.current;
+    if (!appliedHarness || !viewport) return;
+    viewport.scrollTop = 0;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const animation = viewport.firstElementChild.animate([
+      { opacity: .48, transform: "translateX(" + (appliedHarness.direction * 10) + "px)" },
+      { opacity: 1, transform: "translateX(0)" },
+    ], { duration: 230, easing: "cubic-bezier(.2, .72, .25, 1)" });
+    return () => animation.cancel();
+  }, [appliedHarness]);
 
   useEffect(() => {
     if (!hub || !active) return;
@@ -359,12 +404,13 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   }, [active, sessionId, memories, tokenRevision, wikiReader, transcriptAvailable, filter]);
 
   const references = useMemo(() => {
-    const turns = transcript ?? [];
+    const turns = (transcript ?? []).filter((turn) => originalSession(turn, sessionId) === sessionId);
+    const bySourceTurn = new Map(turns.map((turn) => [originalTurn(turn), turn]));
     return new Map(memories.map((memory) => {
       const quote = cleanText(quotes[memory.id] ?? memory.source_evidence);
-      const matches = quote ? turns.filter((entry) => originalSession(entry, sessionId) === sessionId && entry.text.includes(quote)) : [];
-      const turn = matches.find((entry) => originalTurn(entry) === memory.source_turn_index)?.turn_index
-        ?? (matches.length === 1 ? matches[0].turn_index : undefined);
+      const anchored = bySourceTurn.get(memory.source_turn_index);
+      const matches = !anchored && quote ? turns.filter((entry) => entry.text.includes(quote)) : [];
+      const turn = anchored?.turn_index ?? (matches.length === 1 ? matches[0].turn_index : undefined);
       return [memory.id, turn === undefined ? (quote ? evidenceTarget(memory.id) : null) : turnTarget(turn)];
     }));
   }, [memories, quotes, transcript, sessionId]);
@@ -391,14 +437,14 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     }
   }, [active, transcript, sessionId, from, wikiReader]);
 
-  function revealSource(target) {
+  function revealSource(target, smooth = false) {
     if (!target) return;
     const element = document.getElementById(target);
     if (!element) {
       const index = transcript?.findIndex((turn) => turnTarget(turn.turn_index) === target) ?? -1;
       if (index >= 0 && index < from) {
         setVisibleTurns(transcript.length - index + 12);
-        setPendingJump(target);
+        setPendingJump({ target, smooth });
       }
       return;
     }
@@ -407,16 +453,17 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     const scroll = transcriptView.current;
     if (!scroll) return;
     const top = element.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
-    scrollTranscript(scroll, top - Math.min(scroll.clientHeight * 0.16, 72));
+    scrollTranscript(scroll, top - Math.min(scroll.clientHeight * 0.16, 72), smooth);
     setHighlighted(target);
+    setPulse((previous) => previous + 1);
     requestAnimationFrame(() => element.focus({ preventScroll: true }));
     if (sidebar.narrow) {
       setRightOpen(false);
     }
   }
   useLayoutEffect(() => {
-    if (pendingJump && document.getElementById(pendingJump)) {
-      revealSource(pendingJump);
+    if (pendingJump && document.getElementById(pendingJump.target)) {
+      revealSource(pendingJump.target, pendingJump.smooth);
       setPendingJump(null);
     }
   }, [pendingJump, from]);
@@ -529,51 +576,58 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
           {t("Search transcripts")}
         </button>}
       </div>
-      <div className="session-filters">
-        <OptionMenu label={t("Filter harnesses")} className="agent-filter" value={harness} options={harnessOptions} onChange={(next) => { setExternalSessionId(null); setHarness(next); }} />
-        <button type="button" className="icon-button indexed-filter" aria-label={t("With memories only")} title={t("With memories only")}
-          aria-pressed={indexedOnly} onClick={() => setIndexedOnly((value) => !value)}><ListFilter size={17} /></button>
-      </div>
       <div className="sidebar-title transcript-sidebar-title"><h2>{t("Projects")}</h2>
-        <button type="button" className="icon-button" title={t("Refresh conversations")} aria-label={t("Refresh conversations")} onClick={() => setRevision((value) => value + 1)}><History size={15} /></button>
+        <div className="transcript-sidebar-tools">
+          <button type="button" className="icon-button indexed-filter" aria-label={t("With memories only")} title={t("With memories only")}
+            aria-pressed={indexedOnly} onClick={() => setIndexedOnly((value) => !value)}><ListFilter size={16} /></button>
+          <button type="button" className="icon-button" title={t("Refresh conversations")} aria-label={t("Refresh conversations")} onClick={() => setRevision((value) => value + 1)}><History size={15} /></button>
+        </div>
       </div>
-      <div className="session-list desk-sessions">
-        {[...projects].map(([project, entries]) => <details className="project-group" key={project} open>
-          <summary><Folder size={15} /><span>{project}</span><ChevronDown size={13} /></summary>
-          <div>{entries.map((segments) => {
-            const latest = segments[0];
-            const session = segments.find((entry) => entry.session_id === sessionId) ?? latest;
-            const grouped = segments.length > 1 &&
-              !segments.every((entry) => loadedSegments?.includes(entry.session_id));
-            return <div key={latest.native_thread_id ?? latest.session_id} className={grouped ? "session-group-row" : undefined}>
-              <button className="session-item" title={titleFor(session)}
-                aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
-                <span className="session-item-title">{titleFor(session)}</span>
-                <small className="session-item-meta"><span className="agent-badge" data-agent={session.agent_product}>{harnessLabel(session.agent_product)}</span>
-                  <span className="session-machine">{machineName(session)}</span><time>{fmt(session.last_active_at)}</time></small>
-              </button>
-              {grouped && <Menu.Root modal={false}>
-                <Menu.Trigger asChild>
-                  <button className="icon-button session-segments" type="button" title={t("Conversation segments")}
-                    aria-label={t("Conversation segments")}><History size={14} /></button>
-                </Menu.Trigger>
-                <Menu.Portal>
-                  <Menu.Content className="option-list" align="start" sideOffset={6} aria-label={t("Conversation segments")}>
-                    <Menu.RadioGroup value={session.session_id} onValueChange={(id) => selectSession(id)}>
-                      {segments.map((segment, index) => <Menu.RadioItem className="option-item" value={segment.session_id} key={segment.session_id}>
-                        <span>{index === 0 ? t("Latest segment") : t("Earlier segment")}</span>
-                        <small>{fmt(segment.last_active_at)}</small>
-                      </Menu.RadioItem>)}
-                    </Menu.RadioGroup>
-                  </Menu.Content>
-                </Menu.Portal>
-              </Menu.Root>}
-            </div>;
-          })}</div>
-        </details>)}
-        {!listed.length && <p className="panel-empty">{t(loading ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No matching conversations")}</p>}
-        {overview.next_offset != null && <button type="button" className="text-button" onClick={loadMoreSessions}>{t("Load earlier conversations")}</button>}
+      <div className="session-list desk-sessions" ref={sessionList}>
+        <div className="desk-session-entries">
+          {[...projects].map(([project, entries]) => <details className="project-group" key={project} open>
+            <summary><Folder size={15} /><span>{project}</span><ChevronDown size={13} /></summary>
+            <div>{entries.map((segments) => {
+              const latest = segments[0];
+              const session = segments.find((entry) => entry.session_id === sessionId) ?? latest;
+              const grouped = segments.length > 1 &&
+                !segments.every((entry) => loadedSegments?.includes(entry.session_id));
+              return <div key={latest.native_thread_id ?? latest.session_id} className={grouped ? "session-group-row" : undefined}>
+                <button className="session-item" title={titleFor(session)}
+                  aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
+                  <span className="session-item-title">{titleFor(session)}</span>
+                  <small className="session-item-meta"><span className="session-harness"><HarnessIcon agent={session.agent_product} size={16} />{harnessLabel(session.agent_product)}</span>
+                    <span className="session-machine">{machineName(session)}</span><time>{fmt(session.last_active_at)}</time></small>
+                </button>
+                {grouped && <Menu.Root modal={false}>
+                  <Menu.Trigger asChild>
+                    <button className="icon-button session-segments" type="button" title={t("Conversation segments")}
+                      aria-label={t("Conversation segments")}><History size={14} /></button>
+                  </Menu.Trigger>
+                  <Menu.Portal>
+                    <Menu.Content className="option-list" align="start" sideOffset={6} aria-label={t("Conversation segments")}>
+                      <Menu.RadioGroup value={session.session_id} onValueChange={(id) => selectSession(id)}>
+                        {segments.map((segment, index) => <Menu.RadioItem className="option-item" value={segment.session_id} key={segment.session_id}>
+                          <span>{index === 0 ? t("Latest segment") : t("Earlier segment")}</span>
+                          <small>{fmt(segment.last_active_at)}</small>
+                        </Menu.RadioItem>)}
+                      </Menu.RadioGroup>
+                    </Menu.Content>
+                  </Menu.Portal>
+                </Menu.Root>}
+              </div>;
+            })}</div>
+          </details>)}
+          {!listed.length && <p className="panel-empty">{t(loading ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No matching conversations")}</p>}
+          {overview.next_offset != null && <button type="button" className="text-button" onClick={loadMoreSessions}>{t("Load earlier conversations")}</button>}
+        </div>
       </div>
+      <HarnessRotaryTuner options={harnessOptions} value={harness} available={active && sidebar.open}
+        onChange={(next, direction) => {
+          harnessDirection.current = direction;
+          setExternalSessionId(null);
+          setHarness(next);
+        }} />
       {(!personal || (indexError && onOpenSettings)) && <div className="sidebar-footer transcript-footer">
         {indexError && onOpenSettings && <button type="button" className="text-button" onClick={onOpenSettings}><Settings2 size={15} />{t("Connection settings")}</button>}
         {!personal && <button type="button" className="locale-toggle" aria-label={t("Switch interface language")} onClick={() => setLanguage(language === "en" ? "zh-CN" : "en")}>
@@ -618,6 +672,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
             onClick={() => { sidebar.closeOverlay(); setRightOpen(!rightOpen); }}><PanelRight size={18} /></button>
         </div>
       </header>
+      {!wikiReader && !!transcript?.length && <MemoryTimeline transcript={transcript}
+        annotations={annotations} references={references} highlighted={highlighted} onReveal={revealSource} />}
       {wikiReader && <WikiDocument key={wikiReader.slug} slug={wikiReader.slug} revision={revision} tokenRevision={tokenRevision}
         onOpenSource={openWikiSource} onContentChange={onContentChange} harnessLabel={harnessLabel} />}
       {!wikiReader && currentChain?.transcript_partial && <div className="transcript-location">
@@ -641,7 +697,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
           setVisibleTurns((count) => count + 44);
         }}
           pendingTranscript={pendingTranscript} unavailable={personal && !pendingTranscript && !transcript?.length} memories={memories} quotes={quotes}
-          references={references} highlighted={highlighted} waiting={selected ? !currentChain && !chainFailed : loading} indexError={indexError}
+          references={references} highlighted={highlighted} pulse={pulse} waiting={selected ? !currentChain && !chainFailed : loading} indexError={indexError}
           formatTurnTime={fmt}
           onAddNote={personal && selectedSession ? (turn, trigger, anchor = trigger.getBoundingClientRect()) => {
             const owner = originalSession(turn, sessionId);

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="amem-bg-indigo" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#283552" />
+      <stop offset="52%" stop-color="#172038" />
+      <stop offset="100%" stop-color="#0E1426" />
+    </linearGradient>
+    <radialGradient id="amem-glow" cx="50%" cy="46%" r="50%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="amem-bd" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2E8F0" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#amem-bg-indigo)" stroke="url(#amem-bd)" stroke-width="1.5" />
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#amem-glow)" />
+  <g transform="rotate(-38 64 64)">
+    <path d="M 28.8 66.4 A 39.0 26.5 0 1 1 98.4 74.7 A 36.2 22.8 0 1 0 28.8 66.4 Z" fill="#F8FAFC" />
+    <path d="M 99.2 61.6 A 39.0 26.5 0 1 1 29.6 53.3 A 36.2 22.8 0 1 0 99.2 61.6 Z" fill="#F8FAFC" />
+    <path d="M 43.8 53.2 A 24.5 17.5 0 0 1 85.1 52.0 A 22.3 15.5 0 0 0 43.8 53.2 Z" fill="#F8FAFC" opacity="0.88" />
+    <path d="M 84.2 74.8 A 24.5 17.5 0 0 1 42.9 76.0 A 22.3 15.5 0 0 0 84.2 74.8 Z" fill="#F8FAFC" opacity="0.88" />
+  </g>
+  <circle cx="64" cy="64" r="10.5" fill="#F8FAFC" />
+  <circle cx="81.5" cy="46.5" r="5.2" fill="#FF6347" />
+</svg>
