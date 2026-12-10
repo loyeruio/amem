@@ -7,10 +7,12 @@
   </picture>
 </p>
 <h1 align="center">Amem</h1>
+<p align="center"><strong>Amem（Agent Memory）— Agent 的统一记忆中枢。</strong></p>
 <p align="center">在 Claude Code 聊过的事，换到 Codex、Cursor 或 Cline 还能接着做。Amem 通过 MCP 让这些工具共用一份本地记忆。</p>
 
 <p align="center">
   <a href="./LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-475569"></a>
+  <a href="https://www.npmjs.com/package/@loyeruio/amem"><img alt="npm 最新版本" src="https://img.shields.io/npm/v/@loyeruio/amem?label=npm&amp;color=475569"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-475569">
   <img alt="MCP：stdio" src="https://img.shields.io/badge/MCP-stdio-475569">
   <img alt="平台：Windows、Linux、macOS" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569">
@@ -43,7 +45,7 @@
 npm i -g @loyeruio/amem && amem up
 ```
 
-npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm。macOS 用户可按下方步骤从源码构建。
+npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm。macOS 用户可查看 GitHub Releases，或按下方步骤从源码构建。
 
 **2. 接上你常用的工具**
 
@@ -153,7 +155,7 @@ flowchart LR
     M --> U[网页工作台]
 ```
 
-Windows x64 和 Linux x64 已提供预编译包。macOS（Apple Silicon、Intel）已配置 CI 构建，二进制待发布。
+CI 构建覆盖 Windows x64、Linux x64 和 macOS（Apple Silicon、Intel）。各版本的二进制文件以 GitHub Releases 中列出的文件为准。
 
 ## 一起改进
 

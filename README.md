@@ -7,10 +7,12 @@
   </picture>
 </p>
 <h1 align="center">Amem</h1>
+<p align="center"><strong>Amem (Agent Memory) — The Unified Memory Hub for AI Agents.</strong></p>
 <p align="center">Pick up in Codex, Cursor, or Cline where you left off in Claude Code. Amem gives them one local memory layer over MCP.</p>
 
 <p align="center">
   <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-475569"></a>
+  <a href="https://www.npmjs.com/package/@loyeruio/amem"><img alt="Latest version on npm" src="https://img.shields.io/npm/v/@loyeruio/amem?label=npm&amp;color=475569"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-475569">
   <img alt="MCP: stdio" src="https://img.shields.io/badge/MCP-stdio-475569">
   <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569">
@@ -43,7 +45,7 @@
 npm i -g @loyeruio/amem && amem up
 ```
 
-The npm package includes the Windows x64 and Linux x64 binaries. Installation downloads only from npm. On macOS, use the source build below.
+npm includes the Windows x64 and Linux x64 binaries. Installs and updates download only from npm. On macOS, check GitHub Releases or build from source below.
 
 **2. Add Amem to your client**
 
@@ -153,7 +155,7 @@ flowchart LR
     M --> U[Web workspace]
 ```
 
-Prebuilt binaries are available for Windows x64 and Linux x64. CI targets for macOS on Apple silicon and Intel are configured, with binaries pending.
+CI builds for Windows x64, Linux x64, and macOS (Apple silicon and Intel). Check the assets on GitHub Releases for binaries available in each version.
 
 ## Contributing
 
