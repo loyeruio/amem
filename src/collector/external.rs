@@ -10,7 +10,12 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
-const ADAPTERS: &[&str] = &["openclaw", "hermes", "zcode", "mimo-code", "minimax-code"];
+pub(crate) const QCLAW: &str = "qclaw";
+pub(crate) const QWEN_WORK: &str = "qwen-work";
+const ADAPTERS: &[&str] = &["openclaw", "hermes", "zcode", "mimo-code", "minimax-code", QCLAW, QWEN_WORK];
+
+#[path = "qwen_work.rs"]
+mod qwen_work;
 
 pub(crate) fn supported(adapter: &str) -> bool {
     ADAPTERS.contains(&adapter)
@@ -77,6 +82,18 @@ pub(crate) fn default_sources() -> Vec<CollectorSource> {
             ("hermes", "~/.hermes/profiles".into()),
         ]);
     }
+    paths.push((QCLAW, "~/.qclaw/agents".into()));
+    if let Some(root) = absolute("QCLAW_DIR") {
+        paths.push((QCLAW, root));
+    }
+    let app_dirs = directories::BaseDirs::new();
+    if let Some(base) = &app_dirs {
+        for directory in [base.config_dir(), base.data_local_dir()] {
+            paths.push((QCLAW, directory.join("QClaw/openclaw/agents")));
+            paths.push((QCLAW, directory.join("QClaw/.qclaw/agents")));
+            paths.push((QWEN_WORK, directory.join("QwenWorkCN/data/agents.db")));
+        }
+    }
     paths
         .into_iter()
         .map(|(adapter, path)| CollectorSource {
@@ -92,7 +109,8 @@ pub(super) fn database(adapter: &str, path: &Path) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     match adapter {
-        "openclaw" => name == "openclaw-agent.sqlite",
+        "openclaw" | QCLAW => name == "openclaw-agent.sqlite",
+        QWEN_WORK => name == "agents.db",
         "hermes" => name == "state.db",
         "zcode" => name == "db.sqlite",
         "mimo-code" => {
@@ -114,9 +132,8 @@ pub(super) fn candidate(adapter: &str, root: &Path, path: &Path) -> bool {
     };
     if relative.as_os_str().is_empty() {
         return match adapter {
-            "openclaw" => {
-                database(adapter, path) || path.extension().is_some_and(|ext| ext == "jsonl")
-            }
+            "openclaw" | QCLAW => database(adapter, path) || is_jsonl(path),
+            QWEN_WORK => database(adapter, path),
             "hermes" | "zcode" | "mimo-code" => true,
             "minimax-code" => path
                 .file_name()
@@ -126,13 +143,11 @@ pub(super) fn candidate(adapter: &str, root: &Path, path: &Path) -> bool {
     }
     let parts: Vec<_> = relative.iter().collect();
     match (adapter, parts.as_slice()) {
-        ("openclaw", [_, dir, _] | [dir, _]) if dir == &"agent" => database(adapter, path),
-        ("openclaw", [_, dir, _] | [dir, _]) if dir == &"sessions" => {
-            path.extension().is_some_and(|ext| ext == "jsonl")
-        }
-        ("openclaw", [_]) if root.file_name().is_some_and(|name| name == "sessions") => {
-            path.extension().is_some_and(|ext| ext == "jsonl")
-        }
+        ("openclaw" | QCLAW, [_, dir, _] | [dir, _]) if dir == &"agent" => database(adapter, path),
+        ("openclaw" | QCLAW, [_, dir, _] | [dir, _]) if dir == &"sessions" => is_jsonl(path),
+        ("openclaw" | QCLAW, [_]) if root.file_name().is_some_and(|name| name == "sessions") => is_jsonl(path),
+        (QWEN_WORK, [dir, _]) if dir == &"data" => database(adapter, path),
+        (QWEN_WORK, [_]) => database(adapter, path),
         ("hermes", [_] | [_, _]) | ("mimo-code", [_]) | ("zcode", [_]) => database(adapter, path),
         ("minimax-code", [year, month, day, session, file]) => {
             [(*year, 4), (*month, 2), (*day, 2)]
@@ -324,7 +339,7 @@ fn jsonl(path: &Path, adapter: &str) -> Result<(Session, Vec<TranscriptTurn>)> {
         let Ok(entry) = serde_json::from_slice::<Value>(&row) else {
             continue;
         };
-        if adapter == "openclaw" {
+        if matches!(adapter, "openclaw" | QCLAW) {
             openclaw.push(entry);
         } else if let Some(turn) = visible_turn(
             entry.get("message").unwrap_or(&entry),
@@ -341,7 +356,7 @@ fn jsonl(path: &Path, adapter: &str) -> Result<(Session, Vec<TranscriptTurn>)> {
             turns.push(turn);
         }
     }
-    if adapter == "openclaw" {
+    if matches!(adapter, "openclaw" | QCLAW) {
         let id = openclaw
             .id
             .take()
@@ -455,7 +470,8 @@ fn hermes_messages(db: &Connection, id: &str) -> Result<Vec<TranscriptTurn>> {
 
 fn database_sessions(db: &Transaction<'_>, adapter: &str) -> Result<Vec<Session>> {
     let sql = match adapter {
-        "openclaw" => String::from(
+        QWEN_WORK => return qwen_work::sessions(db),
+        "openclaw" | QCLAW => String::from(
             "SELECT session_id,NULL,display_name,COALESCE(started_at,created_at)/1000,
                     MAX(updated_at,COALESCE(transcript_updated_at,0))/1000,
                     max(updated_at,coalesce(transcript_updated_at,0))
@@ -493,7 +509,8 @@ fn database_sessions(db: &Transaction<'_>, adapter: &str) -> Result<Vec<Session>
 
 fn database_turns(db: &Connection, adapter: &str, id: &str) -> Result<Vec<TranscriptTurn>> {
     match adapter {
-        "openclaw" => Ok(openclaw_read(db, id)?.turns()),
+        "openclaw" | QCLAW => Ok(openclaw_read(db, id)?.turns()),
+        QWEN_WORK => qwen_work::turns(db, id),
         "hermes" => hermes_messages(db, id),
         _ => super::opencode::read_messages(db, id),
     }
@@ -578,7 +595,7 @@ pub(super) fn index(store: &SqliteStore, path: &Path, adapter: &str) -> Result<u
     if is_jsonl(path) {
         let (session, turns) = jsonl(path, adapter)?;
         let id = format!("{adapter}:{}", session.id);
-        if adapter == "openclaw"
+        if matches!(adapter, "openclaw" | QCLAW)
             && store.session_source(&id)?.is_some_and(|(_, path)| {
                 let path = Path::new(&path);
                 database(adapter, path) && path.is_file()
@@ -601,7 +618,7 @@ pub(super) fn index(store: &SqliteStore, path: &Path, adapter: &str) -> Result<u
             present.push(id);
             continue;
         }
-        let turns = if adapter == "openclaw" {
+        let turns = if matches!(adapter, "openclaw" | QCLAW) {
             let mut transcript = openclaw_read(&snapshot, &session.id)?;
             session.workspace = transcript.workspace.take();
             session.title = transcript.title.take().or(session.title);
@@ -659,6 +676,63 @@ mod tests {
         index(&store, &path, "zcode").unwrap();
         assert!(store.session_source("zcode:s1").unwrap().is_none());
         drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qclaw_reuses_openclaw_dialogue_with_its_own_brand() {
+        let root = std::env::temp_dir().join(format!("amem-qclaw-{}", ulid::Ulid::new()));
+        let path = root.join("main/sessions/chat.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, concat!(
+            r#"{"type":"session","id":"chat","cwd":"/work/desk","timestamp":"2026-09-08T00:00:00Z"}"#, "\n",
+            r#"{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"Office handoff"}]}}"#, "\n",
+            r#"{"type":"message","id":"a","parentId":"u","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"Ready to share"}]}}"#, "\n",
+        )).unwrap();
+        assert!(candidate(QCLAW, &root, &path));
+        let store = SqliteStore::open(&root.join("amem.db")).unwrap();
+        assert_eq!(index(&store, &path, QCLAW).unwrap(), 1);
+        let turns = read(&path, QCLAW, "qclaw:chat").unwrap();
+        assert_eq!(turns[0].text, "Office handoff");
+        assert_eq!(turns[1].text, "Ready to share");
+        assert!(read(&path, QCLAW, "openclaw:chat").is_err());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qwen_work_indexes_live_wal_and_legacy_records() {
+        let root = std::env::temp_dir().join(format!("amem-qwen-work-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("agents.db");
+        let producer = Connection::open(&path).unwrap();
+        producer.execute_batch(r#"
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE projects(id TEXT, path TEXT);
+            CREATE TABLE chats(id TEXT, name TEXT, project_id TEXT, worktree_path TEXT, deleted_at INTEGER, created_at INTEGER, updated_at INTEGER);
+            CREATE TABLE sub_chats(id TEXT, chat_id TEXT, session_id TEXT, updated_at INTEGER, messages TEXT);
+            CREATE TABLE messages(sub_chat_id TEXT, role TEXT, parts TEXT, searchable_text TEXT, sequence INTEGER);
+            INSERT INTO projects VALUES('p','/work/desk');
+            INSERT INTO chats VALUES('task','Office task','p','',NULL,1788846600,1788846601);
+            INSERT INTO sub_chats VALUES('new','task','native',1788846601,'[]');
+            INSERT INTO sub_chats VALUES('old','task',NULL,1788846601,'[{"role":"user","content":"Legacy task"}]');
+            INSERT INTO messages VALUES('new','user','[{"type":"text","text":"Check the budget"}]',NULL,1);
+            INSERT INTO messages VALUES('new','assistant','[{"type":"thinking","text":"private"},{"type":"output_text","text":"Budget is ready"}]',NULL,2);
+        "#).unwrap();
+        let store = SqliteStore::open(&root.join("amem.db")).unwrap();
+        assert!(candidate(QWEN_WORK, &path, &path));
+        assert_eq!(index(&store, &path, QWEN_WORK).unwrap(), 2);
+        let turns = read(&path, QWEN_WORK, "qwen-work:new").unwrap();
+        assert_eq!(turns[1].text, "Budget is ready");
+        assert_eq!(read(&path, QWEN_WORK, "qwen-work:old").unwrap()[0].text, "Legacy task");
+        producer.execute("INSERT INTO messages VALUES('new','user',NULL,'Revised budget',3)", []).unwrap();
+        assert_eq!(index(&store, &path, QWEN_WORK).unwrap(), 1);
+        assert_eq!(read(&path, QWEN_WORK, "qwen-work:new").unwrap()[2].text, "Revised budget");
+        producer.execute("UPDATE chats SET deleted_at=1", []).unwrap();
+        assert!(index(&store, &path, QWEN_WORK).unwrap() > 0);
+        assert!(read(&path, QWEN_WORK, "qwen-work:new").unwrap().is_empty());
+        drop(store);
+        drop(producer);
         std::fs::remove_dir_all(root).unwrap();
     }
 

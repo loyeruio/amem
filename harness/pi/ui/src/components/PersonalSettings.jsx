@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
+import HelpTip, { keepDialogOpenForHelp } from "./HelpTip.jsx";
+import OptionMenu from "./OptionMenu.jsx";
 import { X } from "../icons.js";
 import AnnotationActions from "./AnnotationActions.jsx";
 import PromptEditor from "./PromptEditor.jsx";
@@ -12,6 +14,29 @@ const groups = [
   ["reranker", "Reranker", "Moves the most relevant matches to the top."],
 ];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const modelTestErrors = {
+  dimensions: "The returned vector length does not match the configured dimensions.",
+  key_required: "Enter the API key for this endpoint.",
+  timeout: "The model did not respond in time.",
+  unreachable: "Could not connect to the model API. Check the address and network.",
+  invalid_response: "The response does not match this model type.",
+  authentication: "The model provider rejected the credentials or permissions.",
+  not_found: "The model or API path was not found. Check the base URL and model name.",
+  rate_limited: "The provider rate-limited the test. Check the quota or try again later.",
+  rejected: "The provider rejected the test. Check the model settings and quota.",
+};
+function storageSize(bytes, language) {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const index = bytes < 1024 ? 0 : Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return new Intl.NumberFormat(language, { maximumFractionDigits: index ? 1 : 0 })
+    .format(bytes / 1024 ** index) + " " + units[index];
+}
+
+const languageChoices = [
+  { value: "zh-CN", label: "简体中文" },
+  { value: "en", label: "English" },
+];
+
 const tabs = [
   ["prompts", "Prompts"],
   ["models", "Models"],
@@ -21,17 +46,23 @@ const tabs = [
 ];
 
 export default function PersonalSettings({ onClose, onSaved, initialTab = "prompts" }) {
-  const { t } = useT();
+  const { t, language, setLanguage } = useT();
   const id = useId();
   const scroll = useRef(null);
   const [tab, setTab] = useState(() => tabs.some(([value]) => value === initialTab) ? initialTab : tabs[0][0]);
   const [settings, setSettings] = useState(null);
   const [moveTo, setMoveTo] = useState("");
+  const [storage, setStorage] = useState(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [ollama, setOllama] = useState(null);
   const [checkingOllama, setCheckingOllama] = useState(false);
+  const [testingModel, setTestingModel] = useState(null);
+  const [modelTests, setModelTests] = useState({});
+  const currentProbe = useRef(null);
+
+  useEffect(() => () => currentProbe.current?.abort(), []);
 
   function selectTab(value) {
     setTab(value);
@@ -45,7 +76,23 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     return () => controller.abort();
   }, []);
 
+  const dataDir = settings?.data_dir;
+  useEffect(() => {
+    if (tab !== "storage" || !dataDir) return;
+    const controller = new AbortController();
+    setStorage(null);
+    daemonRequest("/v1/personal/storage-usage", { signal: controller.signal })
+      .then((usage) => {
+        if (!controller.signal.aborted) setStorage(usage);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setStorage({ unavailable: true });
+      });
+    return () => controller.abort();
+  }, [tab, dataDir]);
+
   const editModel = (group, key, value) => {
+    setModelTests((current) => ({ ...current, [group]: null }));
     setSettings((current) => ({ ...current, [group]: { ...current[group], [key]: value } }));
   };
   const editSource = (index, key, value) => {
@@ -69,6 +116,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
       }
       if (!current) throw new Error(t("Amem is still reconnecting."));
       setSettings(current);
+      setModelTests({});
       if (path.endsWith("/data") && current.data_dir === settings.data_dir) {
         throw new Error(t("The library is still in its original location."));
       }
@@ -85,6 +133,34 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     return [group, { ...model, dimensions: dimensions == null ? undefined : Number(dimensions), api_key: api_key?.trim() || undefined }];
   }));
 
+  async function testModel(name) {
+    if (currentProbe.current) return;
+    const controller = new AbortController();
+    currentProbe.current = controller;
+    setTestingModel(name);
+    setModelTests((current) => ({ ...current, [name]: null }));
+    try {
+      const result = await daemonRequest("/v1/personal/models/test", {
+        method: "POST", body: { kind: name, model: modelBody()[name] }, signal: controller.signal,
+      });
+      const message = result.ok
+        ? (result.dimensions ? t("Model test passed · {0} dimensions", [result.dimensions]) : t("Model test passed."))
+        : result.reason === "dimensions" && result.dimensions != null
+          ? t("Expected {0} dimensions, but the model returned {1}.", [settings.embedding.dimensions, result.dimensions])
+          : t(modelTestErrors[result.reason] ?? "The model test failed. Check the configuration.");
+      setModelTests((current) => ({ ...current, [name]: { ok: result.ok, message } }));
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      const message = cause.message.startsWith("Daemon 400:")
+        ? t("Check the API base URL, model name, and vector dimensions.")
+        : t("Could not complete the model test. Try again.");
+      setModelTests((current) => ({ ...current, [name]: { ok: false, message } }));
+    } finally {
+      currentProbe.current = null;
+      if (!controller.signal.aborted) setTestingModel(null);
+    }
+  }
+
   async function detectOllama() {
     setCheckingOllama(true);
     setError("");
@@ -95,6 +171,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
 
   function chooseOllama(model) {
     if (!model) return;
+    setModelTests((current) => ({ ...current, llm: null }));
     setSettings((current) => ({ ...current, llm: {
       ...current.llm, enabled: true, base_url: ollama.base_url, model, api_key: undefined,
     } }));
@@ -102,6 +179,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
 
   async function chooseOllamaEmbedding(model) {
     if (!model) return;
+    setModelTests((current) => ({ ...current, embedding: null }));
     setBusy(true);
     setError("");
     try {
@@ -117,13 +195,17 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
   return <Dialog.Root open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <Dialog.Portal>
       <Dialog.Overlay className="modal-backdrop" />
-      <Dialog.Content className="settings-modal settings-dialog personal-settings" aria-describedby={undefined}>
+      <Dialog.Content className="settings-modal settings-dialog personal-settings" aria-describedby={undefined} onEscapeKeyDown={keepDialogOpenForHelp}>
         <header className="personal-settings-heading">
           <div className="personal-settings-title">
             <Dialog.Title>{t("Personal settings")}</Dialog.Title>
             <span className="settings-version" title={t("System version")}>v{__AMEM_VERSION__}</span>
           </div>
-          <Dialog.Close className="icon-button" disabled={busy} aria-label={t("Close")} title={t("Close")}><X size={19} /></Dialog.Close>
+          <div className="personal-settings-controls">
+            <OptionMenu label={t("Switch interface language")} value={language} options={languageChoices}
+              onChange={setLanguage} menuClassName="dialog-option-list" />
+            <Dialog.Close className="icon-button" disabled={busy} aria-label={t("Close")} title={t("Close")}><X size={19} /></Dialog.Close>
+          </div>
         </header>
         <div className="personal-tabs" role="tablist" aria-label={t("Personal settings")} onKeyDown={(event) => {
           const index = tabs.findIndex(([value]) => value === tab);
@@ -149,27 +231,26 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
           <div role="tabpanel" id={id + "-panel-models"} aria-labelledby={id + "models"} hidden={tab !== "models"}>
             {settings && (
             <form onSubmit={(event) => save(event, "/v1/personal/models", "PUT", modelBody())}>
-              <fieldset disabled={busy}>
+              <fieldset disabled={busy || testingModel !== null}>
                 <legend>{t("Models")}</legend>
                 <p>{t("Browsing conversations, keyword search, and manual notes work without a model.")}</p>
                 <p>{t("A local model runs on your machine. Hosted models receive the text needed for a task and may bill you for usage.")}</p>
                 <p>{t("Leave the API key blank to keep the saved key.")}</p>
+                <p>{t("A test sends a short sample using the current fields. Use Save models to apply the configuration.")}</p>
                 <div className="model-local-preset">
                   <button type="button" className="secondary-button" disabled={checkingOllama} onClick={detectOllama}>
                     {t(checkingOllama ? "Checking Ollama…" : "Find local Ollama models")}
                   </button>
-                  {ollama?.models?.length > 0 && <label>{t("Use Ollama as the language model")}
-                    <select defaultValue="" onChange={(event) => chooseOllama(event.target.value)}>
-                      <option value="">{t("Choose an installed model")}</option>
-                      {ollama.models.map((name) => <option key={name} value={name}>{name}</option>)}
-                    </select>
-                  </label>}
-                  {ollama?.models?.length > 0 && <label>{t("Use Ollama for embeddings")}
-                    <select defaultValue="" onChange={(event) => chooseOllamaEmbedding(event.target.value)}>
-                      <option value="">{t("Choose an installed model")}</option>
-                      {ollama.models.map((name) => <option key={name} value={name}>{name}</option>)}
-                    </select>
-                  </label>}
+                  {ollama?.models?.length > 0 && [
+                    ["llm", "Use Ollama as the language model", chooseOllama],
+                    ["embedding", "Use Ollama for embeddings", chooseOllamaEmbedding],
+                  ].map(([group, caption, onChange]) => <div className="model-preset-choice" key={group}>
+                    <span>{t(caption)}</span>
+                    <OptionMenu label={t(caption)} value={settings[group].base_url === ollama.base_url ? settings[group].model : ""}
+                      options={ollama.models.map((name) => ({ value: name, label: name }))}
+                      placeholder={t("Choose an installed model")} disabled={busy || testingModel !== null}
+                      onChange={onChange} menuClassName="dialog-option-list" />
+                  </div>)}
                   {ollama && !ollama.models.length && <p role="status">{t(ollama.available
                     ? "Ollama is running. No models are installed."
                     : "Ollama is unavailable on this machine.")}</p>}
@@ -177,10 +258,17 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                 {groups.map(([name, label, purpose]) => <div className="personal-model" key={name}>
                   <div className="personal-model-heading">
                     <div><strong id={"personal-model-" + name}>{t(label)}</strong><p>{t(purpose)}</p></div>
-                    <button type="button" role="switch" className="model-switch" aria-labelledby={"personal-model-" + name}
-                      aria-checked={settings[name].enabled} onClick={() => editModel(name, "enabled", !settings[name].enabled)}>
-                      <span>{t(settings[name].enabled ? "Enabled" : "Disabled")}</span><i aria-hidden="true" />
-                    </button>
+                    <div className="personal-model-actions">
+                      <button type="button" className="secondary-button" onClick={() => testModel(name)}
+                        aria-label={t("Test {0}", [t(label)])}
+                        disabled={!settings[name].base_url.trim() || !settings[name].model.trim()}>
+                        {t(testingModel === name ? "Testing model…" : "Test model")}
+                      </button>
+                      <button type="button" role="switch" className="model-switch" aria-labelledby={"personal-model-" + name}
+                        aria-checked={settings[name].enabled} onClick={() => editModel(name, "enabled", !settings[name].enabled)}>
+                        <span>{t(settings[name].enabled ? "Enabled" : "Disabled")}</span><i aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
                   <label>{t("API base URL")}<input type="url" value={settings[name].base_url} onChange={(e) => editModel(name, "base_url", e.target.value)} /></label>
                   <label>{t("Model name")}<input value={settings[name].model} onChange={(e) => editModel(name, "model", e.target.value)} /></label>
@@ -194,6 +282,9 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                         onChange={(e) => editModel(name, "request_dimensions", e.target.checked)} />{t("Send dimensions to the API")}
                     </label>
                   </>}
+                  {modelTests[name] && <p className="personal-model-test-result" data-ok={modelTests[name].ok} role="status">
+                    {modelTests[name].message}
+                  </p>}
                 </div>)}
                 <button className="primary-button" type="submit">{t("Save models")}</button>
               </fieldset>
@@ -202,6 +293,11 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
           </div>
           <div role="tabpanel" id={id + "-panel-history"} aria-labelledby={id + "history"} hidden={tab !== "history"}>
             <fieldset>
+              <legend><span className="settings-help-heading">{t("Historical annotations")}
+                <HelpTip label={t("About historical annotations")}>
+                  {t("Generates memory notes from older conversations. Notes retain a link to the original conversation when available. The task uses your language model and may incur API charges.")}
+                </HelpTip>
+              </span></legend>
               <AnnotationActions active={tab === "history"} all />
             </fieldset>
           </div>
@@ -228,7 +324,15 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             <form onSubmit={(event) => save(event, "/v1/personal/data", "POST", { path: moveTo })}>
               <fieldset disabled={busy}>
                 <legend>{t("Local storage")}</legend>
-                <p className="personal-current-path">{settings.data_dir}</p>
+                <dl className="personal-storage-summary">
+                  <div><dt>{t("Library size")}</dt><dd role="status">
+                    {storage?.unavailable ? t("Unavailable") : !storage ? t("Calculating…") : storageSize(storage.bytes, language)}
+                  </dd></div>
+                  <div><dt>{t("Library directory")}</dt><dd className="personal-current-path">{settings.data_dir}</dd></div>
+                </dl>
+                <p>{t(storage?.partial
+                  ? "Some library files could not be read. The size shown is a lower bound."
+                  : "Total file size in the library directory. Original Harness logs stored elsewhere are excluded.")}</p>
                 <label>{t("New empty directory")}<input value={moveTo} onChange={(e) => setMoveTo(e.target.value)} required /></label>
                 <button className="secondary-button" type="submit">{t("Move library")}</button>
               </fieldset>

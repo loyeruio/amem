@@ -4,7 +4,7 @@ import ForceGraph3D from "3d-force-graph";
 import { forceCollide, forceX, forceY, forceZ } from "d3-force-3d";
 import { ACESFilmicToneMapping, BufferGeometry, Color, Float32BufferAttribute, MOUSE, Plane, Points, PointsMaterial, Raycaster, Vector2, Vector3 } from "three";
 import { createStarmap, mergeTopology } from "./starmapScene.js";
-import { chainDistances, frameMs, maxPullPixels, pullWeight, springStrength } from "./starmapMotion.js";
+import { chainDistances, frameMs, maxPullPixels, pullWeight, resistStarPull, springStrength, starReleasePoint } from "./starmapMotion.js";
 
 const idleOrbitDelay = 1500;
 const idleOrbitSpeed = 0.50;
@@ -300,6 +300,7 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
     let downPos = null;
     let drag = null;
     let spring = null;
+    const dragHomes = new WeakMap();
     const coordinates = ["x", "y", "z"];
     const pins = ["fx", "fy", "fz"];
     const readPoint = (node) => coordinates.map((key) => node[key]);
@@ -312,10 +313,10 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       return { node, rest, originalPins: [node.fx, node.fy, node.fz], point: [...rest], target: [...rest],
         velocity: [0, 0, 0], weight: pullWeight(distance), stiffness: springStrength(distance) };
     };
-    const stopSpring = () => {
+    const stopSpring = (settle = true) => {
       if (!spring) return;
       for (const { node, rest, originalPins } of spring.entries) {
-        paintPoint(node, rest);
+        if (settle) paintPoint(node, rest);
         [node.fx, node.fy, node.fz] = originalPins;
       }
       spring = null;
@@ -324,12 +325,12 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
     const animateSpring = (now) => {
       if (!spring?.moving) return;
       const dt = spring.last ? Math.min(1.5, (now - spring.last) / frameMs) : 1;
-      const damping = 0.79 ** dt;
       let moving = false;
-      for (const { node, point, target, velocity, stiffness } of spring.entries) {
+      for (const { node, point, target, velocity, stiffness, damping = .73 } of spring.entries) {
+        const dragFactor = damping ** dt;
         let active = false;
         for (let axis = 0; axis < 3; axis++) {
-          velocity[axis] = (velocity[axis] + (target[axis] - point[axis]) * stiffness * dt) * damping;
+          velocity[axis] = (velocity[axis] + (target[axis] - point[axis]) * stiffness * dt) * dragFactor;
           point[axis] += velocity[axis] * dt;
           if (Math.abs(target[axis] - point[axis]) > spring.tolerance || Math.abs(velocity[axis]) > spring.tolerance) active = true;
         }
@@ -371,30 +372,24 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       graph.controls().enabled = current.controlsEnabled;
       const { node, originalPins } = current;
       if (current.moved) {
-        if (spring) {
-          for (const entry of spring.entries) {
-            for (let axis = 0; axis < 3; axis++) {
-              if (!cancelled) entry.velocity[axis] += (entry.target[axis] - entry.rest[axis]) * 0.1;
-              entry.target[axis] = entry.rest[axis];
-            }
-          }
-          const anchor = springEntry(node, 1);
-          anchor.originalPins = originalPins;
-          if (cancelled) {
-            anchor.rest = current.origin;
-            anchor.target = [...anchor.rest];
-          } else {
-            anchor.velocity = current.pull.map((value) => -value * 0.04);
-          }
-          spring.entries.push(anchor);
-          spring.dragging = false;
-          spring.moving = true;
-        } else {
-          if (cancelled) paintPoint(node, current.origin);
+        const point = readPoint(node);
+        const rest = cancelled ? current.origin : starReleasePoint(point, current.home, current.range);
+        if (motionPreference.matches) {
+          stopSpring();
+          paintPoint(node, rest);
           [node.fx, node.fy, node.fz] = originalPins;
-          node.vx = node.vy = node.vz = 0;
-          positionsDirty = true;
+        } else {
+          const settle = spring ?? { entries: [], last: 0, tolerance: .22 * current.unitsPerPixel };
+          for (const entry of settle.entries) entry.target = entry.rest;
+          if (rest !== point) {
+            const anchor = springEntry(node, 1);
+            settle.entries.push({ ...anchor, rest, target: rest, originalPins, damping: .62, stiffness: .18 });
+          } else {
+            [node.fx, node.fy, node.fz] = originalPins;
+          }
+          spring = { ...settle, last: 0, dragging: false, moving: true };
         }
+        positionsDirty = true;
       }
       canvas.style.cursor = hovered ? "pointer" : "grab";
       if (canvas.hasPointerCapture(current.pointerId)) canvas.releasePointerCapture(current.pointerId);
@@ -405,16 +400,21 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       if (event.button !== 0 || !event.isPrimary || drag) return;
       downPos = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
       if (event.pointerType !== "mouse" || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
-      stopSpring();
       const node = pickAt(event);
       if (!node || ![node.x, node.y, node.z].every(Number.isFinite)) return;
+      stopSpring(false);
       const origin = new Vector3(node.x, node.y, node.z);
       graph.camera().getWorldDirection(dragNormal);
       dragPlane.setFromNormalAndCoplanarPoint(dragNormal, origin);
       if (!raycaster.ray.intersectPlane(dragPlane, planePoint)) return;
       dragOffset.copy(origin).sub(planePoint);
+      const camera = graph.camera();
+      const depth = -origin.clone().applyMatrix4(camera.matrixWorldInverse).z;
+      const unitsPerPixel = Math.max(.001, 2 * depth * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, graph.height()));
+      const range = Math.min(124, graph.height() * .19) * unitsPerPixel;
+      const point = readPoint(node);
       drag = { node, pointerId: event.pointerId, moved: false, controlsEnabled: graph.controls().enabled,
-        originalPins: [node.fx, node.fy, node.fz], origin: readPoint(node) };
+        originalPins: [node.fx, node.fy, node.fz], origin: point, home: dragHomes.get(node) ?? point, range, unitsPerPixel };
       graph.controls().enabled = false;
       canvas.style.cursor = "grabbing";
       canvas.setPointerCapture(event.pointerId);
@@ -427,31 +427,31 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
         if (!setPointerRay(event) || !raycaster.ray.intersectPlane(dragPlane, planePoint)) return;
         planePoint.add(dragOffset);
         const { node, origin } = drag;
-        if (!drag.moved && motion) {
-          const camera = graph.camera();
-          const depth = -new Vector3(...origin).applyMatrix4(camera.matrixWorldInverse).z;
-          const unitsPerPixel = 2 * depth * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, graph.height());
-          const entries = [];
-          for (const [id, distance] of chainDistances(node.id, topology.links, topology.nodes)) {
-            const neighbor = topology.nodes.get(id);
-            if (!readPoint(neighbor).every(Number.isFinite)) continue;
-            const entry = springEntry(neighbor, distance);
-            paintPoint(neighbor, entry.rest);
-            entries.push(entry);
+        if (!drag.moved) {
+          dragHomes.set(node, drag.home);
+          if (!motionPreference.matches) {
+            const entries = [];
+            for (const [id, distance] of chainDistances(node.id, topology.links, topology.nodes)) {
+              if (entries.length >= 56 || distance > 4) break;
+              const neighbor = topology.nodes.get(id);
+              if (!readPoint(neighbor).every(Number.isFinite)) continue;
+              const entry = springEntry(neighbor, distance);
+              paintPoint(neighbor, entry.rest);
+              entries.push(entry);
+            }
+            spring = { entries, limit: maxPullPixels * drag.unitsPerPixel, tolerance: .22 * drag.unitsPerPixel,
+              last: 0, dragging: true, moving: true };
           }
-          spring = { entries, limit: maxPullPixels * unitsPerPixel, tolerance: 0.1 * unitsPerPixel,
-            last: 0, dragging: true, moving: true };
         }
         drag.moved = true;
         userMoved = true;
-        const point = planePoint.toArray();
-        paintPoint(node, point);
+        const target = resistStarPull(planePoint.toArray(), drag.home, drag.range);
+        paintPoint(node, target);
         if (spring) {
-          const delta = point.map((value, axis) => value - origin[axis]);
-          const scale = Math.min(1, spring.limit / Math.max(0.001, Math.hypot(...delta)));
-          drag.pull = delta.map((value) => value * scale);
+          const delta = target.map((value, axis) => value - origin[axis]);
+          const scale = Math.min(1, spring.limit / Math.max(.001, Math.hypot(...delta)));
           for (const entry of spring.entries) {
-            for (let axis = 0; axis < 3; axis++) entry.target[axis] = entry.rest[axis] + drag.pull[axis] * entry.weight;
+            for (let axis = 0; axis < 3; axis++) entry.target[axis] = entry.rest[axis] + delta[axis] * scale * entry.weight;
           }
           spring.moving = true;
         }
@@ -664,7 +664,7 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       cancelLayout();
       cancelAnimationFrame(resizeFrame);
       cancelAnimationFrame(frame);
-      finishDrag();
+      finishDrag(true);
       stopSpring();
       canvas.removeEventListener("pointerdown", onPointerDown, true);
       canvas.removeEventListener("pointercancel", onPointerCancel);

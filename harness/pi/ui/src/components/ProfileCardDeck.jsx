@@ -1,4 +1,4 @@
-import { Children, useRef, useState } from "react";
+import { Children, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n/index.js";
 
 function DeckArrow({ previous }) {
@@ -9,10 +9,12 @@ function DeckArrow({ previous }) {
   </svg>;
 }
 
-export default function ProfileCardDeck({ label, compact = false, children }) {
+export default function ProfileCardDeck({ label, compact = false, wheel = false, children }) {
   const { t } = useT();
   const cards = Children.toArray(children);
   const [current, setCurrent] = useState(null);
+  const stage = useRef(null);
+  const wheelGesture = useRef({ last: 0, direction: 0, delta: 0, flipped: false });
   const gesture = useRef(null);
   const ignoreClick = useRef(false);
   const index = Math.max(0, cards.findIndex((card) => card.key === current?.key));
@@ -23,8 +25,42 @@ export default function ProfileCardDeck({ label, compact = false, children }) {
 
   function move(direction, offset = 0) {
     const next = cards[index + direction];
-    if (next) setCurrent({ key: next.key, direction, outgoingKey: card.key, offset });
+    if (next && next !== card) setCurrent({ key: next.key, direction: Math.sign(direction), outgoingKey: card.key, offset });
   }
+
+  useEffect(() => {
+    const element = stage.current;
+    if (!wheel || !element || cards.length < 2) return;
+    function turn(event) {
+      if (event.ctrlKey || event.metaKey || gesture.current?.active ||
+        event.target.closest("select, textarea, input, [data-deck-native-scroll]")) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      const direction = Math.sign(delta);
+      const canMove = direction > 0 ? hasNext : hasPrevious;
+      if (!direction || !canMove || !event.cancelable) return;
+      if (delta === event.deltaY) {
+        const bounds = element.getBoundingClientRect();
+        const scrollArea = element.closest(".profile-studio-scroll, .user-guide-view");
+        const viewport = scrollArea?.getBoundingClientRect();
+        if (viewport && bounds.height > viewport.height - 44 &&
+          (direction > 0 ? bounds.bottom > viewport.bottom : bounds.top < viewport.top + 44)) return;
+      }
+      event.preventDefault();
+      const now = performance.now();
+      const state = wheelGesture.current;
+      if (now - state.last > 155 || direction !== state.direction) {
+        Object.assign(state, { direction, delta: 0, flipped: false });
+      }
+      state.last = now;
+      if (state.flipped) return;
+      state.delta += Math.abs(delta) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
+      if (state.delta < 26) return;
+      state.flipped = true;
+      move(direction);
+    }
+    element.addEventListener("wheel", turn, { passive: false });
+    return () => element.removeEventListener("wheel", turn);
+  });
 
   function start(event) {
     ignoreClick.current = false;
@@ -82,7 +118,7 @@ export default function ProfileCardDeck({ label, compact = false, children }) {
   const position = t("Card {0} of {1}", [index + 1, cards.length]);
   return <div className="persona-deck" data-compact={compact || undefined}
     role="group" aria-label={label} onKeyDown={keyDown}>
-    <div className="persona-deck-stage" data-prev={hasPrevious || undefined} data-next={hasNext || undefined}
+    <div ref={stage} className="persona-deck-stage" data-prev={hasPrevious || undefined} data-next={hasNext || undefined}
       data-switching={Boolean(outgoing) || undefined}
       tabIndex={cards.length > 1 ? 0 : undefined} aria-label={cards.length > 1 ? position : undefined}
       onPointerDown={start} onPointerMove={drag} onPointerUp={finish}
@@ -119,7 +155,13 @@ export default function ProfileCardDeck({ label, compact = false, children }) {
         })}
       </div>
     </div>
-    {cards.length > 1 && <div className="persona-deck-navigation">
+    {cards.length > 1 && (wheel ? <div className="persona-deck-navigation persona-deck-pagination">
+      {cards.map((item, cardIndex) => <button type="button" key={item.key}
+        className="persona-deck-dot" aria-current={cardIndex === index ? "true" : undefined}
+        aria-label={t("Card {0} of {1}", [cardIndex + 1, cards.length])}
+        title={item.props["data-deck-label"]} onClick={() => move(cardIndex - index)} />)}
+      <span className="persona-deck-count" role="status" aria-label={position}>{index + 1} / {cards.length}</span>
+    </div> : <div className="persona-deck-navigation">
       <button type="button" className="persona-icon-button" aria-label={t("Previous card")}
         title={t("Previous card")} disabled={!hasPrevious} onClick={() => move(-1)}>
         <DeckArrow previous />
@@ -131,6 +173,6 @@ export default function ProfileCardDeck({ label, compact = false, children }) {
         title={t("Next card")} disabled={!hasNext} onClick={() => move(1)}>
         <DeckArrow />
       </button>
-    </div>}
+    </div>)}
   </div>;
 }

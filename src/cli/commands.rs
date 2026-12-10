@@ -438,7 +438,16 @@ pub fn cmd_data_migrate(target: &std::path::Path) -> Result<()> {
         let current = current.canonicalize()?;
         anyhow::ensure!(!dest.starts_with(&current) && !current.starts_with(&dest),
             "Source and destination directories cannot overlap");
-        for name in ["memory.db", "memory.db-wal", "machine.key", "daemon.token", "config.yaml", "personal-settings.json"] {
+        for name in [
+            "memory.db",
+            "memory.db-wal",
+            "machine.key",
+            "daemon.token",
+            "config.yaml",
+            "personal-settings.json",
+            crate::personal::insights::INSIGHTS_FILE,
+            crate::personal::foil::FOIL_FILE,
+        ] {
             let src_file = current.join(name);
             if src_file.is_file() {
                 std::fs::copy(&src_file, dest.join(name))?;

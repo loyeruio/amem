@@ -25,7 +25,7 @@ export function ModelUsage({ usage }) {
 }
 
 export default function ModelTaskReview({
-  endpoint, options, busy, onStart, onCancel, startLabel, title, showSessions = true, dialogTrigger, startError,
+  endpoint, options, busy, onStart, onCancel, startLabel, title, help, showSessions = true, dialogTrigger, startError, children,
 }) {
   const { t, language } = useT();
   const [preview, setPreview] = useState(null);
@@ -73,7 +73,7 @@ export default function ModelTaskReview({
     <span>{t("The task can pause when it reaches this budget.")}</span>;
 
   if (dialogTrigger) {
-    return <ProfileEditorDialog title={reviewTitle} icon={Sparkles} triggerRef={dialogTrigger}
+    return <ProfileEditorDialog title={reviewTitle} help={help} icon={Sparkles} triggerRef={dialogTrigger}
       description={t("Review estimated usage and set a budget before starting.")}
       onClose={onCancel} saving={busy} changed={Boolean(preview) && valid}
       submitLabel={confirmLabel} busyLabel={t("Starting task…")} error={error || startError}
@@ -90,6 +90,7 @@ export default function ModelTaskReview({
           <div className="persona-estimate-tokens"><dt>{t("Estimated input tokens")}</dt><dd>{tokenRange}</dd></div>
         </dl>
         <div className="persona-estimate-notes">{extra}{price}</div>
+        {children}
         <div className="persona-estimate-budget">{budgetField}{pauseHint}</div>
       </>}
     </ProfileEditorDialog>;
@@ -105,7 +106,7 @@ export default function ModelTaskReview({
         ? t("{0} conversations · {1} estimated requests", [format(preview.sessions), requestRange])
         : t("Estimated model requests · {0}", [requestRange])}</span>
       <span>{t("Estimated input tokens · {0}", [tokenRange])}</span>
-      {extra}{price}{budgetField}{pauseHint}
+      {extra}{price}{children}{budgetField}{pauseHint}
     </>}
     <div className="annotation-action-buttons">
       <button type="button" className="primary-button" disabled={busy || !preview || !valid} onClick={() => onStart(value)}>

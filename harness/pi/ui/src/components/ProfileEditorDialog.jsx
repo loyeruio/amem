@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { NotePencil, X } from "../icons.js";
 import { useT } from "../i18n/index.js";
+import HelpTip, { keepDialogOpenForHelp } from "./HelpTip.jsx";
 
 export function ProfileEditorField({ label, value, limit, rows, placeholder, disabled, onChange }) {
   return <label className="persona-editor-field">
@@ -14,7 +15,7 @@ export function ProfileEditorField({ label, value, limit, rows, placeholder, dis
 }
 
 export default function ProfileEditorDialog({
-  title, description, icon: Icon = NotePencil, children, triggerRef, onClose, onSubmit, saving, changed, error,
+  title, description, help, icon: Icon = NotePencil, children, triggerRef, onClose, onSubmit, saving, changed, error,
   submitLabel, busyLabel,
 }) {
   const { t } = useT();
@@ -23,7 +24,7 @@ export default function ProfileEditorDialog({
   return <Dialog.Root open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
     <Dialog.Portal>
       <Dialog.Overlay className="persona-share-backdrop persona-editor-backdrop" />
-      <Dialog.Content ref={dialogRef} className="persona-share-dialog persona-editor-dialog"
+      <Dialog.Content ref={dialogRef} className="persona-share-dialog persona-editor-dialog" onEscapeKeyDown={keepDialogOpenForHelp}
         onOpenAutoFocus={(event) => {
           const input = dialogRef.current?.querySelector("textarea");
           if (input) {
@@ -35,7 +36,10 @@ export default function ProfileEditorDialog({
         <header className="persona-share-top persona-editor-top">
           <span className="persona-editor-icon" aria-hidden="true"><Icon size={20} /></span>
           <div>
-            <Dialog.Title>{title}</Dialog.Title>
+            <div className="persona-editor-title">
+              <Dialog.Title>{title}</Dialog.Title>
+              {help && <HelpTip label={help.label}>{help.text}</HelpTip>}
+            </div>
             <Dialog.Description>{description}</Dialog.Description>
           </div>
           <Dialog.Close asChild>

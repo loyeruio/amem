@@ -510,7 +510,7 @@ pub(super) const CURSOR_TRANSCRIPT_SOURCE: &str = "(i.session_id LIKE 'cursor:%'
     AND replace(i.source_path, char(92), '/') LIKE
         '%/agent-transcripts/' || substr(i.session_id, 8) || '/' || substr(i.session_id, 8) || '.jsonl')";
 
-pub(super) const HAS_NATIVE_SESSION: &str = "(s.agent_product NOT IN ('openclaw','hermes','zcode','mimo-code','minimax-code') OR EXISTS (
+pub(super) const HAS_NATIVE_SESSION: &str = "(s.agent_product NOT IN ('openclaw','hermes','zcode','mimo-code','minimax-code','qclaw','qwen-work') OR EXISTS (
        SELECT 1 FROM external_session_sources e WHERE e.session_id=s.session_id AND e.active=1
     )) AND (s.agent_product!='opencode' OR EXISTS (
        SELECT 1 FROM opencode_sources o WHERE o.session_id=s.session_id AND o.active=1

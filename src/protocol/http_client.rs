@@ -61,6 +61,12 @@ impl DaemonClient {
         parse_json(resp).await
     }
 
+    pub(crate) async fn submit_agent_comment(&self, request: &AgentCommentSubmission) -> Result<serde_json::Value> {
+        let response = self.http.post(format!("{}{}", self.base_url, AGENT_COMMENT_PATH))
+            .bearer_auth(&self.token).json(request).send().await?;
+        parse_json(response).await
+    }
+
     pub(crate) async fn personal_prompts(&self, update: Option<&serde_json::Value>) -> Result<serde_json::Value> {
         let url = format!("{}{}", self.base_url, PERSONAL_PROMPTS_PATH);
         let request = match update {

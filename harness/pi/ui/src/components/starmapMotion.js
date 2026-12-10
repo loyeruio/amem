@@ -25,3 +25,23 @@ export function chainDistances(start, edges, nodes) {
   distances.delete(start);
   return distances;
 }
+
+
+// A node follows the pointer inside the free range, then approaches a soft outer limit.
+export function resistStarPull(point, home, range) {
+  const delta = point.map((value, axis) => value - home[axis]);
+  const distance = Math.hypot(...delta);
+  const free = range * .57;
+  if (distance <= free) return point;
+  const cushion = range - free;
+  const stretch = free + cushion * (1 - Math.exp(-(distance - free) / cushion));
+  return home.map((value, axis) => value + delta[axis] * stretch / distance);
+}
+
+export function starReleasePoint(point, home, range) {
+  const delta = point.map((value, axis) => value - home[axis]);
+  const distance = Math.hypot(...delta);
+  const restRange = range * .37;
+  if (distance <= restRange) return point;
+  return home.map((value, axis) => value + delta[axis] * restRange / distance);
+}

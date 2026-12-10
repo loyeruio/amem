@@ -2,6 +2,7 @@ use super::{
     harness_metadata, record_parse, record_workspace, transcript_text, transcript_timestamp,
     NativeAdapter, ParsedLogDelta, TranscriptTurn, TRANSCRIPT_RECORD_LIMIT,
 };
+use crate::collector::project_logs::{self, CODEBUDDY};
 use crate::protocol::types::ParseActivity;
 use serde_json::Value;
 use std::fs::File;
@@ -11,7 +12,7 @@ use std::time::UNIX_EPOCH;
 
 const WINDOW_BYTES: usize = 256 * 1024;
 
-pub(super) fn extend_times(times: &mut Option<(i64, i64)>, epoch: Option<i64>) {
+pub(in crate::collector) fn extend_times(times: &mut Option<(i64, i64)>, epoch: Option<i64>) {
     if let Some(epoch) = epoch {
         *times = Some(times.map_or((epoch, epoch), |(first, last)| {
             (first.min(epoch), last.max(epoch))
@@ -19,7 +20,7 @@ pub(super) fn extend_times(times: &mut Option<(i64, i64)>, epoch: Option<i64>) {
     }
 }
 
-pub(super) fn source_times(times: Option<(i64, i64)>, path: &Path) -> Option<(i64, i64)> {
+pub(in crate::collector) fn source_times(times: Option<(i64, i64)>, path: &Path) -> Option<(i64, i64)> {
     times.or_else(|| {
         let modified = path.metadata().ok()?.modified().ok()?;
         let epoch = modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
@@ -111,7 +112,12 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
         // Valid metadata and tool traffic are expected, and don't indicate parser drift.
         record_parse(&mut result.health, true);
         if harness_metadata(&record) { continue; }
-        let (role, message) = NativeAdapter::ClaudeCode.message(&record, kind);
+        let (role, message) = if project_logs::uses_parts(adapter, &record) {
+            let message = project_logs::gemini_dialogue(&record);
+            message.map_or((None, None), |(role, text)| (Some(role), Some(text)))
+        } else {
+            NativeAdapter::ClaudeCode.message(&record, kind)
+        };
         let (Some(role), Some(text)) = (role, message.and_then(|text| transcript_text(&text))) else {
             continue;
         };
@@ -136,7 +142,10 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
             role: role.to_owned(), text, timestamp,
         });
     }
-    if let Some(key) = native_id { result.session_id = format!("{adapter}:{key}"); }
+    // Existing CodeBuddy links use the filename ID.
+    if let Some(key) = native_id.filter(|_| adapter != CODEBUDDY) {
+        result.session_id = format!("{adapter}:{key}");
+    }
     result.times = source_times(result.times, path);
     Ok(result)
 }

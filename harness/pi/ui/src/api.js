@@ -25,6 +25,11 @@ export async function daemonRequest(path, { method = "GET", body, signal } = {})
     const detail = (await response.text()).slice(0, 300);
     throw new Error(`Daemon ${response.status}: ${detail || response.statusText}`);
   }
+  if (response.status === 204 || response.status === 205) return null;
+  if (response.status === 202) {
+    const payload = await response.text();
+    return payload.trim() ? JSON.parse(payload) : null;
+  }
   return response.json();
 }
 

@@ -30,6 +30,27 @@ DeepSeek Harness 的异常结束和 WorkBuddy 的登录提示进入会话进展�
 
 为新格式准备脱敏的最小样例，涵盖会话元数据、用户和助手消息、工具回执、空记录和一次追加写入。验证从上次游标追加读取时，旧消息不会重复进入提炼。宿主升级后，通过工作台「连接设置」和 `amem status` 核对解析活动和告警，再对照实际会话来源。
 
+## 中国 Agent 的本地会话
+
+在「个人设置 → Harness 目录」可核对自动发现的来源，也可把其他安装位置加到同一个适配器。以下为可读取的本地格式。
+
+| Agent | 适配器 | 默认目录与读取范围 |
+| --- | --- | --- |
+| Qoder | `qoder` | `~/.qoder/projects`、`~/.qoder-cn/projects`、`~/.qoderwork/projects`，以及平台应用配置目录下的 `Qoder/SharedClientCache/cli/projects`。支持项目 JSONL 和 IDE 的 `transcript/*.jsonl`。 [Qoder 原文说明](https://docs.qoder.com/extensions/hooks) |
+| Qwen Code | `qwen-code` | `~/.qwen/projects` 及旧版 `~/.qwen/tmp` 中的 `chats/*.jsonl`。识别绝对路径形式的 `QWEN_HOME` 和 `QWEN_RUNTIME_DIR`。 [上游记录格式](https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/services/chatRecordingService.ts) |
+| Kimi Code CLI | `kimi-code` | `~/.kimi/sessions` 和 `~/.kimi-code/sessions`。读取旧版会话 `wire.jsonl` 和新版主 Agent 的 `agents/main/wire.jsonl`。 [Kimi 会话说明](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/guides/sessions.md) |
+| iFlow CLI | `iflow` | `~/.iflow/projects/<project>/session-*.jsonl`。停服之前留在本机的对话可继续查看。 [iFlow CLI 仓库](https://github.com/iflow-ai/iflow-cli) |
+| CoStrict CLI | `costrict` | `~/.costrict/projects/<project>/<session>.jsonl`。支持 CLI 主会话。 [本地目录说明](https://docs.costrict.ai/en/csc/getting-started/costrict-directory) |
+| CodeBuddy | `codebuddy` | `~/.codebuddy/projects/<project>/<session>.jsonl`。支持这类 CLI 和桌面版可见会话，更新时保留已索引的会话 ID。 |
+| QClaw | `qclaw` | `~/.qclaw/agents`，以及应用数据目录中的 `QClaw/openclaw/agents`、`QClaw/.qclaw/agents`。可设置绝对路径 `QCLAW_DIR`。只读识别兼容的 OpenClaw 会话。 [腾讯产品说明](https://www.tencent.com/tencent-launches-qclaw-globally-lowering-barriers-to-ai-agent-deployment/) |
+| 千问办公 | `qwen-work` | `QwenWorkCN/data/agents.db`。支持 Windows 的 Roaming / Local 应用数据、macOS 的 Application Support，以及手动指定的数据库。读取任务标题、工作区和本地保存的可见消息，兼容历史内嵌消息。 [官方本地历史说明](https://docs.qwenwork.cn/getting-started/desktop-workflow) · [格式参考](https://github.com/stevensilu/ai-project-finder) |
+| Kimi Work | `kimi-work` | Kimi 桌面端的 `daimon-share/daimon/runtime/kimi-code/home/sessions`。识别 `conv-*` 下的主对话，排除标题生成等内部任务。 [官方产品说明](https://www.kimi.com/en-cn/help/kimi-work/overview) |
+| TRAE | `trae-summary` | `~/.trae/memory/projects` 和 `~/.trae-cn/memory/projects` 中的本地摘要。 |
+
+便携版或不同版本可能使用其他数据目录。豆包办公的本机 IndexedDB 缓存、钉钉悟空、QwenPaw（原 CoPaw）、百度 Comate、通义灵码、CodeFlicker、旧 MarsCode 插件和 TRAE CLI 还未接入。提供版本、系统和脱敏后的最小日志样例有助于验证，完整对话留在本机即可。
+
+图标随应用离线打包。Qoder、Qwen Code、iFlow、CoStrict、MiMo、QClaw 和千问办公使用各自公开站点或文档的产品图标。Kimi、MiniMax 和 Kiro 使用 [Lobe Icons 矢量标记](https://github.com/lobehub/lobe-icons/tree/a94750e3f5f8fc33757b839d85030e742284e43a/packages/static-svg/icons)。
+
 ## Additional local agents
 
 Amem Personal adds read-only transcript sources for OpenClaw (SQLite and legacy JSONL), Hermes Agent (SQLite), ZCode CLI and MiMo Code (SQLite), and MiniMax Code (native JSONL). Use `session_search` to find a conversation and `session_read` for its original turns. These imports and searches run without an Amem model. Use the session's organize action to generate annotations.

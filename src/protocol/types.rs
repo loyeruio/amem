@@ -461,3 +461,16 @@ pub(crate) struct ParseActivity {
     pub trailing_failures: i64,
     pub longest_failure_run: i64,
 }
+
+pub(crate) const AGENT_COMMENT_PATH: &str = "/v1/personal/insights/agent-comment";
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct AgentCommentSubmission {
+    pub session_id: String,
+    pub turn_index: Option<usize>,
+    pub comment: String,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_harness: Option<String>,
+}

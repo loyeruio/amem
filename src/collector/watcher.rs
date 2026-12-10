@@ -1,4 +1,5 @@
-use crate::collector::adapters::{parse_log_delta, transcript_text};
+use crate::collector::adapters::{indexed_jsonl, parse_log_delta, transcript_text};
+use crate::collector::project_logs;
 use crate::collector::extractor::{process, process_offline, Window};
 use crate::collector::queue::{read_entry, Queue, READY_LIMIT};
 use crate::config::{data_dir, expand_tilde, AppConfig};
@@ -44,6 +45,9 @@ fn claude_archive(root: &std::path::Path) -> bool {
 
 fn source_candidate(adapter: &str, root: &std::path::Path, path: &std::path::Path) -> bool {
     if adapter == "opencode" { return root == path; }
+    if project_logs::new_source(adapter) || adapter == project_logs::CODEBUDDY {
+        return project_logs::candidate(adapter, root, path);
+    }
     if super::external::supported(adapter) { return super::external::candidate(adapter, root, path); }
     if adapter == super::antigravity::ADAPTER {
         return path.starts_with(root) && super::antigravity::conversation_id(path).is_some();
@@ -547,10 +551,10 @@ pub fn spawn_passive_collector(
                 }
                 let codex = adapter.eq_ignore_ascii_case("codex");
                 let dsh = adapter.eq_ignore_ascii_case("dsh");
-                let snapshot = matches!(adapter.as_str(), "gemini-cli" | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER);
+                let snapshot = matches!(adapter.as_str(), "gemini-cli" | project_logs::KIMI | project_logs::KIMI_WORK | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER);
                 let native_index = snapshot || matches!(adapter.as_str(), "copilot" | "cursor" | "trae-summary");
                 let known_messages = codex || dsh || adapter.eq_ignore_ascii_case("workbuddy")
-                    || matches!(adapter.as_str(), "claude-code" | "qoder" | "grok-build")
+                    || indexed_jsonl(adapter) || adapter == "grok-build"
                     || native_index;
                 let observed = if known_messages {
                     delta.status.is_some()
@@ -600,7 +604,7 @@ pub fn spawn_passive_collector(
                             Some("active")
                         },
                         delta.times,
-                        (snapshot || matches!(adapter.as_str(), "claude-code" | "qoder" | "workbuddy"))
+                        (snapshot || indexed_jsonl(adapter) || adapter == "workbuddy")
                             && full_reindex,
                     ) {
                         warn!(session = %delta.session_id, %error, "collector failed to register session");
@@ -731,7 +735,7 @@ pub fn spawn_passive_collector(
                         warn!(%adapter, %error, "collector failed to update source cursor")
                     }
                 }
-                let parsed_index = snapshot || matches!(adapter.as_str(), "claude-code" | "qoder");
+                let parsed_index = snapshot || indexed_jsonl(adapter);
                 if personal && adapter != "trae-summary" && (observed || parsed_index) {
                     let update = parsed_index.then_some(NativeIndexDelta {
                         previous_offset: cursor, offset: delta.new_offset, reset: delta.reset, turns: delta.turns,
@@ -759,7 +763,7 @@ async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &st
         let path_str = path.to_string_lossy();
         let Some((preferred_adapter, preferred_path)) = store.session_source(&session)? else { return Ok(()) };
         if adapter != preferred_adapter || path_str != preferred_path { return Ok(()); }
-        if matches!(adapter.as_str(), "claude-code" | "qoder") {
+        if indexed_jsonl(&adapter) {
             let current_offset = store.get_cursor(&path_str)?;
             let revision = format!("native-v1:{current_offset}");
             if store.transcript_index_current(&session, &path_str, &revision)? { return Ok(()); }
@@ -781,7 +785,7 @@ async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &st
         let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
         let revision = format!("1:{}:{modified}", metadata.len());
         if store.transcript_index_current(&session, &path_str, &revision)? { return Ok(()); }
-        if matches!(adapter.as_str(), "gemini-cli" | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER) {
+        if matches!(adapter.as_str(), "gemini-cli" | project_logs::KIMI | project_logs::KIMI_WORK | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER) {
             if let Some(delta) = update {
                 if delta.offset == store.get_cursor(&path_str)? {
                     return store.index_transcript(&session, &path_str, &revision, &delta.turns);

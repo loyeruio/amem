@@ -1,19 +1,21 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExportIcon } from "@phosphor-icons/react/dist/csr/Export";
 import { TrashIcon } from "@phosphor-icons/react/dist/csr/Trash";
-import { daemonRequest } from "../api.js";
+import { daemonRequest, streamDaemonEvents } from "../api.js";
 import { useT } from "../i18n/index.js";
 import { ArrowUpRight, Check, ChevronDown, Copy, NotePencil, Plus, Settings2, Sparkles, Square } from "../icons.js";
 import { cleanText, memoryLabel } from "./memoryText.js";
 import PersonalContextEditor from "./PersonalContextEditor.jsx";
 import { ProfileSummaryEditor } from "./ProfileEditorDialog.jsx";
 import SegmentedControl from "./SegmentedControl.jsx";
+import OptionMenu from "./OptionMenu.jsx";
 import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
 
 import HarnessIcon from "./HarnessIcon.jsx";
 import ProfileCardDeck from "./ProfileCardDeck.jsx";
 import { harnessBrand } from "./harnessBrands.js";
 import "./profileStudio.css";
+import { exportReviews, publicRules } from "./profileShareData.js";
 
 const ProfileShareCard = lazy(() => import("./ProfileShareCard.jsx"));
 
@@ -39,9 +41,17 @@ function agentLabel(agent) {
 }
 
 function readableSourceTitle(value) {
-  const [text] = cleanText(value).split(/ · (?=<)/u, 1);
+  const stripped = cleanText(value)
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?(?:<\/system-reminder>|$)/giu, " ")
+    .replace(/<\/?user_query\b[^>]*>/giu, " ")
+    .replace(/(?:#+\s*)?Browser comments\s*:?/giu, " ")
+    .replace(/##+\s*User Comment\s*:?/giu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  const trimmed = stripped.replace(/[·\-—\s]+$/u, "").trim();
+  const [text] = trimmed.split(/ · (?=<)/u, 1);
   if (!/[\p{L}\p{N}]/u.test(text) || /^(?:[<{]|\[\s*[{"]|\x60{3})/u.test(text)) return "";
-  return memoryLabel(text);
+  return memoryLabel(text.replace(/[·\-—\s]+$/u, "").trim());
 }
 
 function ProfileSourceLink({ title, onClick }) {
@@ -51,15 +61,108 @@ function ProfileSourceLink({ title, onClick }) {
   </button>;
 }
 
-function AgentImpressionRow({ agent, impression, quote, evidenceOpen, onEvidenceChange, onOpenSource, t, language }) {
+function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect, t }) {
+  const boxRef = useRef(null);
+  const wheelState = useRef({ last: 0, direction: 0, delta: 0, flipped: false });
+  const count = quotes.length;
+  const active = quotes[activeIndex];
+
+  useEffect(() => {
+    const element = boxRef.current;
+    if (!element || count < 2) return;
+    function handleWheel(event) {
+      if (event.ctrlKey || event.metaKey || !event.cancelable) return;
+      const raw = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+      const dir = Math.sign(raw);
+      if (!dir) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const now = performance.now();
+      const state = wheelState.current;
+      if (now - state.last > 150 || dir !== state.direction) {
+        Object.assign(state, { direction: dir, delta: 0, flipped: false });
+      }
+      state.last = now;
+      if (state.flipped) return;
+      state.delta += Math.abs(raw) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
+      if (state.delta < 20) return;
+      state.flipped = true;
+      onStep(dir);
+    }
+    element.addEventListener("wheel", handleWheel, { passive: false });
+    return () => element.removeEventListener("wheel", handleWheel);
+  }, [count, onStep]);
+
+  if (!active) return null;
+  return (
+    <figure ref={boxRef} className="persona-signature" data-interactive={count > 1 || undefined}
+      tabIndex={count > 1 ? 0 : undefined}
+      aria-label={count > 1 ? t("Quote {0} of {1}", [activeIndex + 1, count]) : undefined}
+      onKeyDown={(event) => {
+        if (count < 2) return;
+        if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+          event.preventDefault();
+          onStep(-1);
+        } else if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+          event.preventDefault();
+          onStep(1);
+        }
+      }}>
+      <blockquote key={`${activeIndex}:${active.quote}`} data-direction={count > 1 ? direction : undefined}>
+        “{active.quote}”
+      </blockquote>
+      <figcaption>
+        <span>{t("In your own words")}</span>
+        {count > 1 && <span className="persona-signature-controls">
+          {quotes.map((item, idx) => <button type="button" key={item.quote}
+            className="persona-signature-dot"
+            aria-current={idx === activeIndex ? "true" : undefined}
+            aria-label={t("Quote {0} of {1}", [idx + 1, count])}
+            title={item.quote}
+            onClick={() => onSelect(idx)} />)}
+        </span>}
+      </figcaption>
+    </figure>
+  );
+}
+
+function ArchetypeMark({ archetype }) {
+  return <span className="persona-archetype-mark">
+    <span className="persona-archetype-code">{archetype.code}</span>
+    <strong>{archetype.title}</strong>
+  </span>;
+}
+
+function ArchetypeComparison({ reviews, t }) {
+  const opinions = reviews.filter(({ impression }) => impression.mbti_archetype);
+  const codes = new Set(opinions.map(({ impression }) => impression.mbti_archetype.code));
+  if (codes.size < 2) return null;
+
+  const label = t("Collaboration archetypes by AI");
+  return <div className="persona-archetype-comparison">
+    <span>{label}</span>
+    <ul aria-label={label}>
+      {opinions.map(({ agent, impression }) => <li key={agent.agent}>
+        <HarnessIcon agent={agent.agent} size={19} />
+        <span>{agentLabel(agent.agent)}</span>
+        <span className="persona-archetype-code">{impression.mbti_archetype.code}</span>
+      </li>)}
+    </ul>
+  </div>;
+}
+
+function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen, onEvidenceChange, onOpenSource, t, language }) {
+  const archetype = impression.mbti_archetype;
   const summary = cleanText(impression.summary);
+  const headline = cleanText(impression.headline);
+  const normalizedSummary = normalizeText(summary);
   const tags = (impression.traits || []).slice(0, 4);
   const topics = impression.topics || [];
   const sources = (impression.evidence_sessions || []).map((source) => ({
     sessionId: source.session_id,
     turnIndex: source.turn_index,
-    label: readableSourceTitle(source.label) || t("View conversation"),
-    quote: cleanText(source.quote),
+    label: readableSourceTitle(source.label) || cleanText(source.label) || t("View conversation"),
+    quote: source.quote?.trim(),
   }));
   const format = new Intl.NumberFormat(language);
   const brand = harnessBrand(agent.agent);
@@ -80,15 +183,30 @@ function AgentImpressionRow({ agent, impression, quote, evidenceOpen, onEvidence
           </span>
         </span>
         <span className="persona-ai-numbers">
+          {submission ? <span className="persona-role-badge">{t("Submitted via MCP")}</span>
+            : impression.role_badge && <span className="persona-role-badge">{impression.role_badge}</span>}
+          {!submission && quote && <span>{t("Amem draft")}</span>}
           <span>{t("{0} sessions", [format.format(agent.session_count || 0)])}</span>
           <span>{t("{0} memories", [format.format(agent.memory_count || 0)])}</span>
         </span>
-        <span className="persona-ai-quote">
+        {quote ? <span className="persona-ai-quote">
           <span aria-hidden="true" className="persona-quotation">“</span><span>{quote}</span>
-        </span>
+        </span> : <span className="persona-ai-private-label">{t("Read this AI’s observations")}</span>}
       </summary>
       <div className="persona-ai-details">
-        {summary && normalizeText(summary) !== normalizeText(quote) && <p className="agent-summary">{summary}</p>}
+        {submission && <ProfileSourceLink title={t("Open the conversation behind this impression")}
+          onClick={() => onOpenSource?.({ sessionId: submission.session_id, turnIndex: submission.turn_index })} />}
+        {submission && cleanText(impression.card_comment) && <div className="persona-generated-observation">
+          <h3>{t("Amem draft")}</h3>
+          <p>{cleanText(impression.card_comment)}</p>
+        </div>}
+        {!quote && headline && headline !== summary && <p className="persona-private-heading">{headline}</p>}
+        {archetype && <div>
+          <ArchetypeMark archetype={archetype} />
+          <p className="persona-archetype-reason">{archetype.reason}</p>
+        </div>}
+        {normalizedSummary && ![quote, archetype?.reason].some((text) => normalizeText(text) === normalizedSummary) &&
+          <p className="agent-summary">{summary}</p>}
         {tags.length > 0 && <div className="profile-tag-row">
           {tags.map((tag) => <span className="profile-tag" key={tag}>{tag}</span>)}
         </div>}
@@ -100,7 +218,7 @@ function AgentImpressionRow({ agent, impression, quote, evidenceOpen, onEvidence
               <div className="agent-topic-sources">
                 {(topic.sources || []).map((source, index) => (
                   <button type="button" key={source.session_id + ":" + (source.turn_index ?? index)} className="agent-topic-source"
-                    title={[readableSourceTitle(source.label), cleanText(source.quote)].filter(Boolean).join(" · ")}
+                    title={[source.label?.trim(), source.quote?.trim()].filter(Boolean).join(" · ")}
                     onClick={() => onOpenSource?.({ sessionId: source.session_id, turnIndex: source.turn_index })}>
                     {t("Source {0}", [index + 1])}<ArrowUpRight size={11} aria-hidden="true" />
                   </button>
@@ -122,32 +240,49 @@ function AgentImpressionRow({ agent, impression, quote, evidenceOpen, onEvidence
 
 const INSUFFICIENT_IMPRESSION = /样本(?:过少|不足|太少|几乎无|有限)|证据不足|暂无有效|缺乏有效|not enough (?:data|evidence|samples)|insufficient (?:data|evidence|samples)|too few (?:samples|sessions)|no (?:meaningful|usable|substantive) (?:data|evidence|content)/iu;
 
-function profileReviews(agents, impressions) {
+function profileReviews(agents, impressions, submissions) {
   const byAgent = new Map(impressions.map((item) => [item.agent, item]));
+  const allAgents = new Map(agents.map((agent) => [agent.agent, agent]));
+  for (const agent of Object.keys(submissions)) {
+    if (!allAgents.has(agent)) allAgents.set(agent, { agent });
+  }
   const reviews = [];
   const remaining = [];
-  for (const agent of agents) {
-    const impression = byAgent.get(agent.agent);
+  for (const agent of allAgents.values()) {
+    const impression = byAgent.get(agent.agent) || {};
+    const submission = submissions[agent.agent];
     const headline = cleanText(impression?.headline);
     const summary = cleanText(impression?.summary);
     const evidenced = impression?.evidence_sessions?.length || agent.memory_count > 0;
     const valid = [headline, summary].find((text) =>
       text && /[\p{L}\p{N}]{2}/u.test(text) && !INSUFFICIENT_IMPRESSION.test(text),
     );
-    if (valid && evidenced) {
-      reviews.push({ agent, impression, quote: valid });
+    if (submission || (valid && evidenced)) {
+      reviews.push({ agent, impression, submission, quote: cleanText(submission?.comment || impression.card_comment) });
     } else {
       remaining.push(agent);
     }
   }
+  reviews.sort((a, b) => Number(Boolean(b.submission)) - Number(Boolean(a.submission))
+    || Number(Boolean(b.quote)) - Number(Boolean(a.quote)));
   return { reviews, remaining };
 }
 
-function ResearchProgress({ progress, t }) {
+function ResearchProgress({ progress, message, onStop, t }) {
+  const disclosure = useRef(null);
+  useEffect(() => {
+    const dismiss = (event) => {
+      const element = disclosure.current;
+      if (element?.open && !element.contains(event.target)) element.open = false;
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, []);
   const actions = progress.activity || [];
   const current = actions.findLast(item => item.stage === progress.stage);
   const describe = (item) => {
     if (item.kind === "model") return t("Pi is reviewing the available evidence");
+    if (item.kind === "checkpoint") return t("Research draft saved");
     const labels = RESEARCH_TOOLS[item.tool] || ["Reading Amem", "Read Amem"];
     if (item.kind === "unavailable") return t("Source unavailable");
     const label = t(labels[item.kind === "reading" ? 0 : 1]);
@@ -158,26 +293,51 @@ function ResearchProgress({ progress, t }) {
     : progress.stage === "synthesis"
       ? t("Synthesizing cross-AI impressions and guidelines…")
       : t("Preparing local session corpus…");
-  const recent = actions.filter(item => item.id !== current?.id && item.kind === "read").slice(-3).reverse();
-  const percent = Math.min(100, Math.round((progress.completed / Math.max(1, progress.total)) * 100));
-  return <div className="profile-progress">
-    <div className="profile-progress-head"><span>{stage}</span><span>{progress.completed} / {progress.total}</span></div>
-    <div className="profile-current-step" role="status">
-      <span className="profile-activity-dot" aria-hidden="true" />
-      <span key={current?.id ?? progress.stage} className="profile-activity-text">
-        {progress.stopping ? t("Stopping research…") : current ? describe(current) : t("Starting Pi research…")}
+  const recent = actions.filter(item => ["read", "checkpoint"].includes(item.kind)).slice(-4).reverse();
+  const done = progress.outcome === "completed";
+  const sections = progress.stage === "synthesis" ? (progress.sections_saved || 0) / 3 : 0;
+  const percent = done ? 100 : Math.min(95, Math.round(((progress.completed + sections) / Math.max(1, progress.total)) * 100));
+  const status = progress.running
+    ? progress.stopping ? t("Stopping research…") : stage
+    : done ? t("Impressions updated")
+    : progress.draft_available ? t("Draft saved")
+    : progress.outcome === "stopped" ? t("Research stopped") : t("Research incomplete");
+  return <details ref={disclosure} className="profile-research-disclosure"
+    onKeyDown={(event) => {
+      if (event.key !== "Escape" || !disclosure.current.open) return;
+      disclosure.current.open = false;
+      disclosure.current.querySelector("summary")?.focus();
+    }}>
+    <summary title={t("Research details")}>
+      <span className="profile-research-ring" data-running={progress.running || undefined} aria-hidden="true">
+        <svg viewBox="0 0 24 24">
+          <circle className="profile-research-track" cx="12" cy="12" r="9" />
+          {percent > 0 && <circle className="profile-research-arc" cx="12" cy="12" r="9" pathLength="100"
+            strokeDasharray={percent + " 100"} />}
+        </svg>
+        {done && <Check size={11} />}
+        {progress.running && percent === 0 && <span />}
       </span>
+      <span className="profile-research-label" role="status">{status}</span>
+    </summary>
+    <div className="profile-research-popover" aria-label={t("Research details")}>
+      <div className="profile-progress-head">
+        <strong>{t("Research details")}</strong>
+        {progress.total > 0 && <span>{progress.completed} / {progress.total}</span>}
+      </div>
+      {progress.running && current && <p className="profile-research-current">{describe(current)}</p>}
+      {message && <p className="profile-research-current">{message}</p>}
+      {recent.length > 0 && <ol className="profile-recent-actions" aria-label={t("Recent research steps")}>
+        {recent.map(item => <li key={item.id}>
+          {item.stage.startsWith("agent:") && <strong>{agentLabel(item.stage.slice(6))}</strong>}
+          <span>{describe(item)}</span>
+        </li>)}
+      </ol>}
+      <ModelUsage usage={progress.usage} />
+      {progress.running && <button type="button" className="secondary-button profile-research-stop"
+        disabled={progress.stopping} onClick={onStop}>{t("Stop")}</button>}
     </div>
-    {recent.length > 0 && <ol className="profile-recent-actions" aria-label={t("Recent research steps")}>
-      {recent.map(item => <li key={item.id}>
-        {item.stage.startsWith("agent:") && <strong>{agentLabel(item.stage.slice(6))}</strong>}
-        <span>{describe(item)}</span>
-      </li>)}
-    </ol>}
-    <div className="profile-progress-bar" role="progressbar" aria-label={stage} aria-valuenow={percent}>
-      <div style={{ width: `${percent}%` }} />
-    </div>
-  </div>;
+  </details>;
 }
 
 function categoryLabel(category, t) {
@@ -245,15 +405,14 @@ function GuidelineEditor({ draft, onChange, onSubmit, onCancel, saving, label, t
   return (
     <form className="guideline-editor-card persona-card" onSubmit={onSubmit}>
       <div className="guideline-editor-row">
-        <select aria-label={t("Guideline categories")} value={draft.category}
-          onChange={(event) => onChange({ ...draft, category: event.target.value })}>
-          {CATEGORIES.slice(1).map(([key, title]) => <option value={key} key={key}>{t(title)}</option>)}
-        </select>
-        <select aria-label={t("Guideline type")} value={draft.severity}
-          onChange={(event) => onChange({ ...draft, severity: event.target.value })}>
-          <option value="must">{t("Hard guardrail (MUST)")}</option>
-          <option value="prefer">{t("Collaboration preference (PREFER)")}</option>
-        </select>
+        <OptionMenu label={t("Guideline categories")} value={draft.category} disabled={saving}
+          options={CATEGORIES.slice(1).map(([value, title]) => ({ value, label: t(title) }))}
+          onChange={(category) => onChange({ ...draft, category })} />
+        <OptionMenu label={t("Guideline type")} value={draft.severity} disabled={saving}
+          options={[
+            { value: "must", label: t("Hard guardrail (MUST)") },
+            { value: "prefer", label: t("Collaboration preference (PREFER)") },
+          ]} onChange={(severity) => onChange({ ...draft, severity })} />
         <input aria-label={t("Guideline title")} maxLength={80} value={draft.title}
           placeholder={t("Short title (e.g. Never compile on prod)")}
           onChange={(event) => onChange({ ...draft, title: event.target.value })} />
@@ -356,16 +515,39 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   useEffect(() => {
     if (!active) return;
     const controller = new AbortController();
+    let reconnect;
+    let refresh;
+    const connect = () => streamDaemonEvents({
+      signal: controller.signal,
+      onEvent: ({ kind, data: event }) => {
+        if (kind !== "personal_insights_updated" || !event?.agent_comment || refresh) return;
+        refresh = setTimeout(() => {
+          refresh = undefined;
+          loadInsights(controller.signal);
+        }, 250);
+      },
+    }).catch(() => {}).finally(() => {
+      if (!controller.signal.aborted) reconnect = setTimeout(connect, 3000);
+    });
     loadInsights(controller.signal);
-    return () => controller.abort();
+    connect();
+    return () => {
+      controller.abort();
+      clearTimeout(refresh);
+      clearTimeout(reconnect);
+    };
   }, [active, loadInsights]);
 
   const [reviewGeneration, setReviewGeneration] = useState(false);
+  const [reuseEvidence, setReuseEvidence] = useState(true);
   const [startingGeneration, setStartingGeneration] = useState(false);
   const [generationStartError, setGenerationStartError] = useState("");
   const estimateTrigger = useRef(null);
   const running = Boolean(data?.progress?.running);
   const generationOutcome = data?.progress?.outcome;
+  const hasResearchStatus = running || generationOutcome || data?.progress?.draft_available;
+  const generateLabel = data?.progress?.draft_available ? "Continue research"
+    : data?.insights?.generated_at ? "Refresh impressions" : "Generate AI impressions";
   const generationCode = data?.progress?.error;
   const generationTimedOut = data?.progress?.error?.startsWith("LLM_TIMEOUT:");
   const generationFailure = generationTimedOut ? "The model took too long. Try generating again."
@@ -424,13 +606,52 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   };
 
   const { reviews, remaining } = useMemo(
-    () => profileReviews(corpus.agents, insights.agent_impressions || []),
-    [corpus.agents, insights.agent_impressions],
+    () => profileReviews(corpus.agents, insights.agent_impressions || [], insights.agent_comments || {}),
+    [corpus.agents, insights.agent_impressions, insights.agent_comments],
   );
   const displayedSummary = cleanText(insights.synthesis_summary || data?.personal_context?.profile);
-  const [identity, ...displayedTags] = Array.from(new Set(
-    (insights.identity_tags || []).map(cleanText).filter(Boolean)
-  )).slice(0, 7);
+  const archetype = insights.mbti_archetype;
+  const publicTitle = cleanText(insights.persona_title);
+  const oneLiner = cleanText(insights.one_liner);
+  const shareSummary = cleanText(insights.share_summary);
+  const signatureQuote = insights.signature_quote?.trim();
+  const signatureSource = insights.signature_source;
+  const signatureQuotes = useMemo(() => {
+    const rawList = Array.isArray(insights.signature_quotes) && insights.signature_quotes.length
+      ? insights.signature_quotes
+      : signatureQuote
+        ? [{ quote: signatureQuote, session_id: signatureSource?.session_id, turn_index: signatureSource?.turn_index, label: signatureSource?.label }]
+        : [];
+    return rawList
+      .map((item) => ({
+        quote: item.quote?.trim() || "",
+        sessionId: item.session_id || "",
+        turnIndex: item.turn_index,
+        label: readableSourceTitle(item.label) || cleanText(item.label),
+      }))
+      .filter((item) => Boolean(item.quote));
+  }, [insights.signature_quotes, signatureQuote, signatureSource]);
+  const [quoteState, setQuoteState] = useState({ index: 0, direction: 1 });
+  const activeQuoteIndex = signatureQuotes.length
+    ? ((quoteState.index % signatureQuotes.length) + signatureQuotes.length) % signatureQuotes.length
+    : 0;
+  const activeSignature = signatureQuotes[activeQuoteIndex] || null;
+  const stepSignatureQuote = useCallback((delta) => {
+    setQuoteState((prev) => {
+      const len = Math.max(1, signatureQuotes.length);
+      return { index: (prev.index + delta + len) % len, direction: Math.sign(delta) || 1 };
+    });
+  }, [signatureQuotes.length]);
+  const selectSignatureQuote = useCallback((nextIdx) => {
+    setQuoteState((prev) => ({
+      index: nextIdx,
+      direction: nextIdx === prev.index ? prev.direction : (nextIdx > prev.index ? 1 : -1),
+    }));
+  }, []);
+  const hasEditorial = Boolean(publicTitle || oneLiner || shareSummary || signatureQuotes.length);
+  const tags = Array.from(new Set((insights.identity_tags || []).map(cleanText).filter(Boolean)));
+  const displayedTags = hasEditorial ? tags.slice(0, 5) : [];
+  const legacyTitle = hasEditorial ? "" : tags[0];
 
   const importablePreferences = useMemo(() => {
     const existing = new Set(
@@ -470,6 +691,9 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     }
   };
 
+  const hasVerifiedEvidence = Boolean((insights.agent_impressions || []).some((item) => item.evidence_sessions?.length));
+  const useExistingEvidence = hasVerifiedEvidence && reuseEvidence;
+
   const startGenerate = async (budget) => {
     setStartingGeneration(true);
     setGenerationStartError("");
@@ -478,7 +702,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     try {
       await daemonRequest("/v1/personal/insights/generate", {
         method: "POST",
-        body: { confirm: true, language, max_input_tokens_budget: budget },
+        body: { confirm: true, language, reuse_evidence: useExistingEvidence, max_input_tokens_budget: budget },
       });
       setReviewGeneration(false);
       await loadInsights();
@@ -615,23 +839,24 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const activeCount = (insights.guidelines || []).filter((g) => g.enabled).length;
   const number = new Intl.NumberFormat(language);
   const metrics = [
-    { value: number.format(corpus.agents.length), label: t("Connected AIs") },
-    { value: number.format(corpus.total_sessions), label: t("Conversations") },
-    { value: number.format(corpus.total_memories), label: t("Memories") },
+    { value: number.format(corpus.agents.length), label: t("AI teammates") },
+    { value: number.format(corpus.total_sessions), label: t("Conversations together") },
+    { value: number.format(corpus.total_memories), label: t("Shared memories") },
   ];
-  const title = identity || t("Cross-AI profile");
+  const title = publicTitle || t("Cross-AI profile");
   const updated = insights.generated_at
     ? new Intl.DateTimeFormat(language, { year: "numeric", month: "short", day: "numeric" })
       .format(new Date(insights.generated_at * 1000))
     : "";
 
+  const researchStatus = hasResearchStatus ? data.progress : updated ? { outcome: "completed" } : null;
+
   const exportData = shareOpen ? {
-    title, summary: displayedSummary, generated: updated, metrics, traits: displayedTags,
-    reviews: reviews.map(({ agent, quote }) => ({ agent: agent.agent, quote })),
+    title, oneLiner, shareSummary, signatureQuote: activeSignature?.quote || "", generated: updated, metrics, traits: displayedTags,
+    reviews: exportReviews(reviews),
     agents: corpus.agents.map(({ agent }) => agent),
     ruleCount: activeCount,
-    rules: (insights.guidelines || []).filter((rule) => rule.enabled)
-      .sort((a, b) => Number(b.severity === "must") - Number(a.severity === "must")),
+    rules: publicRules(insights.guidelines || [], corpus),
   } : null;
 
   return (
@@ -652,13 +877,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
           </div>
         </header>
 
-        {running && data?.progress && <ResearchProgress progress={data.progress} t={t} />}
-        <ModelUsage usage={data?.progress?.usage} />
-
         {error && <p role="alert" className="error-banner">{error}</p>}
         {notice && <p role="status" className="profile-notice">{notice}</p>}
-        {generationMessage && <p role={generationOutcome === "failed" ? "alert" : "status"}
-          className={generationOutcome === "failed" ? "error-banner" : "profile-notice"}>{generationMessage}</p>}
 
         {loading ? <div className="profile-loading">{t("Loading AI impressions…")}</div> : (
           <div className="profile-layout">
@@ -676,22 +896,24 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                 <header className="persona-card-header">
                   <div className="persona-card-meta">
                     <span className="persona-eyebrow">{t("Cross-AI persona")}</span>
-                    <span className="persona-meta-count">{t("{0} connected AIs", [metrics[0].value])}</span>
                     {updated && <time dateTime={new Date(insights.generated_at * 1000).toISOString()}>
                       {t("Updated {0}", [updated])}
                     </time>}
                   </div>
                   <div className="persona-card-controls">
+                    {researchStatus && <ResearchProgress progress={researchStatus}
+                      message={generationMessage || (!hasResearchStatus && updated ? t("Updated {0}", [updated]) : "")}
+                      onStop={stopGenerate} t={t} />}
                     {running ? <button type="button" className="persona-icon-button"
                       aria-label={t("Stop")} title={t("Stop")} onClick={stopGenerate}><Square size={16} /></button> :
                       <button ref={estimateTrigger} type="button" className="persona-icon-button persona-generate"
                         disabled={startingGeneration || !data?.model_ready || (!corpus.agents.length && !corpus.confirmed_preferences.length)}
                         aria-haspopup="dialog"
-                        aria-label={t(insights.generated_at ? "Refresh impressions" : "Generate AI impressions")}
-                        title={t(insights.generated_at ? "Refresh impressions" : "Generate AI impressions")}
+                        aria-label={t(generateLabel)}
+                        title={t(generateLabel)}
                         onClick={() => { setGenerationStartError(""); setReviewGeneration(true); }}>
                         <Sparkles size={16} />
-                        {!insights.generated_at && <span>{t("Generate AI impressions")}</span>}
+                        {(!insights.generated_at || data?.progress?.draft_available) && <span>{t(generateLabel)}</span>}
                       </button>}
                     <button ref={summaryTrigger} type="button" className="persona-icon-button"
                       aria-label={t("Edit summary")} title={t("Edit summary")} aria-haspopup="dialog"
@@ -705,24 +927,45 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                 <div className="persona-main-body">
                   <div className="persona-main-text">
                     <h2>{title}</h2>
-                    <p className="persona-main-summary" title={displayedSummary || undefined}>
-                      {displayedSummary || t("Generate an impression to build your profile from your conversations.")}
-                    </p>
+                    {oneLiner && <blockquote className="persona-one-liner"><span aria-hidden="true">“</span>{oneLiner}</blockquote>}
+                    {shareSummary && <p className="persona-main-summary">{shareSummary}</p>}
+                    {!displayedSummary && !hasEditorial &&
+                      <p className="persona-main-summary">{t("Generate an impression to build your profile from your conversations.")}</p>}
                     {displayedTags.length > 0 && <div className="profile-tag-row">
                       {displayedTags.map((tag) => <span className="profile-tag" key={tag}>{tag}</span>)}
                     </div>}
+                    {signatureQuotes.length > 0 && <SignatureQuoteWheel quotes={signatureQuotes}
+                      activeIndex={activeQuoteIndex} direction={quoteState.direction}
+                      onStep={stepSignatureQuote} onSelect={selectSignatureQuote} t={t} />}
                   </div>
+                </div>
+
+                <footer className="persona-card-facts">
                   <dl className="persona-metrics">
                     {metrics.map(({ value, label }) => <div key={label}>
                       <dt>{label}</dt><dd>{value}</dd>
                     </div>)}
                   </dl>
-                </div>
+                  {corpus.agents.length > 0 && <div className="persona-signers" role="group" aria-label={t("Connected AIs")}>
+                    <span>{t("Across your AI tools")}</span>
+                    <div>{corpus.agents.map((agent) => <HarnessIcon key={agent.agent} agent={agent.agent} named size={26} />)}</div>
+                  </div>}
+                </footer>
 
-                {corpus.agents.length > 0 && <footer className="persona-signers" aria-label={t("Connected AIs")}>
-                  <span>{t("Across your AI tools")}</span>
-                  <div>{corpus.agents.map((agent) => <HarnessIcon key={agent.agent} agent={agent.agent} named size={26} />)}</div>
-                </footer>}
+                {(displayedSummary || legacyTitle || activeSignature?.sessionId || archetype) && <details className="persona-summary-details">
+                  <summary>{t("Read the full portrait")}<ChevronDown size={14} aria-hidden="true" /></summary>
+                  {legacyTitle && <strong>{legacyTitle}</strong>}
+                  {displayedSummary && <p>{displayedSummary}</p>}
+                  {!hasEditorial && tags.length > 1 && <p>{tags.slice(1, 7).join(" · ")}</p>}
+                  {archetype && <div className="persona-archetype-profile">
+                    <p className="persona-archetype-label">{t("AI collaboration personality (MBTI archetype)")}</p>
+                    <ArchetypeMark archetype={archetype} />
+                    <p className="persona-archetype-reason">{archetype.reason}</p>
+                  </div>}
+                  {activeSignature?.sessionId && <ProfileSourceLink
+                    title={activeSignature.label || t("Open the original quote")}
+                    onClick={() => onOpenSource?.({ sessionId: activeSignature.sessionId, turnIndex: activeSignature.turnIndex })} />}
+                </details>}
               </section>
 
               {data && !data.model_ready && <aside className="persona-model-note">
@@ -741,10 +984,12 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                   <h2>{t("Impressions across AIs")}</h2>
                   {reviews.length > 0 && <span>{t("{0} impressions", [number.format(reviews.length)])}</span>}
                 </header>
+                <ArchetypeComparison reviews={reviews} t={t} />
                 {reviews.length > 0 ? (
-                  <ProfileCardDeck label={t("Impressions across AIs")}>
-                    {reviews.map(({ agent, impression, quote }) => (
+                  <ProfileCardDeck label={t("Impressions across AIs")} wheel>
+                    {reviews.map(({ agent, impression, quote, submission }) => (
                       <AgentImpressionRow key={agent.agent} agent={agent} impression={impression} quote={quote}
+                        submission={submission}
                         evidenceOpen={evidenceOpen} onEvidenceChange={setEvidenceOpen} onOpenSource={onOpenSource}
                         t={t} language={language} />
                     ))}
@@ -848,8 +1093,13 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
         )}
       </div>
       {active && reviewGeneration && !running && <ModelTaskReview endpoint="/v1/personal/insights/generate"
-        options={{ language }} busy={startingGeneration} onStart={startGenerate} startError={generationStartError}
-        dialogTrigger={estimateTrigger} onCancel={() => setReviewGeneration(false)} startLabel={t("Generate AI impressions")} />}
+        options={{ language, reuse_evidence: useExistingEvidence }} busy={startingGeneration} onStart={startGenerate} startError={generationStartError}
+        dialogTrigger={estimateTrigger} onCancel={() => setReviewGeneration(false)} startLabel={t(generateLabel)}>
+        {hasVerifiedEvidence && <label className="persona-reuse-toggle" style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", margin: "8px 0" }}>
+          <input type="checkbox" checked={reuseEvidence} onChange={(event) => setReuseEvidence(event.target.checked)} disabled={startingGeneration} />
+          <span>{t("Reuse verified AI session evidence and re-synthesize portrait copy")}</span>
+        </label>}
+      </ModelTaskReview>}
       {active && editor === "summary" && <ProfileSummaryEditor initial={displayedSummary} saving={saving}
         triggerRef={summaryTrigger} onClose={() => setEditor(null)}
         onSave={(summary, reportError) => persistInsights({ synthesis_summary: summary },

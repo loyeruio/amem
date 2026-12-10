@@ -19,7 +19,7 @@ function poseStyle({ pitch, yaw }) {
   };
 }
 
-export default function ShareCardPreview({ theme, canvasRef, label, pose, onPoseChange }) {
+export default function ShareCardPreview({ theme, finish, canvasRef, label, pose, onPoseChange }) {
   const { t } = useT();
   const hintId = useId();
   const drag = useRef(null);
@@ -32,14 +32,14 @@ export default function ShareCardPreview({ theme, canvasRef, label, pose, onPose
   useEffect(() => () => clearTimeout(idleTimer.current), []);
 
   useLayoutEffect(() => {
-    drawShareMaterial(material.current, theme, pose);
+    drawShareMaterial(material.current, theme, pose, finish);
     return () => {
       if (frame.current !== null) {
         cancelAnimationFrame(frame.current);
         frame.current = null;
       }
     };
-  }, [theme, pose]);
+  }, [theme, pose, finish]);
 
   function deferIdleSweep(viewport) {
     viewport.dataset.pointerActive = "";
@@ -78,7 +78,7 @@ export default function ShareCardPreview({ theme, canvasRef, label, pose, onPose
     if (frame.current === null) {
       frame.current = requestAnimationFrame(() => {
         frame.current = null;
-        drawShareMaterial(material.current, theme, state.next);
+        drawShareMaterial(material.current, theme, state.next, finish);
       });
     }
   }
@@ -102,7 +102,8 @@ export default function ShareCardPreview({ theme, canvasRef, label, pose, onPose
     onPoseChange(event.key === "Home" ? FRONT_POSE : limitPose(pose.pitch + (pitch || 0), pose.yaw + (yaw || 0)));
   }
 
-  return <div className="persona-preview-stage" data-skin={theme}>
+  return <div className="persona-preview-stage" data-skin={theme} data-foil-dark={finish?.dark || undefined} style={foil ? { "--foil-sweep-angle": finish.angle + 90 + "deg",
+      "--foil-stage": finish.base } : undefined}>
     <div className="persona-preview-viewport" tabIndex={foil ? 0 : undefined}
       role={foil ? "group" : undefined} aria-label={foil ? t("Tilt card preview") : undefined}
       aria-describedby={foil ? hintId : undefined}

@@ -11,6 +11,7 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
     let client = DaemonClient::from_config(&cfg)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut connected_harness = None;
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -31,7 +32,9 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
         let id = id.unwrap();
 
         let resp = match method {
-            "initialize" => json!({
+            "initialize" => {
+                connected_harness = req["params"]["clientInfo"]["name"].as_str().and_then(client_harness);
+                json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
@@ -43,11 +46,13 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                         "For a known conversation, use session_read with its ID, or session_search to find it first. ",
                         "Read the few turns that answer the question. Cite what you found, flag gaps, and check it against the current workspace. ",
                         "Local reads work without an Amem language model. Save only with the user's approval. ",
-                        "Run model-backed organization only for a specific session the user asks to process, then check its job status.",
+                        "Run model-backed organization only for a specific session the user asks to process, then check its job status. ",
+                        "When the user asks what you personally noticed while working with them, you can save your own first-person impression via memory_submit_impression. Cite one of your actual sessions and get approval before saving.",
                     ),
                     "serverInfo": { "name": "amem", "version": env!("CARGO_PKG_VERSION") }
                 }
-            }),
+                })
+            }
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -57,7 +62,12 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match dispatch_tool(&client, name, args).await {
+                let result = if name == "memory_submit_impression" {
+                    submit_impression(&client, args, connected_harness).await
+                } else {
+                    dispatch_tool(&client, name, args).await
+                };
+                match result {
                     Ok(text) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -86,6 +96,24 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
     Ok(())
 }
 
+fn client_harness(name: &str) -> Option<&'static str> {
+    let normalized: String = name.chars().filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase).collect();
+    [
+        ("codex", "codex"), ("claudecode", "claude-code"), ("workbuddy", "workbuddy"),
+        ("cursor", "cursor"), ("cline", "cline"), ("roo", "roo-code"),
+        ("trae", "trae"), ("opencode", "opencode"), ("qoder", "qoder"),
+        ("codebuddy", "codebuddy"), ("antigravity", "antigravity"), ("kiro", "kiro"),
+    ].into_iter().find_map(|(prefix, agent)| normalized.starts_with(prefix).then_some(agent))
+}
+
+async fn submit_impression(client: &DaemonClient, args: Value, harness: Option<&str>) -> Result<String> {
+    let mut request: AgentCommentSubmission = serde_json::from_value(args)?;
+    request.client_harness = harness.map(str::to_owned);
+    let saved = client.submit_agent_comment(&request).await?;
+    Ok(saved.to_string())
+}
+
 pub(crate) fn tool_definitions() -> Value {
     let read_only = json!({
         "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
@@ -107,6 +135,19 @@ pub(crate) fn tool_definitions() -> Value {
             "description": "Read the user's current profile and general guidelines in Amem Personal. Use at the start of a task when the user's background or working defaults matter. Read again if you need the latest edits.",
             "annotations": read_only.clone(),
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "memory_submit_impression",
+            "description": "Save your own short observation about the user, as the AI Harness that worked with them, to AI Impressions in Amem Personal. Use only when the user asks for or approves a personal impression from you. Speak in first person to the user and cite one of your own indexed conversations. Describe something you actually noticed, use everyday language, and leave out sensitive details. One current submission per Harness. This does not invoke Amem's language model.",
+            "annotations": { "readOnlyHint":false, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false },
+            "inputSchema": {"type":"object","required":["session_id","comment","confirm"],"additionalProperties":false,
+                "properties":{
+                    "session_id":{"type":"string","minLength":1,"description":"Exact ID of an indexed conversation from your own Harness, found via session_search or supplied by the user."},
+                    "turn_index":{"type":"integer","minimum":0,"description":"Optional original dialogue turn from session_read."},
+                    "comment":{"type":"string","minLength":16,"maxLength":86,"description":"One complete line from me to you. Chinese 16–28 characters, English 22–86 characters, including punctuation."},
+                    "confirm":{"type":"boolean","const":true,"description":"True only when the user has asked you to save your own impression or approved the text."}
+                }
+            }
         },
         {
             "name": "memory_update_profile",

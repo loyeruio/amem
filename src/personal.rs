@@ -27,7 +27,10 @@ use tokio::sync::Notify;
 
 pub(crate) mod annotations;
 mod cost;
+pub(crate) mod foil;
 pub(crate) mod insights;
+mod model_test;
+mod storage_usage;
 
 include!(concat!(env!("OUT_DIR"), "/ui.rs"));
 
@@ -215,7 +218,7 @@ pub(crate) struct Settings {
     personal_context: PersonalContext,
 }
 
-const SOURCE_CATALOG_VERSION: u32 = 5;
+const SOURCE_CATALOG_VERSION: u32 = 6;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Models {
@@ -266,12 +269,18 @@ impl Settings {
             let mut existing: std::collections::HashSet<_> = cfg.collector.sources.iter()
                 .map(source_key).collect();
             for source in config::CollectorConfig::default().sources.into_iter()
-                .filter(|source| matches!(source.adapter.as_str(), "cline" | "trae-summary")
-                    || crate::collector::external::supported(&source.adapter)
+                .filter(|source| {
+                    use crate::collector::external::{self, QCLAW, QWEN_WORK};
+                    let adapter = source.adapter.as_str();
+                    matches!(adapter, QCLAW | QWEN_WORK)
+                    || crate::collector::project_logs::new_source(adapter)
+                    || self.source_catalog_version < 5
+                        && (matches!(adapter, "cline" | "trae-summary") || external::supported(adapter))
                     || self.source_catalog_version < 3 && source.adapter == "kiro"
                     || self.source_catalog_version < 2 && source.adapter == "antigravity"
                     || self.source_catalog_version == 0
-                        && matches!(source.adapter.as_str(), "qoder" | "gemini-cli" | "opencode"))
+                        && matches!(source.adapter.as_str(), "qoder" | "gemini-cli" | "opencode")
+                })
             {
                 if existing.insert(source_key(&source)) {
                     cfg.collector.sources.push(source);
@@ -326,6 +335,12 @@ fn failed() -> (StatusCode, &'static str) {
 pub(crate) fn routes(runtime: Runtime) -> Router {
     Router::new()
         .route("/", get(|| async { static_file("index.html") }))
+        .route("/favicon.svg", get(|| async {
+            (
+                [(header::CONTENT_TYPE, "image/svg+xml")],
+                include_bytes!("../harness/pi/ui/public/favicon.svg").as_slice(),
+            )
+        }))
         .route(
             "/assets/*path",
             get(|Path(path): Path<String>| async move { static_file(&format!("assets/{path}")) }),
@@ -335,9 +350,12 @@ pub(crate) fn routes(runtime: Runtime) -> Router {
             get(|| async { Json(json!({"mode":"personal","account":null})) }),
         )
         .route("/v1/personal/settings", get(settings))
+        .route("/v1/personal/storage-usage", get(storage_usage::read))
+        .route("/v1/personal/share-foil", get(foil::read).post(foil::draw_card))
         .route(PERSONAL_CONTEXT_PATH, get(read_personal_context).put(save_personal_context))
         .route(PERSONAL_PROMPTS_PATH, get(read_prompts).put(save_prompts))
         .route("/v1/personal/models", put(models))
+        .route("/v1/personal/models/test", post(model_test::run))
         .route("/v1/personal/ollama-models", get(ollama_models))
         .route("/v1/personal/ollama-embedding", post(ollama_embedding))
         .route("/v1/collector/sources", put(sources))
@@ -647,6 +665,12 @@ mod tests {
         old.apply(&mut cfg);
         assert!(cfg.collector.sources.iter().any(|entry| entry.adapter == "kiro"));
         assert!(!cfg.collector.sources.iter().any(|entry| entry.adapter == "antigravity"));
+        old.source_catalog_version = 5;
+        old.apply(&mut cfg);
+        for name in ["qwen-code", "kimi-code", "iflow", "costrict", "qclaw", "qwen-work", "kimi-work"] {
+            assert!(cfg.collector.sources.iter().any(|entry| entry.adapter == name));
+        }
+        assert!(!cfg.collector.sources.iter().any(|entry| entry.adapter == "openclaw"));
         old.source_catalog_version = SOURCE_CATALOG_VERSION;
         old.apply(&mut cfg);
         assert_eq!(cfg.collector.sources.len(), 1);

@@ -13,6 +13,7 @@ import TurnNote from "./TurnNote.jsx";
 import { WikiDocument, WikiPages, useWikiLibrary } from "./WikiBrowser.jsx";
 import { cleanText, memoryLabel } from "./memoryText.js";
 import HarnessIcon from "./HarnessIcon.jsx";
+import { harnessBrand } from "./harnessBrands.js";
 import HarnessRotaryTuner from "./HarnessRotaryTuner.jsx";
 import "./workbench.css";
 import SegmentedControl from "./SegmentedControl.jsx";
@@ -25,7 +26,7 @@ const harnessNames = { "claude-code": "Claude Code", codex: "Codex", cursor: "Cu
   "grok-build": "Grok Build", qoder: "Qoder", "gemini-cli": "Gemini CLI", antigravity: "Google Antigravity", kiro: "Kiro",
   trae: "TRAE", copilot: "Copilot", cline: "Cline", codebuddy: "CodeBuddy", opencode: "OpenCode",
   openclaw: "OpenClaw", hermes: "Hermes Agent", zcode: "ZCode", "mimo-code": "MiMo Code", "minimax-code": "MiniMax Code" };
-const harnessLabel = (value) => harnessNames[value?.toLowerCase()] ?? value;
+const harnessLabel = (value) => harnessNames[value?.toLowerCase()] ?? harnessBrand(value).label;
 const sessionPath = (id) => "/v1/memory/chain/" + encodeURIComponent(id);
 const projectName = (session) => session.project_label || session.workspace_path?.split(/[\\/]/).filter(Boolean).at(-1);
 const evidenceTarget = (id) => "memory-source-" + id;
@@ -169,12 +170,44 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
   </div>;
 }
 
+function fitSidePanels(availableWidth, left, right, leftOpen, rightOpen) {
+  const leftMinimum = leftOpen ? left.minWidth : 0;
+  const rightMinimum = rightOpen ? right.minWidth : 0;
+  const leftWanted = leftOpen ? left.width : 0;
+  const rightWanted = rightOpen ? right.width : 0;
+  const transcriptWidth = Math.max(340, Math.min(490, Math.round(availableWidth * .44)));
+  const budget = Math.max(leftMinimum + rightMinimum, availableWidth - transcriptWidth);
+  const spare = leftWanted + rightWanted - leftMinimum - rightMinimum;
+  const ratio = spare ? Math.min(1, (budget - leftMinimum - rightMinimum) / spare) : 1;
+  const leftWidth = Math.floor(leftMinimum + (leftWanted - leftMinimum) * ratio);
+  const rightWidth = Math.floor(rightMinimum + (rightWanted - rightMinimum) * ratio);
+  const leftMax = Math.min(left.maxWidth, Math.max(left.minWidth, budget - rightWidth));
+  const rightMax = Math.min(right.maxWidth, Math.max(right.minWidth, budget - leftWidth));
+  return {
+    left: { ...left, width: leftOpen ? leftWidth : left.width, maxWidth: leftMax,
+      setWidth: (width) => left.setWidth(Math.min(width, leftMax)) },
+    right: { ...right, width: rightOpen ? rightWidth : right.width, maxWidth: rightMax,
+      setWidth: (width) => right.setWidth(Math.min(width, rightMax)) },
+  };
+}
+
 export default function HubChat({ active, hub, personal, tokenRevision, onOpenGraph, onOpenSettings, onAskAboutSession, sourceFocus }) {
   const { t, language, setLanguage } = useT();
   const sidebar = useWorkspaceSidebar();
-  const left = useResizableWidth("amem-left-pane-w", 256, 210, 400);
-  const right = useResizableWidth("amem-right-pane-w", 348, 290, 520);
+  const savedLeft = useResizableWidth("amem-left-pane-w", 256, 190, 400);
+  const savedRight = useResizableWidth("amem-right-pane-w", 348, 235, 520);
   const [rightOpen, setRightOpen] = useState(!sidebar.narrow);
+  const workbench = useRef(null);
+  const [workbenchWidth, setWorkbenchWidth] = useState(() => window.innerWidth - 74);
+  useLayoutEffect(() => {
+    const root = workbench.current;
+    if (!active || !root) return;
+    setWorkbenchWidth(root.clientWidth - 11);
+    const observer = new ResizeObserver(([entry]) => setWorkbenchWidth(Math.floor(entry.contentRect.width)));
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [active]);
+  const { left, right } = fitSidePanels(workbenchWidth, savedLeft, savedRight, sidebar.open, rightOpen);
   const [filter, setFilter] = useState("active");
   const [harness, setHarness] = useState("");
   const [query, setQuery] = useState("");
@@ -554,7 +587,12 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     } catch { setIndexError(true); }
   }
 
-  return <section className="pi-workbench memory-desk transcript-desk" data-sidebar={sidebar.open} data-personal={personal}
+  const conversationTitle = wikiReader ? wikiLibrary?.data?.project || t("In Wiki")
+    : selectedSession ? titleFor(selectedSession) : t("Conversations");
+  const conversationMeta = selectedSession
+    ? [harnessLabel(selectedSession.agent_product), projectName(selectedSession), fmt(selectedSession.last_active_at)].filter(Boolean)
+    : [];
+  return <section ref={workbench} className="pi-workbench memory-desk transcript-desk" data-sidebar={sidebar.open} data-personal={personal}
     data-tools={rightOpen} data-resizing={left.resizing === true || right.resizing === true ? "true" : undefined}
     data-snap={left.resizing === "snap" || right.resizing === "snap" ? "true" : undefined}
     style={{ "--sidebar-width": left.width + "px", "--tools-width": right.width + "px" }}>
@@ -644,9 +682,9 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
         <div className="conversation-title"><SidebarToggle id="memory-sessions" open={sidebar.open} triggerRef={sidebar.triggerRef}
           onClick={() => { if (sidebar.narrow) setRightOpen(false); sidebar.toggle(); }} />
           <div className="transcript-title">
-            <strong>{wikiReader ? wikiLibrary?.data?.project || t("In Wiki") : selectedSession ? titleFor(selectedSession) : t("Conversations")}</strong>
+            <strong title={conversationTitle}>{conversationTitle}</strong>
             {wikiReader ? <small className="transcript-meta">{wikiLibrary?.data?.project && t("In Wiki")}</small>
-              : selectedSession && <small className="transcript-meta">{[harnessLabel(selectedSession.agent_product), projectName(selectedSession), fmt(selectedSession.last_active_at)].filter(Boolean).map((part, index) => <span key={index}>{part}</span>)}</small>}
+              : selectedSession && <small className="transcript-meta" title={conversationMeta.join(" · ")}>{conversationMeta.map((part, index) => <span key={index}>{part}</span>)}</small>}
           </div>
         </div>
         <div className="conversation-header-actions">

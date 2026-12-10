@@ -7,6 +7,7 @@ import { ContentNotice } from "./ContentActions.jsx";
 import RecallScenes, { StarContext } from "./RecallScenes.jsx";
 import { harnessStyle } from "./starmapPaths.js";
 import ObservatoryDock from "./ObservatoryDock.jsx";
+import "./profileStudio.css";
 import "./memoryObservatory.css";
 import OptionMenu from "./OptionMenu.jsx";
 import SegmentedControl from "./SegmentedControl.jsx";
@@ -85,6 +86,8 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const [consolidationJob, setConsolidationJob] = useState(null);
   const [localWiki, setLocalWiki] = useState(null);
   const [reviewWiki, setReviewWiki] = useState(false);
+  const [reviewWikiError, setReviewWikiError] = useState("");
+  const reviewWikiTrigger = useRef(null);
   const [localWikiRevision, setLocalWikiRevision] = useState(0);
   const [jobRevision, setJobRevision] = useState(0);
   const consolidationSubmitRevision = useRef(0);
@@ -514,6 +517,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     setShowJobFeedback(true);
     setConsolidating(true);
     setError("");
+    setReviewWikiError("");
     try {
       if (hub) {
         consolidationSubmitRevision.current += 1;
@@ -557,7 +561,9 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         setError(tr("整理已完成，但页面数据刷新失败。请刷新页面查看结果。"));
       }
     } catch (cause) {
-      setError(cause.message || tr("整理记忆失败"));
+      const message = cause.message || tr("整理记忆失败");
+      if (personal) setReviewWikiError(message);
+      else setError(message);
     } finally {
       setConsolidating(false);
     }
@@ -624,6 +630,13 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         </div>}
       </div>
 
+      {active && reviewWiki && <ModelTaskReview endpoint={localWikiEndpoint} options={{}} showSessions={false}
+        dialogTrigger={reviewWikiTrigger} title={tr("整理记忆")} startLabel={tr("Start task")}
+        help={{
+          label: tr("About organizing memories"),
+          text: tr("The language model groups related memories and writes or updates Wiki pages. Use this when you want to turn existing notes into material you can read and reuse. The estimate below helps you set a token budget."),
+        }}
+        startError={reviewWikiError} busy={consolidating} onStart={consolidate} onCancel={() => setReviewWiki(false)} />}
       <div className="obs-overlay">
         <header className="obs-header">
           <div className="obs-controls obs-glass" data-hub={hub}>
@@ -655,7 +668,13 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
 
           <div className="obs-actions">
             <button type="button" className="obs-glass" onClick={() => setComposerOpen((open) => !open)} aria-expanded={composerOpen}>{tr("+ 记一条")}</button>
-            <button type="button" className="obs-glass" onClick={() => personal ? setReviewWiki(true) : consolidate()}
+            <button type="button" className="obs-glass" ref={reviewWikiTrigger}
+              onClick={() => {
+                if (personal) {
+                  setReviewWikiError("");
+                  setReviewWiki(true);
+                } else consolidate();
+              }}
               disabled={consolidating || jobActive || localWiki?.busy || reviewWiki}
               title={tr(hub ? "后台处理全库符合条件的 Wiki 主题，会使用模型额度" : "Organizes related memories and writes or updates Wiki pages.")}>
               <Sparkles size={15} />{tr(consolidating || jobActive || localWiki?.job?.running ? "整理中…" : "整理记忆")}
@@ -664,8 +683,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         </header>
         <div className="obs-content">
           <div className="obs-notices">
-            {reviewWiki && <ModelTaskReview endpoint={localWikiEndpoint} options={{}} showSessions={false}
-            busy={consolidating} onStart={consolidate} onCancel={() => setReviewWiki(false)} startLabel={tr("整理记忆")} />}
           {localWiki?.job && (localWiki.job.running || showJobFeedback) && <div className="focus-notice" role="status">
             <strong>{localWiki.job.running ? tr("整理中…")
               : localWiki.job.outcome === "budget_paused" ? tr("Input token budget reached.")

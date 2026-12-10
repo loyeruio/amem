@@ -12,7 +12,12 @@ const TRANSCRIPT_RECORD_LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const DATED_CURSOR_VERSION: u64 = 1 << 51;
 
 #[path = "native_jsonl.rs"]
-mod native_jsonl;
+pub(super) mod native_jsonl;
+
+pub(super) fn indexed_jsonl(adapter: &str) -> bool {
+    use super::project_logs::{CODEBUDDY, COSTRICT, IFLOW, QWEN};
+    matches!(adapter, "claude-code" | "qoder" | QWEN | IFLOW | COSTRICT | CODEBUDDY)
+}
 
 #[derive(Debug, Clone)]
 pub struct ParsedLogDelta {
@@ -71,6 +76,9 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
     if adapter == "gemini-cli" {
         return super::gemini::read(path, session_id);
     }
+    if matches!(adapter, super::project_logs::KIMI | super::project_logs::KIMI_WORK) {
+        return super::kimi::read(adapter, path, session_id);
+    }
     if adapter == "opencode" {
         return super::opencode::read(path, session_id).map_err(std::io::Error::other);
     }
@@ -89,7 +97,7 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
         if !turns.is_empty() { return Ok(turns); }
     }
     if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-        if matches!(adapter, "claude-code" | "qoder") {
+        if indexed_jsonl(adapter) {
             let parsed = native_jsonl::read(adapter, path, 0, true)?;
             if parsed.session_id == session_id {
                 return Ok(parsed.turns);
@@ -315,22 +323,30 @@ pub fn parse_log_delta(
     path: &Path,
     byte_offset: u64,
 ) -> std::io::Result<ParsedLogDelta> {
+    use super::project_logs::{CODEBUDDY, COSTRICT, IFLOW, KIMI, KIMI_WORK, QWEN};
     match adapter_name {
+        KIMI | KIMI_WORK => super::kimi::parse(adapter_name, path, byte_offset),
         super::antigravity::ADAPTER => super::antigravity::parse(path, byte_offset),
         super::cline::ADAPTER => super::cline::parse(path, byte_offset),
         super::kiro::ADAPTER => super::kiro::parse(path, byte_offset),
         "copilot" => super::copilot::parse(path, byte_offset),
         "gemini-cli" => super::gemini::parse(path, byte_offset),
         "trae-summary" => super::trae::parse(path, byte_offset),
-        "claude-code" | "qoder" | "workbuddy" => {
-            let previous = byte_offset.checked_sub(DATED_CURSOR_VERSION);
+        "claude-code" | "qoder" | "workbuddy" | QWEN | IFLOW | COSTRICT | CODEBUDDY => {
+            // Qoder's existing cursors predate message.parts. Reindex once without a live append.
+            let cursor_version = if adapter_name == "qoder" {
+                DATED_CURSOR_VERSION + (1 << 50)
+            } else {
+                DATED_CURSOR_VERSION
+            };
+            let previous = byte_offset.checked_sub(cursor_version);
             let mut delta = if adapter_name == "workbuddy" {
                 parse_log(adapter_name, path, previous.unwrap_or(0), false)?
             } else {
                 native_jsonl::read(adapter_name, path, previous.unwrap_or(0), false)?
             };
             delta.reset |= byte_offset > 0 && previous.is_none();
-            delta.new_offset += DATED_CURSOR_VERSION;
+            delta.new_offset += cursor_version;
             Ok(delta)
         }
         "cursor" => {

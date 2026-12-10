@@ -9,7 +9,7 @@ description = "Local-first cross-agent duplex memory system (Hippocampus spreadi
 anyhow = "1"
 argon2 = "0.5"
 axum = "0.7"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive"] }
 directories = "5"
 hex = "0.4"

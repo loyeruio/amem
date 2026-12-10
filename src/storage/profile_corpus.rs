@@ -4,8 +4,24 @@ use crate::config::now_ts;
 use crate::engine::preferences::PreferenceTopic;
 use crate::quality::is_noise;
 use anyhow::Result;
+use chrono::{DateTime, Datelike, Local, Timelike};
+use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub(crate) struct CompanionshipSummary {
+    pub active_days: usize,
+    pub span_days: usize,
+    pub late_night_sessions: usize,
+    pub evening_sessions: usize,
+    pub daytime_sessions: usize,
+    pub peak_window: String,
+    pub multi_project_days: usize,
+    pub recurring_projects: usize,
+    pub memory_kinds: BTreeMap<String, usize>,
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub(crate) struct ProfileCorpus {
@@ -15,6 +31,8 @@ pub(crate) struct ProfileCorpus {
     pub agents: Vec<AgentCorpus>,
     pub confirmed_preferences: Vec<ConfirmedPreferenceItem>,
     pub top_projects: Vec<ProjectStat>,
+    #[serde(default)]
+    pub companionship: CompanionshipSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +110,115 @@ fn excerpt_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
+pub(crate) fn clean_display_snippet(text: &str) -> String {
+    static WRAPPERS: OnceLock<Regex> = OnceLock::new();
+    static MARKERS: OnceLock<Regex> = OnceLock::new();
+    let without_blocks = WRAPPERS
+        .get_or_init(|| {
+            Regex::new(concat!(
+                r"(?is)<system-reminder\b[^>]*>.*?(?:</system-reminder>|\z)",
+                r"|<teammate-message\b[^>]*>.*?(?:</teammate-message>|\z)",
+                r"|<environment_context\b[^>]*>.*?(?:</environment_context>|\z)",
+                r"|<manually_attached_skills\b[^>]*>.*?(?:</manually_attached_skills>|\z)",
+            ))
+            .expect("valid wrapper regex")
+        })
+        .replace_all(text, " ");
+    let cleaned = MARKERS
+        .get_or_init(|| {
+            Regex::new(concat!(
+                r"(?is)</?user_query\b[^>]*>",
+                r"|<system-reminder\b[^\r\n]*",
+                r"|</?teammate-message\b[^\r\n]*",
+                r"|(?:#+\s*)?Browser comments\s*:?",
+                r"|##+\s*User Comment\s*:?",
+            ))
+            .expect("valid marker regex")
+        })
+        .replace_all(&without_blocks, " ");
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches([' ', '·', '-', '—'])
+        .trim()
+        .to_owned()
+}
+
+fn session_signal_score(mission: &str, digest: &str, project: Option<&str>) -> i32 {
+    let combined = format!("{mission} {digest}");
+    let lower = combined.to_ascii_lowercase();
+    let trimmed = mission.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.trim_end_matches(['。', '.', '！', '!']),
+            "请继续执行任务" | "请继续完成未完成的任务" | "继续执行任务" | "继续" | "continue"
+        )
+    {
+        return -20;
+    }
+    let mut score = if project.is_some() { 2 } else { 0 };
+    if trimmed.chars().count() >= 18 {
+        score += 2;
+    }
+    for marker in [
+        "希望", "想要", "简单", "易懂", "易用", "直白", "通俗", "估计", "事实", "临时",
+        "止血", "糊弄", "体验", "视野", "开心", "美观", "设计", "不要", "禁止", "必须",
+        "偏好", "为什么", "其实", "觉得", "应该", "全局", "交付", "真实", "讨厌", "喜欢",
+    ] {
+        if combined.contains(marker) {
+            score += 4;
+        }
+    }
+    for marker in ["why", "should", "prefer", "simple", "clean", "honest", "actual"] {
+        if lower.contains(marker) {
+            score += 3;
+        }
+    }
+    score
+}
+
+fn select_diverse_samples(mut candidates: Vec<(i32, ProfileSessionSample)>, limit: usize) -> Vec<ProfileSessionSample> {
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.last_active_at.cmp(&a.1.last_active_at))
+            .then_with(|| a.1.session_id.cmp(&b.1.session_id))
+    });
+    let mut chosen = Vec::new();
+    let mut seen_projects = HashSet::new();
+    let mut leftover = Vec::new();
+    for (score, sample) in candidates {
+        if chosen.len() >= limit {
+            break;
+        }
+        let key = sample.project.as_deref().unwrap_or("").to_ascii_lowercase();
+        if !key.is_empty() && seen_projects.insert(key) {
+            chosen.push(sample);
+        } else {
+            leftover.push((score, sample));
+        }
+    }
+    for (_, sample) in leftover {
+        if chosen.len() >= limit {
+            break;
+        }
+        chosen.push(sample);
+    }
+    chosen
+}
+
+fn normalized_secs(ts: i64) -> Option<i64> {
+    let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+    (secs > 1_500_000_000).then_some(secs)
+}
+
+fn local_day_and_hour(ts: i64) -> Option<(i64, u32)> {
+    let secs = normalized_secs(ts)?;
+    let dt = DateTime::from_timestamp(secs, 0)?.with_timezone(&Local);
+    let day_key = i64::from(dt.year()) * 1000 + i64::from(dt.ordinal());
+    Some((day_key, dt.hour()))
+}
+
 fn profile_harness(agent: &str) -> Option<String> {
     match agent.trim().to_ascii_lowercase().as_str() {
         "" | "mcp" | "amem" | "consolidator" | "observatory" | "unknown" => None,
@@ -109,13 +236,20 @@ impl SqliteStore {
         let mut agent_last_active: HashMap<String, i64> = HashMap::new();
         let mut agent_projects: HashMap<String, HashMap<String, usize>> = HashMap::new();
         let mut global_projects: HashMap<String, usize> = HashMap::new();
-        let mut agent_samples: HashMap<String, Vec<ProfileSessionSample>> = HashMap::new();
+        let mut agent_samples: HashMap<String, Vec<(i32, ProfileSessionSample)>> = HashMap::new();
         let mut session_harnesses = HashMap::<String, String>::new();
         let mut total_sessions = 0usize;
+        let mut active_day_set = HashSet::<i64>::new();
+        let mut day_projects = HashMap::<i64, HashSet<String>>::new();
+        let mut min_ts: Option<i64> = None;
+        let mut max_ts: Option<i64> = None;
+        let mut late_night_sessions = 0usize;
+        let mut evening_sessions = 0usize;
+        let mut daytime_sessions = 0usize;
 
         {
             let mut stmt = conn.prepare(&format!(
-                "SELECT s.session_id, s.agent_product, s.workspace_path, s.mission, s.rolling_digest, s.last_active_at
+                "SELECT s.session_id, s.agent_product, s.workspace_path, s.mission, s.rolling_digest, s.started_at, s.last_active_at
                  FROM sessions s
                  WHERE {}
                  ORDER BY last_active_at DESC, session_id DESC",
@@ -129,10 +263,11 @@ impl SqliteStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             })?;
             for row in rows {
-                let (session_id, raw_agent, workspace_path, mission, rolling_digest, last_active_at) = row?;
+                let (session_id, raw_agent, workspace_path, mission, rolling_digest, started_at, last_active_at) = row?;
                 let Some(agent) = profile_harness(&raw_agent) else {
                     continue;
                 };
@@ -144,24 +279,44 @@ impl SqliteStore {
                     *entry = last_active_at;
                 }
                 let proj = project_name(workspace_path.as_deref());
+                if let Some(secs) = normalized_secs(started_at).or_else(|| normalized_secs(last_active_at)) {
+                    min_ts = Some(min_ts.map_or(secs, |cur| cur.min(secs)));
+                }
+                if let Some(secs) = normalized_secs(last_active_at).or_else(|| normalized_secs(started_at)) {
+                    max_ts = Some(max_ts.map_or(secs, |cur| cur.max(secs)));
+                }
+                if let Some((day_key, hour)) = local_day_and_hour(last_active_at).or_else(|| local_day_and_hour(started_at)) {
+                    active_day_set.insert(day_key);
+                    if let Some(ref p) = proj {
+                        day_projects.entry(day_key).or_default().insert(p.clone());
+                    }
+                    match hour {
+                        23 | 0..=4 => late_night_sessions += 1,
+                        19..=22 => evening_sessions += 1,
+                        _ => daytime_sessions += 1,
+                    }
+                }
                 if let Some(ref p) = proj {
                     *agent_projects.entry(agent.clone()).or_default().entry(p.clone()).or_default() += 1;
                     *global_projects.entry(p.clone()).or_default() += 1;
                 }
                 let samples = agent_samples.entry(agent).or_default();
-                if samples.len() < 8 {
-                    let mission_trimmed = mission.trim();
-                    let digest_trimmed = rolling_digest.trim();
-                    if (!mission_trimmed.is_empty() && !is_noise(mission_trimmed))
-                        || (!digest_trimmed.is_empty() && !is_noise(digest_trimmed))
-                    {
-                        samples.push(ProfileSessionSample {
+                if samples.len() < 48 {
+                    let clean_mission = clean_display_snippet(&mission);
+                    let clean_digest = clean_display_snippet(&rolling_digest);
+                    let mission_ok = !clean_mission.is_empty() && !is_noise(&clean_mission);
+                    let digest_ok = !clean_digest.is_empty() && !is_noise(&clean_digest);
+                    if mission_ok || digest_ok {
+                        let mission_text = if mission_ok { clean_mission } else { String::new() };
+                        let digest_text = if digest_ok { clean_digest } else { String::new() };
+                        let score = session_signal_score(&mission_text, &digest_text, proj.as_deref());
+                        samples.push((score, ProfileSessionSample {
                             session_id,
                             project: proj,
-                            mission: excerpt_chars(mission_trimmed, 180),
-                            rolling_digest: excerpt_chars(digest_trimmed, 240),
+                            mission: excerpt_chars(&mission_text, 180),
+                            rolling_digest: excerpt_chars(&digest_text, 240),
                             last_active_at,
-                        });
+                        }));
                     }
                 }
             }
@@ -169,6 +324,7 @@ impl SqliteStore {
 
         let mut agent_mem_counts: HashMap<String, usize> = HashMap::new();
         let mut agent_memories: HashMap<String, Vec<ProfileMemorySample>> = HashMap::new();
+        let mut memory_kinds: BTreeMap<String, usize> = BTreeMap::new();
         let mut total_memories = 0usize;
 
         {
@@ -199,6 +355,8 @@ impl SqliteStore {
             for row in rows {
                 let (memory_id, compact_code, compact_line, scope, raw_agent, session_id, importance) = row?;
                 total_memories += 1;
+                let kind = compact_kind(&compact_code);
+                *memory_kinds.entry(kind.clone()).or_default() += 1;
                 let Some(agent) = session_id.as_ref().and_then(|id| session_harnesses.get(id)).cloned()
                     .or_else(|| profile_harness(&raw_agent)) else {
                     continue;
@@ -212,7 +370,7 @@ impl SqliteStore {
                             memory_id,
                             session_id,
                             fact: excerpt_chars(fact, 200),
-                            kind: compact_kind(&compact_code),
+                            kind,
                             scope,
                             importance,
                         });
@@ -239,7 +397,10 @@ impl SqliteStore {
                     memory_count: agent_mem_counts.get(&agent).copied().unwrap_or(0),
                     last_active_at: agent_last_active.get(&agent).copied().unwrap_or(0),
                     top_projects,
-                    sample_sessions: agent_samples.remove(&agent).unwrap_or_default(),
+                    sample_sessions: select_diverse_samples(
+                        agent_samples.remove(&agent).unwrap_or_default(),
+                        8,
+                    ),
                     sample_memories: agent_memories.remove(&agent).unwrap_or_default(),
                     agent,
                 }
@@ -252,6 +413,7 @@ impl SqliteStore {
                 .then_with(|| a.agent.cmp(&b.agent))
         });
 
+        let recurring_projects = global_projects.values().filter(|&&count| count >= 5).count();
         let mut project_stats: Vec<ProjectStat> = global_projects
             .into_iter()
             .map(|(name, session_count)| ProjectStat { name, session_count })
@@ -277,7 +439,21 @@ impl SqliteStore {
             }
         }
 
-        let _ = BTreeMap::<String, usize>::new();
+        let active_days = active_day_set.len();
+        let span_days = match (min_ts, max_ts) {
+            (Some(lo), Some(hi)) if active_days > 0 => ((hi - lo).max(0) / 86_400) as usize + 1,
+            _ => 0,
+        };
+        let multi_project_days = day_projects.values().filter(|set| set.len() >= 2).count();
+        let peak_window = if late_night_sessions >= evening_sessions && late_night_sessions >= daytime_sessions && late_night_sessions > 0 {
+            "late_night"
+        } else if evening_sessions >= daytime_sessions && evening_sessions > 0 {
+            "evening"
+        } else {
+            "daytime"
+        }
+        .to_owned();
+
         Ok(ProfileCorpus {
             total_sessions,
             total_memories,
@@ -285,6 +461,17 @@ impl SqliteStore {
             agents,
             confirmed_preferences,
             top_projects: project_stats,
+            companionship: CompanionshipSummary {
+                active_days,
+                span_days,
+                late_night_sessions,
+                evening_sessions,
+                daytime_sessions,
+                peak_window,
+                multi_project_days,
+                recurring_projects,
+                memory_kinds,
+            },
         })
     }
 }
@@ -408,5 +595,44 @@ mod tests {
         assert_eq!(corpus.agents[0].sample_memories.len(), 1);
         assert_eq!(corpus.confirmed_preferences.len(), 1);
         assert_eq!(corpus.confirmed_preferences[0].topic, "collaboration");
+        assert_eq!(corpus.companionship.memory_kinds.get("rule").copied(), Some(1));
+    }
+
+    #[test]
+    fn clean_display_snippet_strips_prompt_wrappers_and_picks_diverse_human_samples() {
+        assert_eq!(
+            clean_display_snippet("<user_query>请继续完成未完成的任务。</user_query>"),
+            "请继续完成未完成的任务。"
+        );
+        assert_eq!(
+            clean_display_snippet("<system-reminder data-role=\"addition\">secret</system-reminder>   # Browser comments: ## User Comment 拿不准就直说 "),
+            "拿不准就直说"
+        );
+        assert_eq!(clean_display_snippet("Amem-Rust · <user_query></user_query>"), "Amem-Rust");
+
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_session(
+                "codex:mech",
+                "codex",
+                Some("E:\\Projects\\ProjA"),
+                Some("<user_query>请继续执行任务</user_query>"),
+                None,
+                "closed",
+            )
+            .unwrap();
+        store
+            .upsert_session(
+                "codex:taste",
+                "codex",
+                Some("E:\\Projects\\ProjB"),
+                Some("# Browser comments: ## User Comment 希望系统简单易懂，不接受糊弄人的临时止血"),
+                None,
+                "closed",
+            )
+            .unwrap();
+        let corpus = store.collect_profile_corpus().unwrap();
+        assert_eq!(corpus.agents[0].sample_sessions[0].session_id, "codex:taste");
+        assert!(!corpus.agents[0].sample_sessions[0].mission.contains("Browser comments"));
     }
 }

@@ -7,6 +7,63 @@ const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const bridge = process.argv.includes("--mcp") ? createInterface({ input: process.stdin, crlfDelay: Infinity }) : null;
 const incoming = bridge?.[Symbol.asyncIterator]();
 
+function streamFromJson(completion) {
+  const choices = completion.choices.map(({ index, message, finish_reason }) => ({
+    index,
+    finish_reason,
+    delta: {
+      ...message,
+      ...(Array.isArray(message?.tool_calls) ? {
+        tool_calls: message.tool_calls.map((tool, index) => ({ ...tool, index })),
+      } : {}),
+    },
+  }));
+  const chunk = { ...completion, object: "chat.completion.chunk", choices };
+  const event = "data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n";
+  return new Response(event, { headers: { "Content-Type": "text/event-stream" } });
+}
+
+let gatewayFailure;
+if (bridge) {
+  const fetchRequest = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (...args) => {
+    gatewayFailure = undefined;
+    let response;
+    try {
+      response = await fetchRequest(...args);
+    } catch (error) {
+      gatewayFailure = "PI_MODEL_CONNECTION";
+      throw error;
+    }
+    if (!response.ok) {
+      gatewayFailure = response.status === 401 || response.status === 403 ? "PI_MODEL_AUTH"
+        : response.status >= 500 ? "PI_MODEL_HTTP_" + response.status
+        : "PI_MODEL_REJECTED";
+      return response;
+    }
+    const media = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    if (media === "application/json") {
+      try {
+        const completion = await response.json();
+        if (Array.isArray(completion.choices) && completion.choices.length
+            && completion.choices.every((choice) => choice?.message)) {
+          return streamFromJson(completion);
+        }
+      } catch {
+        // Propagate a small diagnostic instead of the provider's response body.
+      }
+      gatewayFailure = "PI_MODEL_GATEWAY_RESPONSE";
+      throw new Error(gatewayFailure);
+    }
+    if (media === "text/html") {
+      gatewayFailure = "PI_MODEL_GATEWAY_RESPONSE";
+      await response.body?.cancel();
+      throw new Error(gatewayFailure);
+    }
+    return response;
+  };
+}
+
 try {
   const input = incoming ? (await incoming.next()).value : readFileSync(0, "utf8");
   const { system, prompt, max_tokens: maxTokens, stream_output: streamOutput, tools = [], tool_budget: toolBudget = 0,
@@ -39,14 +96,19 @@ try {
   let spent = 0;
   let reserved = 0;
   let budgetStopped = false;
+  let modelDeadline;
   const agent = new Agent({
     initialState: { systemPrompt: system, model, tools: mcpTools, thinkingLevel: "off" },
     toolExecution: "sequential",
     getApiKey: () => key,
     streamFn: (model, context, options) => {
       if (bridge && ++turns > toolBudget + 2) throw new Error("Pi research step limit reached");
+      modelDeadline = bridge ? AbortSignal.timeout(100_000) : undefined;
+      const signal = modelDeadline && options.signal
+        ? AbortSignal.any([modelDeadline, options.signal])
+        : modelDeadline ?? options.signal;
       return streamSimpleOpenAICompletions(model, context, {
-        ...options, maxTokens,
+        ...options, maxTokens, signal,
         ...(bridge ? { maxRetries: 0 } : {}),
         onPayload(payload) {
           if (bridge) {
@@ -88,7 +150,8 @@ try {
   const reply = agent.state.messages.findLast((message) => message.role === "assistant");
   if (!reply || reply.stopReason === "error" || reply.stopReason === "aborted") {
     if (bridge) send({ failure: budgetStopped ? "INPUT_TOKEN_BUDGET_REACHED"
-      : /\b(?:401|403)\b/.test(reply?.errorMessage || "") ? "PI_MODEL_AUTH" : "PI_MODEL_REQUEST" });
+      : modelDeadline?.aborted ? "LLM_TIMEOUT: Pi model turn exceeded its deadline"
+      : gatewayFailure ?? (/\b(?:401|403)\b/.test(reply?.errorMessage || "") ? "PI_MODEL_AUTH" : "PI_MODEL_REQUEST") });
     throw new Error("no assistant result");
   }
   const text = reply.content.filter((part) => part.type === "text").map((part) => part.text).join("").trim();

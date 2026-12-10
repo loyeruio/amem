@@ -1,14 +1,14 @@
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown } from "../icons.js";
 
-export default function OptionMenu({ label, value, options, onChange, icon: Icon, className = "", menuClassName = "" }) {
+export default function OptionMenu({ label, value, options, onChange, placeholder, disabled, icon: Icon, className = "", menuClassName = "" }) {
   const selected = options.find((option) => option.value === value);
   return <div className={`option-menu ${className}`}>
     <Menu.Root modal={false}>
       <Menu.Trigger asChild>
-        <button type="button" className="option-trigger" aria-label={label}>
+        <button type="button" className="option-trigger" aria-label={label} disabled={disabled}>
           {Icon && <Icon size={15} />}
-          <span>{selected?.label ?? options[0]?.label}</span>
+          <span>{selected?.label ?? placeholder ?? options[0]?.label}</span>
           <ChevronDown size={13} />
         </button>
       </Menu.Trigger>

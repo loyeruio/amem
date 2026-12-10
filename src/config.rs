@@ -245,6 +245,7 @@ impl Default for CollectorConfig {
             },
         ];
         sources.extend(crate::collector::external::default_sources());
+        sources.extend(crate::collector::project_logs::default_sources());
         if let Some(path) = std::env::var_os("OPENCODE_DB").map(PathBuf::from).filter(|path| path.is_absolute()) {
             sources.push(CollectorSource { adapter: "opencode".into(), path: path.to_string_lossy().into_owned() });
         } else if let Some(root) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {

@@ -24,7 +24,7 @@
 ## 能做什么
 
 - **一个二进制就能跑。** 原生 Rust，数据落到本机 SQLite（WAL）和 Markdown Wiki，省去 Docker、Postgres、Neo4j、Qdrant 和 Python 环境。实测 Windows x64 构建产物约 40 MiB。
-- **换工具，记忆接着用。** 自动发现 Claude Code、Codex、Cursor、Cline、Grok Build、DeepSeek Harness、WorkBuddy、CodeBuddy、Pi Agent、GitHub Copilot、Roo Code 的可读会话，以及 TRAE CN 的摘要，接入 MCP 就能查同一份记录。 也支持读取 OpenClaw、Hermes Agent、ZCode CLI、小米 MiMo Code 和 MiniMax Code 的本地原文。 [采集范围与 MCP 接入](./docs/ADAPTERS.md#additional-local-agents)
+- **换工具，记忆接着用。** 自动发现 Claude Code、Codex、Cursor、Cline、Grok Build、DeepSeek Harness、WorkBuddy、CodeBuddy、Pi Agent、GitHub Copilot、Roo Code 的可读会话，以及 TRAE CN 的摘要，接入 MCP 就能查同一份记录。 也支持读取 Qoder、Qwen Code、Kimi Code CLI、iFlow CLI、CoStrict CLI、QClaw、千问办公、Kimi Work、OpenClaw、Hermes Agent、ZCode CLI、小米 MiMo Code 和 MiniMax Code 的本地原文。 [采集范围与 MCP 接入](./docs/ADAPTERS.md#文件适配器)
 - **一条批注，可以回到那轮对话。** 有原文的会话可以逐轮读，带出处的批注能跳回对应消息，发现有出入就直接改或删。
 - **在星图里看见召回。** WebGL 3D 星图会点亮本次查询经过的路径，记忆、关键词和 Wiki 的关联一眼可见。
 - **默认存在本机。** 会话和记忆默认留在自己电脑上。有多设备需求，再配对 Hub 同步。 [Hub 与 Edge 配置](./docs/HUB_EDGE.md)
@@ -66,6 +66,12 @@ npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm
 ```
 
 ## 接入 MCP 之后，可以怎么用？
+
+### 让 Agent 给你写一条短评
+
+> 找一段我们一起做过事的会话，用你自己的口吻说一句你观察到的事。先让我看一眼，我同意后再用 `memory_submit_impression` 保存。
+
+短评会显示在「AI 对你的印象」对应的 Harness 卡片上，可以点回所据的会话。
 
 ### 换个 Agent，把做到一半的活接上
 
