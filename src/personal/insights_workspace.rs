@@ -155,17 +155,33 @@ impl Workspace {
             Value::String(safe.into_owned())
         } else {
             let value: Value = serde_json::from_str(&safe).context("Write this section as one JSON object")?;
-            let object = value.as_object().context("Write this section as one JSON object")?;
+            let Value::Object(mut object) = value else { anyhow::bail!("Write this section as one JSON object") };
             match section {
                 "portrait" => {
                     for field in ["persona_title", "one_liner", "share_summary", "synthesis_summary"] {
                         ensure!(object.get(field).and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty()), "Missing portrait field: {field}");
                     }
-                    privacy.validate_portrait(object, self.chinese)?;
+                    privacy.validate_portrait(&object, self.chinese)?;
                 }
                 "roundtable" => {
-                    let cards = object.get("cards").and_then(Value::as_array).context("Roundtable needs a cards array")?;
-                    privacy.validate_roundtable(cards, self.chinese)?;
+                    let cards = object.get_mut("cards").and_then(Value::as_array_mut)
+                        .context("Roundtable needs a cards array")?;
+                    if !cards.is_empty() {
+                        // Keep valid cards when an unrelated comment has to be omitted.
+                        let mut first_error = None;
+                        cards.retain(|card| {
+                            match privacy.validate_roundtable(std::slice::from_ref(card), self.chinese) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    first_error.get_or_insert(error);
+                                    false
+                                }
+                            }
+                        });
+                        if cards.is_empty() {
+                            return Err(first_error.expect("nonempty roundtable had no valid card"));
+                        }
+                    }
                 }
                 "guidelines" => ensure!(object.get("guidelines").is_some_and(Value::is_array), "Guidelines needs a guidelines array"),
                 _ => unreachable!(),
@@ -267,11 +283,21 @@ mod tests {
             "agent":"codex","angle":"partner","role_badge":"Teammate","evidence_session_id":"test",
             "card_comment":"Codex thinks you like checking facts.", "private_summary":"This user checks results."
         }]});
-        assert!(write(&mut workspace, "roundtable", third_person).unwrap_err().to_string().contains("first person"));
+        assert!(write(&mut workspace, "roundtable", third_person.clone()).unwrap_err().to_string().contains("first person"));
         let mut resumed = Workspace::open(path.clone(), "test", true);
         assert!(resumed.call(READ, &json!({"section":"portrait"}), &privacy).unwrap().contains("Calm builder"));
         assert!(Workspace::open(path.clone(), "another model", true).section_names().is_empty());
-        write(&mut resumed, "roundtable", json!({"cards":[]})).unwrap();
+        let mixed = json!({"cards":[third_person["cards"][0].clone(), {
+            "agent":"codex", "angle":"partner", "evidence_session_id":"session", "evidence_turn_index":2,
+            "card_comment":"I see how much you care about the next person who has to make sense of the work.",
+            "private_summary":"You asked me to leave a written handoff."
+        }]});
+        write(&mut resumed, "roundtable", mixed).unwrap();
+        let saved = resumed.call(READ, &json!({"section":"roundtable"}), &privacy).unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        let cards = saved["content"]["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["evidence_turn_index"], 2);
         write(&mut resumed, "guidelines", json!({"guidelines":[]})).unwrap();
         assert!(resumed.synthesis().unwrap().guidelines.is_empty());
         assert!(resumed.call(SAVE, &json!({"section":"../elsewhere","content":"anything"}), &privacy).is_err());

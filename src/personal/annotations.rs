@@ -602,7 +602,20 @@ async fn annotate_session(
         ensure!(keep_running.load(Ordering::Relaxed), "annotation stopped");
         let window = extraction_window(session, batch);
         jobs.0.lock().expect("annotation lock").status.batches += 1;
-        let count = process(model, &state.embedder, &state.store, &window, None).await?;
+        let count = match process(model, &state.embedder, &state.store, &window, None).await {
+            Err(error) if keep_running.load(Ordering::Relaxed)
+                && (annotation_error_code(&error) == "model_timeout"
+                    || error.to_string().rsplit_once(" status=").is_some_and(|(message, status)| {
+                        message.starts_with("LLM_HTTP_STATUS:") && status.starts_with('5')
+                    })
+                    || error.to_string().starts_with("LLM_INVALID_RESPONSE:")
+                    || error.downcast_ref::<serde_json::Error>().is_some()) =>
+            {
+                // The failed batch has no checkpoint yet. Allow one retry through the same budget and cache.
+                process(model, &state.embedder, &state.store, &window, None).await?
+            }
+            result => result?,
+        };
         {
             let mut job = jobs.0.lock().expect("annotation lock");
             job.status.memories += count;

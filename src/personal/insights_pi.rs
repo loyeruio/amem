@@ -163,6 +163,7 @@ impl Research {
         })).await?;
 
         let mut result = ResearchResult { text: String::new(), quotes: Vec::new(), tools_used: 0 };
+        let reading_limit = if workspace.is_some() { tool_limit.saturating_sub(4) } else { tool_limit };
         let mut attempted = 0;
         let mut remaining = RESPONSE_BUDGET;
         let mut failure = None;
@@ -179,10 +180,13 @@ impl Research {
                 on_progress(Activity::Usage);
             }
             if let Some(call) = event.tool {
-                attempted += 1;
-                if attempted > tool_limit {
-                    send(&mut stdin, &json!({"id": call.id, "error": "Research limit reached. Use the available evidence and return the result."})).await?;
-                    continue;
+                let saving = workspace.is_some() && call.name == workspace::SAVE;
+                if !saving {
+                    attempted += 1;
+                    if attempted > reading_limit {
+                        send(&mut stdin, &json!({"id": call.id, "error": "Research limit reached. Use the available evidence and finish the current assignment."})).await?;
+                        continue;
+                    }
                 }
                 if matches!(call.name.as_str(), workspace::READ | workspace::SAVE) {
                     let Some((workspace, target, privacy)) = workspace.as_mut() else {

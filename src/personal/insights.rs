@@ -1150,7 +1150,7 @@ async fn run_generation(
                     let code = last_error.to_string();
                     if !keep_running.load(Ordering::Relaxed)
                         || !(matches!(code.as_str(), "PI_MODEL_REQUEST" | "PI_MODEL_CONNECTION" | "PI_MODEL_GATEWAY_RESPONSE")
-                            || code.starts_with("PI_MODEL_HTTP_5"))
+                            || code.starts_with("PI_MODEL_HTTP_5") || code.starts_with("LLM_TIMEOUT: Pi model turn"))
                     {
                         break 'sections;
                     }

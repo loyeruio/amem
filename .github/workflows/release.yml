@@ -60,6 +60,9 @@ jobs:
         working-directory: harness/pi/ui
       - run: cargo +stable test --locked --target ${{ matrix.target }}
       - run: cargo +stable build --locked --release --target ${{ matrix.target }}
+      - name: Check Windows release memory
+        if: matrix.platform == 'windows_x86_64'
+        run: python scripts/check-memory.py target/${{ matrix.target }}/release/amem.exe
       - name: Package the binary and confirm it starts
         shell: bash
         run: |
