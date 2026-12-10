@@ -8,7 +8,7 @@ use ulid::Ulid;
 
 const MAX_SECTION_BYTES: usize = 20_000;
 const MAX_EVIDENCE_TURNS: usize = 160;
-const COPY_REVISION: u32 = 8;
+const COPY_REVISION: u32 = 9;
 const SECTIONS: &[&str] = &["notes", "portrait", "roundtable", "guidelines"];
 pub(super) const FINAL_SECTIONS: &[&str] = &["portrait", "roundtable", "guidelines"];
 
