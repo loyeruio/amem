@@ -1,4 +1,4 @@
-use crate::collector::adapters::{indexed_jsonl, parse_log_delta, transcript_text};
+use crate::collector::adapters::{indexed_jsonl, parse_log_delta, transcript_text, user_keyword_text};
 use crate::collector::project_logs;
 use crate::collector::extractor::{process, process_offline, Window};
 use crate::collector::queue::{read_entry, Queue, READY_LIMIT};
@@ -626,9 +626,17 @@ pub fn spawn_passive_collector(
                     });
                 let extract = !archive && queue_new_windows && (!personal
                     || personal_live_change(baseline, cursor, delta.reset, newly_created));
-                let chunks = if extract && personal {
-                    delta.chunks.iter().filter_map(|chunk| transcript_text(chunk)).collect()
-                } else if extract { delta.chunks } else { Vec::new() };
+                let chunks = if extract {
+                    let user_turns: HashSet<_> = delta.turns.iter().filter(|turn| turn.role == "user")
+                        .filter_map(|turn| user_keyword_text(&turn.text)).collect();
+                    delta.chunks.into_iter().filter_map(|text| {
+                        let cleaned = transcript_text(&text);
+                        let user = cleaned.as_ref().is_some_and(|text| user_turns.contains(text));
+                        if personal || user { cleaned.map(|text| (text, user)) } else { Some((text, false)) }
+                    }).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 if !chunks.is_empty() {
                     let needs_seal = waiting.get(&path_str).is_some_and(|(_, window)| {
                         delta.reset

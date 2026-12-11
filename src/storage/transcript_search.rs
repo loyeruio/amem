@@ -1,5 +1,5 @@
 use crate::collector::adapters::TranscriptTurn;
-use crate::config::workspace_hash;
+use crate::config::{now_ts, workspace_hash};
 use crate::protocol::types::SessionSummary;
 use anyhow::Result;
 use rusqlite::{params, TransactionBehavior};
@@ -13,6 +13,57 @@ pub(super) fn search_phrase(text: &str) -> Option<String> {
 }
 
 impl SqliteStore {
+    /// Existing cues can be checked against native user turns without rewriting the library.
+    pub(crate) fn keyword_source_sessions(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(
+            "WITH recent AS (
+                SELECT s.session_id, s.last_active_at FROM sessions s
+                WHERE EXISTS (SELECT 1 FROM memories m WHERE m.source_session_id=s.session_id
+                    AND m.status='active' AND (m.valid_to IS NULL OR m.valid_to>?1))
+                  AND (
+                    EXISTS (SELECT 1 FROM ingest_cursors i WHERE i.session_id=s.session_id AND i.parse_ok_count>0)
+                    OR EXISTS (SELECT 1 FROM opencode_sources o WHERE o.session_id=s.session_id AND o.active=1)
+                    OR EXISTS (SELECT 1 FROM external_session_sources e WHERE e.session_id=s.session_id AND e.active=1)
+                    OR EXISTS (SELECT 1 FROM claude_history_sources c WHERE c.session_id=s.session_id)
+                  )
+                ORDER BY s.last_active_at DESC, s.session_id LIMIT ?2
+            )
+            SELECT recent.session_id, c.id, c.term FROM recent
+            JOIN memories m ON m.source_session_id=recent.session_id
+            JOIN synapses edge ON edge.dst_type='memory' AND edge.dst_id=m.id
+                AND edge.src_type='cue' AND edge.edge_type='contains'
+            JOIN cues c ON c.id=edge.src_id
+            WHERE m.status='active' AND (m.valid_to IS NULL OR m.valid_to>?1)
+            GROUP BY recent.session_id, c.id
+            ORDER BY recent.last_active_at DESC, recent.session_id, c.degree DESC, c.id
+            LIMIT 6000",
+        )?;
+        let rows = stmt.query_map(params![now_ts(), limit], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A small sample per Agent, preferring conversations with indexed dialogue.
+    pub(crate) fn source_report_samples(&self) -> Result<Vec<(String, String, usize, bool)>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "WITH candidates AS (
+                SELECT s.session_id, s.agent_product, s.last_active_at,
+                    EXISTS(SELECT 1 FROM transcript_search_rows r WHERE r.session_id=s.session_id) AS dialogue
+                FROM sessions s WHERE {}
+            ), ranked AS (
+                SELECT *, COUNT(*) OVER (PARTITION BY agent_product) AS total,
+                    ROW_NUMBER() OVER (PARTITION BY agent_product ORDER BY dialogue DESC, last_active_at DESC, session_id) AS rank
+                FROM candidates
+            ) SELECT agent_product, session_id, total, dialogue FROM ranked WHERE rank<=8 ORDER BY agent_product, rank",
+            super::chain::HAS_NATIVE_SESSION
+        ))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn register_partial_transcript(&self, id: &str, workspace: Option<&str>, title: &str,
         source: &str, times: Option<(i64, i64)>) -> Result<bool> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");

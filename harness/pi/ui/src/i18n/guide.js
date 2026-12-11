@@ -19,9 +19,19 @@ export const guides = {
         id: "sessions", title: "查找会话和原文",
         steps: [
           "在会话页按标题或项目搜索。在左栏底部的 Harness 表盘切换来源。",
-          "打开会话后可逐轮阅读。找不到会话时，在「个人设置 → Harness 目录」核对日志位置。原始日志缺失或工具只保留摘要时，可查看现有索引或摘要。",
+          "打开会话后可逐轮阅读。找不到会话时，在「个人设置 → Agent 来源」核对日志位置。原始日志缺失或工具只保留摘要时，可查看现有索引或摘要。",
         ],
         action: ["sources", "检查采集目录"],
+      },
+      {
+        id: "coverage", title: "我的 Agent 能读到哪些记录？",
+        entries: [
+          ["可读本地对话", "Codex、Claude Code、DeepSeek Harness、Cursor、Grok Build、Gemini CLI、Antigravity、Kiro、OpenCode、GitHub Copilot、Cline、WorkBuddy、CodeBuddy 和 Qoder 都可读取支持格式的本地对话。"],
+          ["更多本地来源", "也支持 Qwen Code、千问办公、Kimi Code、Kimi Work、iFlow、CoStrict、QClaw、OpenClaw、Hermes、ZCode、MiMo Code 和 MiniMax Code。"],
+          ["只能读到一部分", "TRAE 只提供本地摘要；Claude Code 只剩历史输入文件时，只能读到你的发言。Pi Agent 和 Roo Code 已配置采集路径，可读范围取决于写出的记录格式。"],
+          ["我的工具不在名单里", "豆包办公、通义灵码等暂未接入本地日志。能调用 MCP 的 Agent 即使没有本地会话，也可经你确认写署名短评、保存普通记忆。有可核验的原文才能写逐轮批注，写会话 Wiki 需要已有会话。"],
+        ],
+        action: ["sources", "查看我这台电脑的结果"],
       },
       {
         id: "notes", title: "写批注，整理 Wiki",
@@ -99,9 +109,19 @@ export const guides = {
         id: "sessions", title: "Find conversations and messages",
         steps: [
           "Search by conversation title or project in Conversations. Use the dial at the bottom of the sidebar to switch Harnesses.",
-          "Open a conversation to read its messages. If a conversation is missing, check its log path in Personal settings → Harness directories. If the source log is missing or the tool stores only summaries, Amem can show the available index or summary.",
+          "Open a conversation to read its messages. If a conversation is missing, check its log path in Personal settings → Agent sources. If the source log is missing or the tool stores only summaries, Amem can show the available index or summary.",
         ],
-        action: ["sources", "Check Harness directories"],
+        action: ["sources", "Check local Agent sources"],
+      },
+      {
+        id: "coverage", title: "Which Agent conversations can I read?",
+        entries: [
+          ["Local dialogue", "Codex, Claude Code, DeepSeek Harness, Cursor, Grok Build, Gemini CLI, Antigravity, Kiro, OpenCode, GitHub Copilot, Cline, WorkBuddy, CodeBuddy and Qoder support local dialogue in recognized formats."],
+          ["More local sources", "Qwen Code, Qwen Work, Kimi Code, Kimi Work, iFlow, CoStrict, QClaw, OpenClaw, Hermes, ZCode, MiMo Code and MiniMax Code also have local readers."],
+          ["Partial records", "TRAE provides local summaries. If only Claude Code’s input history survives, you can read your own messages. Pi Agent and Roo Code have collector paths; readable turns depend on the log format."],
+          ["My client isn’t listed", "Doubao Office and Lingma are among the clients without a local reader. An MCP client can sign an impression or save a memory with your approval, even without a local session. A turn note needs verifiable dialogue, and a session Wiki needs an indexed session."],
+        ],
+        action: ["sources", "Check this computer"],
       },
       {
         id: "notes", title: "Take notes and organize Wiki pages",

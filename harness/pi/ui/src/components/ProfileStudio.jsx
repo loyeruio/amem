@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ShareNetworkIcon } from "@phosphor-icons/react/dist/csr/ShareNetwork";
 import { TrashIcon } from "@phosphor-icons/react/dist/csr/Trash";
 import { daemonRequest, streamDaemonEvents } from "../api.js";
@@ -151,10 +151,29 @@ function ArchetypeComparison({ reviews, t }) {
   </div>;
 }
 
-function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen, onEvidenceChange, onOpenSource, t, language }) {
+function useImpressionCopyMotion(text) {
+  const copy = useRef(null);
+  const previousText = useRef(text);
+  useLayoutEffect(() => {
+    const changed = previousText.current !== text;
+    previousText.current = text;
+    if (!changed || !copy.current || !window.matchMedia("(prefers-reduced-motion: no-preference)").matches) return;
+    const animation = copy.current.animate([
+      { opacity: 0.24, translate: "0 6px" },
+      { opacity: 1, translate: "0 0" },
+    ], { duration: 460, easing: "cubic-bezier(.22, .74, .28, 1)", id: "impression-copy-refresh" });
+    return () => animation.cancel();
+  }, [text]);
+  return copy;
+}
+
+function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen, onEvidenceChange, onOpenSource, generation, t, language }) {
   const archetype = impression.mbti_archetype;
   const summary = cleanText(impression.summary);
   const headline = cleanText(impression.headline);
+  const amemDraft = submission ? cleanText(impression.card_comment) : "";
+  const publicCopy = useImpressionCopyMotion(quote || headline || summary);
+  const draftCopy = useImpressionCopyMotion(amemDraft);
   const normalizedSummary = normalizeText(summary);
   const tags = (impression.traits || []).slice(0, 4);
   const topics = impression.topics || [];
@@ -167,6 +186,7 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
   const format = new Intl.NumberFormat(language);
   const brand = harnessBrand(agent.agent);
   return (
+    <div className="persona-ai-shell" data-can-regenerate={!!generation || undefined}>
     <details className="persona-card persona-ai-card" open={evidenceOpen}
       style={{ "--deck-brand": brand.ink, "--deck-brand-dark": brand.darkInk }}>
       <summary onClick={(event) => {
@@ -186,26 +206,27 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
           {submission ? <span className="persona-role-badge">{t("Submitted via MCP")}</span>
             : impression.role_badge && <span className="persona-role-badge">{impression.role_badge}</span>}
           {!submission && quote && <span>{t("Amem draft")}</span>}
-          <span>{t("{0} sessions", [format.format(agent.session_count || 0)])}</span>
-          <span>{t("{0} memories", [format.format(agent.memory_count || 0)])}</span>
+          {agent.session_count != null && <span>{t("{0} sessions", [format.format(agent.session_count)])}</span>}
+          {agent.memory_count != null && <span>{t("{0} memories", [format.format(agent.memory_count)])}</span>}
         </span>
-        {quote ? <span className="persona-ai-quote">
+        {quote ? <span ref={publicCopy} className="persona-ai-quote" aria-live="polite">
           <span aria-hidden="true" className="persona-quotation">“</span><span>{quote}</span>
-        </span> : <span className="persona-ai-private-label">{t("Read this AI’s observations")}</span>}
+        </span> : headline ? <span ref={publicCopy} className="persona-ai-quote" aria-live="polite">{headline}</span>
+          : <span ref={publicCopy} className="persona-ai-private-label" aria-live="polite">{summary || t("Read this AI’s observations")}</span>}
       </summary>
       <div className="persona-ai-details">
-        {submission && <ProfileSourceLink title={t("Open the conversation behind this impression")}
+        {submission && !submission.session_id && <p>{t("This Agent sent its impression directly without attaching a conversation.")}</p>}
+        {submission?.session_id && <ProfileSourceLink title={t("Open the conversation behind this impression")}
           onClick={() => onOpenSource?.({ sessionId: submission.session_id, turnIndex: submission.turn_index })} />}
-        {submission && cleanText(impression.card_comment) && <div className="persona-generated-observation">
+        {amemDraft && <div className="persona-generated-observation">
           <h3>{t("Amem draft")}</h3>
-          <p>{cleanText(impression.card_comment)}</p>
+          <p ref={draftCopy} aria-live="polite">{amemDraft}</p>
         </div>}
-        {!quote && headline && headline !== summary && <p className="persona-private-heading">{headline}</p>}
         {archetype && <div>
           <ArchetypeMark archetype={archetype} />
           <p className="persona-archetype-reason">{archetype.reason}</p>
         </div>}
-        {normalizedSummary && ![quote, archetype?.reason].some((text) => normalizeText(text) === normalizedSummary) &&
+        {normalizedSummary && (quote || headline) && ![quote, archetype?.reason].some((text) => normalizeText(text) === normalizedSummary) &&
           <p className="agent-summary">{summary}</p>}
         {tags.length > 0 && <div className="profile-tag-row">
           {tags.map((tag) => <span className="profile-tag" key={tag}>{tag}</span>)}
@@ -235,6 +256,8 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
         </ul>}
       </div>
     </details>
+    {generation}
+    </div>
   );
 }
 
@@ -268,6 +291,28 @@ function profileReviews(agents, impressions, submissions) {
   return { reviews, remaining };
 }
 
+function researchActivityText(item, t) {
+  if (item.kind === "model") return t("Pi is reviewing the available evidence");
+  if (item.kind === "checkpoint") return t("Research draft saved");
+  if (item.kind === "unavailable") return t("Source unavailable");
+  const labels = RESEARCH_TOOLS[item.tool] || ["Reading Amem", "Read Amem"];
+  const label = t(labels[item.kind === "reading" ? 0 : 1]);
+  return item.query ? `${label} · ${item.query}` : label;
+}
+
+function ResearchRing({ percent = 0, running, done, spin }) {
+  return <span className="profile-research-ring" data-running={running || undefined}
+    data-spinning={spin || undefined} aria-hidden="true">
+    <svg viewBox="0 0 24 24">
+      <circle className="profile-research-track" cx="12" cy="12" r="9" />
+      {(percent > 0 || spin) && <circle className="profile-research-arc" cx="12" cy="12" r="9" pathLength="100"
+        strokeDasharray={spin ? "30 100" : percent + " 100"} />}
+    </svg>
+    {done && <Check size={11} />}
+    {running && percent === 0 && !spin && <span />}
+  </span>;
+}
+
 function ResearchProgress({ progress, message, onStop, t }) {
   const disclosure = useRef(null);
   useEffect(() => {
@@ -280,14 +325,6 @@ function ResearchProgress({ progress, message, onStop, t }) {
   }, []);
   const actions = progress.activity || [];
   const current = actions.findLast(item => item.stage === progress.stage);
-  const describe = (item) => {
-    if (item.kind === "model") return t("Pi is reviewing the available evidence");
-    if (item.kind === "checkpoint") return t("Research draft saved");
-    const labels = RESEARCH_TOOLS[item.tool] || ["Reading Amem", "Read Amem"];
-    if (item.kind === "unavailable") return t("Source unavailable");
-    const label = t(labels[item.kind === "reading" ? 0 : 1]);
-    return item.query ? `${label} · ${item.query}` : label;
-  };
   const stage = progress.stage?.startsWith("agent:")
     ? t("Analyzing {0}…", [agentLabel(progress.stage.slice(6))])
     : progress.stage === "synthesis"
@@ -309,15 +346,7 @@ function ResearchProgress({ progress, message, onStop, t }) {
       disclosure.current.querySelector("summary")?.focus();
     }}>
     <summary title={t("Research details")}>
-      <span className="profile-research-ring" data-running={progress.running || undefined} aria-hidden="true">
-        <svg viewBox="0 0 24 24">
-          <circle className="profile-research-track" cx="12" cy="12" r="9" />
-          {percent > 0 && <circle className="profile-research-arc" cx="12" cy="12" r="9" pathLength="100"
-            strokeDasharray={percent + " 100"} />}
-        </svg>
-        {done && <Check size={11} />}
-        {progress.running && percent === 0 && <span />}
-      </span>
+      <ResearchRing percent={percent} running={progress.running} done={done} />
       <span className="profile-research-label" role="status">{status}</span>
     </summary>
     <div className="profile-research-popover" aria-label={t("Research details")}>
@@ -325,12 +354,12 @@ function ResearchProgress({ progress, message, onStop, t }) {
         <strong>{t("Research details")}</strong>
         {progress.total > 0 && <span>{progress.completed} / {progress.total}</span>}
       </div>
-      {progress.running && current && <p className="profile-research-current">{describe(current)}</p>}
+      {progress.running && current && <p className="profile-research-current">{researchActivityText(current, t)}</p>}
       {message && <p className="profile-research-current">{message}</p>}
       {recent.length > 0 && <ol className="profile-recent-actions" aria-label={t("Recent research steps")}>
         {recent.map(item => <li key={item.id}>
           {item.stage.startsWith("agent:") && <strong>{agentLabel(item.stage.slice(6))}</strong>}
-          <span>{describe(item)}</span>
+          <span>{researchActivityText(item, t)}</span>
         </li>)}
       </ol>}
       <ModelUsage usage={progress.usage} />
@@ -338,6 +367,59 @@ function ResearchProgress({ progress, message, onStop, t }) {
         disabled={progress.stopping} onClick={onStop}>{t("Stop")}</button>}
     </div>
   </details>;
+}
+
+function AgentGenerationControl({ agent, signed, progress, blocked, onReview, onStop, t }) {
+  const [dismissed, setDismissed] = useState(false);
+  const label = agentLabel(agent);
+  const running = progress?.running;
+  const outcome = progress?.outcome;
+  const status = running
+    ? (progress.stopping ? t("Stopping research…") : t("Regenerating {0}’s impression…", [label]))
+    : outcome === "completed" ? t("{0}’s impression updated", [label])
+    : outcome === "budget_paused" ? t("The next request was estimated to exceed the remaining budget. The previous card is still available.")
+    : outcome === "stopped" ? t("Research stopped")
+    : outcome === "failed" ? t("Could not regenerate this impression.") : "";
+  const cause = progress?.error;
+  const error = cause === "PI_NO_SOURCES" ? "Pi couldn't verify any source conversations."
+    : cause === "PROFILE_CARD_INVALID" ? "The model didn’t return a usable impression."
+    : cause === "PI_RUNTIME_UNAVAILABLE" ? "Pi needs a working Node.js runtime."
+    : cause === "PI_MODEL_AUTH" ? "The model rejected the configured API key."
+    : cause?.startsWith("LLM_TIMEOUT:") ? "The model took too long. Try generating again."
+    : "";
+  const action = t(signed ? "Regenerate Amem’s draft for {0}" : "Regenerate {0}’s impression", [label]);
+  const current = progress?.activity?.at(-1);
+  return <div className="persona-ai-generation" data-dismissed={dismissed || undefined}
+    onPointerEnter={() => setDismissed(false)}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setDismissed(false); }}
+    onKeyDown={event => {
+      if (event.key !== "Escape" || !status || dismissed) return;
+      event.stopPropagation();
+      event.currentTarget.querySelector("button")?.focus();
+      setDismissed(true);
+    }}>
+    <button type="button" className="persona-icon-button persona-ai-regenerate"
+      aria-label={running ? status : action} aria-haspopup={running ? undefined : "dialog"}
+      aria-disabled={!running && !!blocked || undefined}
+      title={!running ? blocked || (status ? undefined : action) : undefined}
+      onClick={event => {
+        setDismissed(false);
+        if (running) event.currentTarget.focus();
+        else if (!blocked) onReview(event, agent);
+      }}>
+      {running ? <ResearchRing running spin /> : <Sparkles size={17} aria-hidden="true" />}
+    </button>
+    {status && <div className="profile-research-popover persona-ai-generation-popover" role="group" aria-label={t("Research details")}>
+      <strong role="status">{status}</strong>
+      {running && (progress.stage === "card-writing" || current) &&
+        <p className="profile-research-current">{progress.stage === "card-writing"
+          ? t("Writing from verified excerpts") : researchActivityText(current, t)}</p>}
+      {error && <p className="profile-research-current">{t(error)}</p>}
+      <ModelUsage usage={progress.usage} />
+      {running && <button type="button" className="secondary-button profile-research-stop" disabled={progress.stopping}
+        onClick={onStop}><Square size={13} aria-hidden="true" />{t("Stop")}</button>}
+    </div>}
+  </div>;
 }
 
 function categoryLabel(category, t) {
@@ -520,7 +602,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     const connect = () => streamDaemonEvents({
       signal: controller.signal,
       onEvent: ({ kind, data: event }) => {
-        if (kind !== "personal_insights_updated" || !event?.agent_comment || refresh) return;
+        if (kind !== "personal_insights_updated" || !(event?.agent_comment || event?.agent_impression) || refresh) return;
         refresh = setTimeout(() => {
           refresh = undefined;
           loadInsights(controller.signal);
@@ -538,18 +620,20 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     };
   }, [active, loadInsights]);
 
-  const [reviewGeneration, setReviewGeneration] = useState(false);
+  const [reviewGeneration, setReviewGeneration] = useState(null);
   const [reuseEvidence, setReuseEvidence] = useState(true);
   const [startingGeneration, setStartingGeneration] = useState(false);
   const [generationStartError, setGenerationStartError] = useState("");
   const estimateTrigger = useRef(null);
   const running = Boolean(data?.progress?.running);
-  const generationOutcome = data?.progress?.outcome;
-  const hasResearchStatus = running || generationOutcome || data?.progress?.draft_available;
+  const cardProgress = data?.progress?.agent ? data.progress : null;
+  const portraitProgress = cardProgress ? null : data?.progress;
+  const generationOutcome = portraitProgress?.outcome;
+  const hasResearchStatus = portraitProgress?.running || generationOutcome || portraitProgress?.draft_available;
   const generateLabel = data?.progress?.draft_available ? "Continue research"
     : data?.insights?.generated_at ? "Refresh impressions" : "Generate AI impressions";
-  const generationCode = data?.progress?.error;
-  const generationTimedOut = data?.progress?.error?.startsWith("LLM_TIMEOUT:");
+  const generationCode = portraitProgress?.error;
+  const generationTimedOut = generationCode?.startsWith("LLM_TIMEOUT:");
   const generationFailure = generationTimedOut ? "The model took too long. Try generating again."
     : generationCode === "PI_RUNTIME_UNAVAILABLE" ? "Pi needs a working Node.js runtime."
     : generationCode === "PI_MODEL_AUTH" ? "The model rejected the configured API key."
@@ -693,6 +777,14 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
 
   const hasVerifiedEvidence = Boolean((insights.agent_impressions || []).some((item) => item.evidence_sessions?.length));
   const useExistingEvidence = hasVerifiedEvidence && reuseEvidence;
+  const generationOptions = reviewGeneration?.agent
+    ? { language, agent: reviewGeneration.agent }
+    : { language, reuse_evidence: useExistingEvidence };
+  const openGenerationReview = (event, agent) => {
+    estimateTrigger.current = event.currentTarget;
+    setGenerationStartError("");
+    setReviewGeneration({ agent });
+  };
 
   const startGenerate = async (budget) => {
     setStartingGeneration(true);
@@ -702,9 +794,9 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     try {
       await daemonRequest("/v1/personal/insights/generate", {
         method: "POST",
-        body: { confirm: true, language, reuse_evidence: useExistingEvidence, max_input_tokens_budget: budget },
+        body: { ...generationOptions, confirm: true, max_input_tokens_budget: budget },
       });
-      setReviewGeneration(false);
+      setReviewGeneration(null);
       await loadInsights();
     } catch (cause) {
       setGenerationStartError(cause.message || t("Could not start generation."));
@@ -838,8 +930,9 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
 
   const activeCount = (insights.guidelines || []).filter((g) => g.enabled).length;
   const number = new Intl.NumberFormat(language);
+  const contributingAgents = [...new Set([...corpus.agents.map(({ agent }) => agent), ...Object.keys(insights.agent_comments || {})])];
   const metrics = [
-    { value: number.format(corpus.agents.length), label: t("AI teammates") },
+    { value: number.format(contributingAgents.length), label: t("AI teammates") },
     { value: number.format(corpus.total_sessions), label: t("Conversations together") },
     { value: number.format(corpus.total_memories), label: t("Shared memories") },
   ];
@@ -849,12 +942,14 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
       .format(new Date(insights.generated_at * 1000))
     : "";
 
-  const researchStatus = hasResearchStatus ? data.progress : updated ? { outcome: "completed" } : null;
+  const researchStatus = hasResearchStatus ? portraitProgress : updated ? { outcome: "completed" } : null;
+  const blockedGeneration = running || startingGeneration ? t("An impression task is already running.")
+    : !data?.model_ready ? t("Configure a language model to regenerate impressions.") : "";
 
   const exportData = shareOpen ? {
     generated: updated,
     reviews: exportReviews(reviews, corpus),
-    agents: corpus.agents.map(({ agent }) => agent),
+    agents: contributingAgents,
     ruleCount: activeCount,
     rules: publicRules(insights.guidelines || [], corpus),
   } : null;
@@ -870,7 +965,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
               {copiedMd ? t("Copied") : t("Copy AGENTS.md")}
             </button>}
             <button ref={shareTrigger} type="button" className="secondary-button persona-share-launch"
-              disabled={loading || (!corpus.agents.length && !displayedSummary && !activeCount)}
+              disabled={loading || (!contributingAgents.length && !displayedSummary && !activeCount)}
               onClick={() => setShareOpen(true)}>
               <ShareNetworkIcon size={17} aria-hidden="true" />{t("Share")}
             </button>
@@ -904,14 +999,14 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                     {researchStatus && <ResearchProgress progress={researchStatus}
                       message={generationMessage || (!hasResearchStatus && updated ? t("Updated {0}", [updated]) : "")}
                       onStop={stopGenerate} t={t} />}
-                    {running ? <button type="button" className="persona-icon-button"
+                    {portraitProgress?.running ? <button type="button" className="persona-icon-button"
                       aria-label={t("Stop")} title={t("Stop")} onClick={stopGenerate}><Square size={16} /></button> :
-                      <button ref={estimateTrigger} type="button" className="persona-icon-button persona-generate"
-                        disabled={startingGeneration || !data?.model_ready || (!corpus.agents.length && !corpus.confirmed_preferences.length)}
+                      <button type="button" className="persona-icon-button persona-generate"
+                        disabled={!!blockedGeneration || (!corpus.agents.length && !corpus.confirmed_preferences.length)}
                         aria-haspopup="dialog"
                         aria-label={t(generateLabel)}
                         title={t(generateLabel)}
-                        onClick={() => { setGenerationStartError(""); setReviewGeneration(true); }}>
+                        onClick={event => openGenerationReview(event)}>
                         <Sparkles size={16} />
                         {(!insights.generated_at || data?.progress?.draft_available) && <span>{t(generateLabel)}</span>}
                       </button>}
@@ -946,9 +1041,9 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                       <dt>{label}</dt><dd>{value}</dd>
                     </div>)}
                   </dl>
-                  {corpus.agents.length > 0 && <div className="persona-signers" role="group" aria-label={t("Connected AIs")}>
+                  {contributingAgents.length > 0 && <div className="persona-signers" role="group" aria-label={t("Connected AIs")}>
                     <span>{t("Across your AI tools")}</span>
-                    <div>{corpus.agents.map((agent) => <HarnessIcon key={agent.agent} agent={agent.agent} named size={26} />)}</div>
+                    <div>{contributingAgents.map(agent => <HarnessIcon key={agent} agent={agent} named size={26} />)}</div>
                   </div>}
                 </footer>
 
@@ -969,11 +1064,11 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
               </section>
 
               {data && !data.model_ready && <aside className="persona-model-note">
-                <span>{t("A language model is needed to generate new impressions.")}</span>
+                <span>{t("Connect a model for a cross-AI portrait, or ask your own Agent to sign an impression via MCP.")}</span>
                 <button type="button" className="text-button" onClick={() => onOpenSettings?.("models")}>{t("Configure model")}</button>
                 <button type="button" className="text-button" onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(t("Use Amem MCP to read my existing profile and search past conversations. Review any suggested changes with me before updating the profile or guidelines."));
+                    await navigator.clipboard.writeText(t("Based on our work together, write me a first-person impression. Show it to me, then save it with memory_submit_impression after I approve. You can omit the session ID."));
                     setNotice(t("Copied"));
                   } catch { setError(t("Could not copy")); }
                 }}>{t("Copy prompt for my agent")}</button>
@@ -986,11 +1081,14 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                 </header>
                 <ArchetypeComparison reviews={reviews} t={t} />
                 {reviews.length > 0 ? (
-                  <ProfileCardDeck label={t("Impressions across AIs")} wheel>
+                  <ProfileCardDeck label={t("Impressions across AIs")} wheel equalHeight>
                     {reviews.map(({ agent, impression, quote, submission }) => (
                       <AgentImpressionRow key={agent.agent} agent={agent} impression={impression} quote={quote}
                         submission={submission}
                         evidenceOpen={evidenceOpen} onEvidenceChange={setEvidenceOpen} onOpenSource={onOpenSource}
+                        generation={agent.session_count > 0 && <AgentGenerationControl agent={agent.agent} signed={!!submission}
+                          progress={cardProgress?.agent === agent.agent ? cardProgress : null}
+                          blocked={blockedGeneration} onReview={openGenerationReview} onStop={stopGenerate} t={t} />}
                         t={t} language={language} />
                     ))}
                   </ProfileCardDeck>
@@ -998,7 +1096,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                   <div className="persona-card profile-empty-card">
                     <p>{corpus.agents.length ? t("No AI impressions yet") : t("No AI sessions indexed yet. Configure your Harness directories in Personal settings.")}</p>
                     {!corpus.agents.length && <button type="button" className="secondary-button"
-                      onClick={() => onOpenSettings?.("sources")}>{t("Harness directories")}</button>}
+                      onClick={() => onOpenSettings?.("sources")}>{t("Agent sources")}</button>}
                   </div>
                 )}
 
@@ -1093,9 +1191,14 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
         )}
       </div>
       {active && reviewGeneration && !running && <ModelTaskReview endpoint="/v1/personal/insights/generate"
-        options={{ language, reuse_evidence: useExistingEvidence }} busy={startingGeneration} onStart={startGenerate} startError={generationStartError}
-        dialogTrigger={estimateTrigger} onCancel={() => setReviewGeneration(false)} startLabel={t(generateLabel)}>
-        {hasVerifiedEvidence && <label className="persona-reuse-toggle" style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", margin: "8px 0" }}>
+        options={generationOptions} busy={startingGeneration} onStart={startGenerate} startError={generationStartError}
+        dialogTrigger={estimateTrigger} onCancel={() => setReviewGeneration(null)}
+        title={reviewGeneration.agent ? t("Regenerate {0}’s impression", [agentLabel(reviewGeneration.agent)]) : undefined}
+        showSessions={!reviewGeneration.agent}
+        startLabel={t(reviewGeneration.agent ? "Regenerate card" : generateLabel)}>
+        {reviewGeneration.agent && insights.agent_comments?.[reviewGeneration.agent] &&
+          <p className="persona-estimate-notes">{t("Amem’s new draft appears under evidence. The Agent’s signed comment stays on the card.")}</p>}
+        {!reviewGeneration.agent && hasVerifiedEvidence && <label className="persona-reuse-toggle" style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", margin: "8px 0" }}>
           <input type="checkbox" checked={reuseEvidence} onChange={(event) => setReuseEvidence(event.target.checked)} disabled={startingGeneration} />
           <span>{t("Reuse verified conversations to refresh comments and per-Agent MBTI")}</span>
         </label>}

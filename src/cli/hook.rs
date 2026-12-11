@@ -120,7 +120,7 @@ async fn handle_hook_event(cfg: &AppConfig, agent: &str, event: &Value) -> Resul
         {
             return Ok(json!({}));
         }
-        let payload = extract_turn_payload(event);
+        let (payload, user_text) = extract_turn_payload(event);
         if payload.trim().is_empty() {
             return Ok(json!({}));
         }
@@ -131,6 +131,7 @@ async fn handle_hook_event(cfg: &AppConfig, agent: &str, event: &Value) -> Resul
             workspace_path: cwd,
             mission: None,
             payload,
+            user_text,
         };
         let _ = tokio::time::timeout(Duration::from_secs(15), client.ingest_hook(&req)).await;
     }
@@ -189,7 +190,7 @@ fn format_hook_context(resp: &DuplexRecallResponse) -> String {
     out
 }
 
-fn extract_turn_payload(event: &Value) -> String {
+fn extract_turn_payload(event: &Value) -> (String, Option<String>) {
     let direct_assistant = event
         .get("last_assistant_message")
         .or_else(|| event.get("text"))
@@ -223,8 +224,9 @@ fn extract_turn_payload(event: &Value) -> String {
     }
 
     let mut parts = Vec::new();
-    if !user_text.is_empty() {
-        parts.push(format!("用户\n{}", truncate_chars(&user_text, MAX_PROMPT_CHARS)));
+    let user_text = (!user_text.is_empty()).then(|| truncate_chars(&user_text, MAX_PROMPT_CHARS));
+    if let Some(text) = &user_text {
+        parts.push(format!("用户\n{text}"));
     }
     if !assistant_text.is_empty() {
         parts.push(format!(
@@ -232,7 +234,7 @@ fn extract_turn_payload(event: &Value) -> String {
             truncate_chars(&assistant_text, MAX_ANSWER_CHARS)
         ));
     }
-    parts.join("\n\n")
+    (parts.join("\n\n"), user_text)
 }
 
 fn read_last_turn_from_transcript(path: &Path) -> (String, String) {

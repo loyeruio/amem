@@ -188,6 +188,7 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
     if let Some(runtime) = personal {
         let socket = listener.local_addr()?;
         let app = app
+            .route("/v1/personal/source-report", get(crate::personal::source_report::read))
             .route("/v1/memory/chain", get(crate::personal::overview))
             .route("/v1/memory/chain/:id", get(crate::personal::session))
             .route("/v1/sessions/:id/transcript", get(crate::personal::transcript))
@@ -450,9 +451,15 @@ async fn handle_graph_snapshot(
     if !matches!(query.scope.as_str(), "all" | "hippocampus" | "neocortex" | "wiki") {
         return Err((StatusCode::BAD_REQUEST, "invalid graph scope".to_string()));
     }
+    let user_keywords = match personal.as_ref() {
+        Some(runtime) if matches!(query.scope.as_str(), "all" | "hippocampus") => {
+            Some(runtime.keyword_origins.counts(&state).await)
+        }
+        _ => None,
+    };
     let mut snapshot = {
         let graph = state.graph.read().expect("graph read lock poisoned");
-        graph_snapshot(&graph, &query.scope, query.workspace.as_deref(), query.limit, query.focus.as_deref())
+        graph_snapshot(&graph, &query.scope, query.workspace.as_deref(), query.limit, query.focus.as_deref(), user_keywords.as_deref())
     };
     if personal.is_some() && snapshot.nodes.is_empty() && query.scope == "all" {
         let limit = if query.limit == 0 { 500 } else { query.limit.min(500) };
@@ -469,7 +476,7 @@ async fn handle_wiki_graph(
 ) -> std::result::Result<Json<GraphSnapshotResponse>, (StatusCode, String)> {
     let mut snapshot = {
         let graph = state.graph.read().expect("graph read lock poisoned");
-        graph_snapshot(&graph, "all", None, 500, None)
+        graph_snapshot(&graph, "all", None, 500, None, None)
     };
     snapshot.links = state.store.snapshot_links(&snapshot.nodes).map_err(internal_err)?;
     Ok(Json(wiki_graph(snapshot)))
@@ -996,7 +1003,10 @@ async fn handle_hook_ingest(
     let extractor = dedicated.as_ref().unwrap_or(&state.llm);
     if should_extract && extractor.can_extract_sessions() {
         let mut window = Window::new(req.session_id.clone(), req.agent_product.clone(), req.workspace_path.clone());
-        window.append(vec![payload.to_owned()]);
+        let user_text = req.user_text.as_deref().filter(|text| payload.contains(text))
+            .and_then(crate::collector::adapters::user_keyword_text);
+        window.append(std::iter::once((payload.to_owned(), false))
+            .chain(user_text.map(|text| (text, true))));
         match process(extractor, &state.embedder, &state.store, &window, None).await {
             Ok(count) => created = count,
             Err(error) => warn!(agent = %req.agent_product, %error, "hook extraction rejected"),

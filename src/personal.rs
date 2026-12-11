@@ -1,5 +1,6 @@
 use crate::collector::adapters;
 use crate::config::{self, ApiKey, AppConfig, CollectorSource};
+use crate::daemon::keyword_origins::KeywordOrigins;
 use crate::daemon::server::{self, AppState};
 use crate::daemon::transcript::{is_dialogue, load_visible, local_source};
 use crate::hub::edge;
@@ -30,6 +31,7 @@ mod cost;
 pub(crate) mod foil;
 pub(crate) mod insights;
 mod model_test;
+pub(crate) mod source_report;
 mod storage_usage;
 
 include!(concat!(env!("OUT_DIR"), "/ui.rs"));
@@ -44,6 +46,7 @@ pub(crate) struct Runtime {
     pub(crate) annotations: annotations::Jobs,
     pub(crate) insights: insights::Jobs,
     pub(crate) prompts: PromptSource,
+    pub(crate) keyword_origins: KeywordOrigins,
     pub(crate) personal_context: Arc<RwLock<PersonalContext>>,
     session_titles: Arc<Mutex<Option<(Instant, Arc<SessionTitles>)>>>,
     pending: Arc<Mutex<Option<Change>>>,
@@ -114,6 +117,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()
                 annotations: annotations::Jobs::default(),
                 insights: insights::Jobs::default(),
                 prompts: PromptSource::new(settings.prompts),
+                keyword_origins: KeywordOrigins::default(),
                 personal_context: Arc::new(RwLock::new(settings.personal_context)),
                 session_titles: Arc::new(Mutex::new(None)),
                 pending: Arc::new(Mutex::new(None)),
@@ -754,11 +758,11 @@ pub(crate) async fn transcript(
     tokio::task::spawn_blocking(move || {
         if adapter == "codex" && query.include_history && query.q.is_none() && query.memory_id.is_none() {
             let history = crate::daemon::codex_history::read(&id, &canonical, |rollout| {
-                let sources = state.store.codex_rollout_sessions(rollout).ok()?;
+                let sources = state.store.codex_rollout_sessions(rollout).unwrap_or_default();
                 sources.into_iter().find_map(|source_id| {
                     let (source_adapter, path) = local_source(&state, &source_id)?;
                     (source_adapter == "codex").then_some((source_id, path))
-                })
+                }).or_else(|| crate::daemon::codex_history::find_rollout(&state.cfg, rollout))
             }).map_err(|_| (StatusCode::NOT_FOUND, "The session log is unavailable"))?;
             return serde_json::to_value(history).map(Json).map_err(|_| failed());
         }

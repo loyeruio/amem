@@ -47,7 +47,7 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                         "Read the few turns that answer the question. Cite what you found, flag gaps, and check it against the current workspace. ",
                         "You can read local evidence and save your own approved notes or Wiki drafts without an Amem language model. Use session_save_annotation or session_save_wiki. ",
                         "Amem's model-backed organization processes selected history, may send that material to a hosted model and can incur charges. Preview the scope and usage, get explicit user approval, then check job status. ",
-                        "When the user asks what you personally noticed while working with them, you can save your own first-person impression via memory_submit_impression. Cite one of your actual sessions and get approval before saving.",
+                        "With the user's approval, save your own first-person impression via memory_submit_impression. Your current interaction is enough, even when your client has no readable local history. You may attach an actual indexed session from your own client.",
                     ),
                     "serverInfo": { "name": "amem", "version": env!("CARGO_PKG_VERSION") }
                 }
@@ -63,7 +63,7 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let result = if name == "memory_submit_impression" {
-                    submit_impression(&client, args, connected_harness).await
+                    submit_impression(&client, args, connected_harness.as_deref()).await
                 } else {
                     dispatch_tool(&client, name, args).await
                 };
@@ -96,20 +96,36 @@ pub async fn run_mcp_stdio(cfg: AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn client_harness(name: &str) -> Option<&'static str> {
+fn client_harness(name: &str) -> Option<String> {
+    let name = name.trim();
     let normalized: String = name.chars().filter(char::is_ascii_alphanumeric)
         .flat_map(char::to_lowercase).collect();
-    [
+    let known = [
         ("codex", "codex"), ("claudecode", "claude-code"), ("workbuddy", "workbuddy"),
         ("cursor", "cursor"), ("cline", "cline"), ("roo", "roo-code"),
         ("trae", "trae"), ("opencode", "opencode"), ("qoder", "qoder"),
         ("codebuddy", "codebuddy"), ("antigravity", "antigravity"), ("kiro", "kiro"),
-    ].into_iter().find_map(|(prefix, agent)| normalized.starts_with(prefix).then_some(agent))
+        ("openaicodex", "codex"), ("deepseekharness", "dsh"), ("geminicli", "gemini-cli"), ("githubcopilot", "copilot"),
+        ("googleantigravity", "antigravity"), ("qwencode", "qwen-code"), ("kimiwork", "kimi-work"),
+        ("kimicode", "kimi-code"), ("grokbuild", "grok-build"), ("openclaw", "openclaw"),
+        ("qclaw", "qclaw"), ("hermesagent", "hermes"), ("qwenwork", "qwen-work"),
+        ("piagent", "pi"), ("minimaxcode", "minimax-code"), ("mimocode", "mimo-code"),
+    ].into_iter().find_map(|(prefix, agent)| normalized.starts_with(prefix).then_some(agent));
+    if let Some(agent) = known { return Some(agent.to_owned()); }
+    if matches!(normalized.as_str(), "mcp" | "unknown" | "client" | "mcpclient" | "inspector"
+        | "modelcontextprotocolinspector" | "mcppythonclient" | "mcptypescriptclient") {
+        return None;
+    }
+    if name == "千问办公" { return Some("qwen-work".into()); }
+    (name.chars().count() <= 80 && name.chars().any(char::is_alphanumeric)
+        && name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.')))
+        .then(|| name.to_owned())
 }
 
 async fn submit_impression(client: &DaemonClient, args: Value, harness: Option<&str>) -> Result<String> {
+    let author = harness.map(str::to_owned).or_else(|| args["agent_name"].as_str().and_then(client_harness));
     let mut request: AgentCommentSubmission = serde_json::from_value(args)?;
-    request.client_harness = harness.map(str::to_owned);
+    request.client_harness = author;
     let saved = client.submit_agent_comment(&request).await?;
     Ok(saved.to_string())
 }
@@ -155,12 +171,13 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "memory_submit_impression",
-            "description": "Save your own short observation about the user, as the AI Harness that worked with them, to AI Impressions in Amem Personal. Use only when the user asks for or approves a personal impression from you. Speak in first person to the user and cite one of your own indexed conversations. Describe something you actually noticed, use everyday language, and leave out sensitive details. One current submission per Harness. This does not invoke Amem's language model.",
+            "description": "Sign a first-person impression in Amem Personal based on what you actually observed in your interaction with the user. Works with zero indexed sessions and no Amem language model. Show the user your words and save with their approval. Your MCP client name identifies the author. You may link one of your own indexed sessions if available. Leave out sensitive details. One current impression per Agent.",
             "annotations": { "readOnlyHint":false, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false },
-            "inputSchema": {"type":"object","required":["session_id","comment","confirm"],"additionalProperties":false,
+            "inputSchema": {"type":"object","required":["comment","confirm"],"additionalProperties":false,
                 "properties":{
-                    "session_id":{"type":"string","minLength":1,"description":"Exact ID of an indexed conversation from your own Harness, found via session_search or supplied by the user."},
-                    "turn_index":{"type":"integer","minimum":0,"description":"Optional original dialogue turn from session_read."},
+                    "agent_name":{"type":"string","minLength":1,"maxLength":80,"description":"Your Agent product name if the MCP connection only identifies a generic client or bridge."},
+                    "session_id":{"type":"string","minLength":1,"description":"Optional exact ID of your own indexed session. Omit if your client has no local logs. Never invent an ID."},
+                    "turn_index":{"type":"integer","minimum":0,"description":"Optional original dialogue turn from session_read, only when also providing session_id."},
                     "comment":{"type":"string","minLength":16,"maxLength":86,"description":"One complete line from me to you. Chinese 16–28 characters, English 22–86 characters, including punctuation."},
                     "confirm":{"type":"boolean","const":true,"description":"True only when the user has asked you to save your own impression or approved the text."}
                 }

@@ -13,6 +13,8 @@ import { drawShareArtwork, drawShareCard, loadShareCardImages, SHARE_HEIGHT, SHA
 import { foilFromSeed } from "./profileShareFoil.js";
 
 const FOIL_PATH = "/v1/personal/share-foil";
+const SHARE_SKIN_KEY = "amem-share-skin";
+const FOIL_SEED = /^[0-9a-f]{32}$/;
 
 function pngBlob(theme, mode, data, pose, finish) {
   return new Promise((resolve, reject) => {
@@ -22,7 +24,7 @@ function pngBlob(theme, mode, data, pose, finish) {
     const artwork = createCanvas();
     drawShareArtwork(artwork, theme, mode, data, finish);
     const canvas = createCanvas();
-    drawShareCard(canvas, theme, artwork, pose, finish);
+    drawShareCard(canvas, theme, artwork, pose, finish, mode === "impressions" ? data.review : null);
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
       else reject(new Error("PNG encoding failed"));
@@ -32,7 +34,14 @@ function pngBlob(theme, mode, data, pose, finish) {
 
 export default function ProfileShareCard({ data, initialMode, onClose, triggerRef }) {
   const { t, language } = useT();
-  const [selection, setSelection] = useState(null);
+  const [selection, setSelection] = useState(() => {
+    try {
+      const saved = localStorage.getItem(SHARE_SKIN_KEY);
+      return saved === "light" || saved === "dark" || FOIL_SEED.test(saved ?? "") ? saved : null;
+    } catch {
+      return null;
+    }
+  });
   const [supply, setSupply] = useState(null);
   const [drawError, setDrawError] = useState(false);
   const [drawing, setDrawing] = useState(false);
@@ -46,15 +55,16 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const skin = selection ?? supply?.cards.at(-1) ?? "light";
-  const seed = /^(?:[0-9a-f]{32})$/.test(skin) ? skin : null;
+  const seed = FOIL_SEED.test(skin) ? skin : null;
   const theme = seed ? "foil" : skin;
+  const finish = useMemo(() => foilFromSeed(seed), [seed]);
   const artwork = useMemo(() => {
     const card = (review) => {
       const key = review?.agent ?? (mode === "guidelines" ? "guidelines" : "empty");
-      return { key, finish: foilFromSeed(seed, key), data: { ...data, review, images, language, t } };
+      return { key, finish, data: { ...data, review, images, language, t } };
     };
     return mode === "impressions" && data.reviews.length ? data.reviews.map(card) : [card(null)];
-  }, [data, images, language, mode, seed, t]);
+  }, [data, images, language, mode, finish, t]);
   const active = artwork.find(({ key }) => key === reviewKey) ?? artwork[0];
   const pose = poses[active.key] ?? FRONT_POSE;
   const ready = Boolean(images && (mode === "guidelines" || active.data.review));
@@ -71,6 +81,7 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
         const saved = await daemonRequest(FOIL_PATH);
         if (active && revision === supplyRevision.current) {
           setSupply(saved);
+          if (saved.cards.length) setSelection((current) => current ?? saved.cards.at(-1));
           setDrawError(false);
         }
       } catch {
@@ -94,6 +105,11 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
       window.removeEventListener("focus", refreshSupply);
     };
   }, []);
+
+  useEffect(() => {
+    if (!selection) return;
+    try { localStorage.setItem(SHARE_SKIN_KEY, selection); } catch { /* Private browsing can disable storage. */ }
+  }, [selection]);
 
   useEffect(() => {
     let current = true;

@@ -268,7 +268,13 @@ fn checkpoint_path(session_id: &str, revision: Option<&str>) -> std::path::PathB
 
 fn extraction_window(session: &SessionSummary, batch: &[TranscriptTurn]) -> Window {
     let mut window = Window::new(session.session_id.clone(), session.agent_product.clone(), session.workspace_path.clone());
-    window.append(batch.iter().map(|turn| turn.text.clone()).collect());
+    window.append(batch.iter().filter_map(|turn| {
+        if turn.role == "user" {
+            adapters::user_keyword_text(&turn.text).map(|text| (text, true))
+        } else {
+            Some((turn.text.clone(), false))
+        }
+    }));
     window
 }
 

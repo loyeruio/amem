@@ -24,6 +24,8 @@ use ulid::Ulid;
 
 #[path = "insights_pi.rs"]
 mod pi;
+#[path = "insights_agent.rs"]
+mod agent_generation;
 #[path = "insights_copy.rs"]
 mod editorial;
 #[path = "insights_prompts.rs"]
@@ -46,6 +48,8 @@ struct Job {
 
 #[derive(Clone, Default, Serialize)]
 pub(crate) struct InsightsProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub running: bool,
     pub stopping: bool,
     pub draft_available: bool,
@@ -126,6 +130,8 @@ impl Default for PersonalInsightsStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AgentImpression {
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<i64>,
     pub headline: String,
     pub summary: String,
     #[serde(default)]
@@ -197,6 +203,7 @@ fn default_origin() -> String {
 
 #[derive(Deserialize)]
 struct GenerateRequest {
+    agent: Option<String>,
     #[serde(default)]
     confirm: bool,
     #[serde(default)]
@@ -275,6 +282,10 @@ pub(crate) fn load_insights_store() -> PersonalInsightsStore {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => PersonalInsightsStore::default(),
     }
+}
+
+pub(super) fn agent_comment_authors() -> impl Iterator<Item = String> {
+    load_insights_store().agent_comments.into_keys()
 }
 
 fn save_insights_store(store: &PersonalInsightsStore) -> anyhow::Result<()> {
@@ -386,6 +397,10 @@ async fn start_generate(
         ))?
         .with_prompts(PromptSource::new(state.llm.prompt_source().read()));
     let corpus = state.store.collect_profile_corpus().map_err(|_| unavailable())?;
+    let target = req.agent.as_ref().map(|name| {
+        corpus.agents.iter().find(|agent| &agent.agent == name && agent.session_count > 0)
+            .cloned().ok_or((StatusCode::NOT_FOUND, "This Agent has no indexed conversations."))
+    }).transpose()?;
     if corpus.agents.is_empty() && corpus.confirmed_preferences.is_empty() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -397,18 +412,26 @@ async fn start_generate(
         model.prompt_source().read().language == crate::prompts::PromptLanguage::Chinese,
         |language| language == "zh-CN",
     );
-    let reuse = req.reuse_evidence
-        || workspace::Workspace::uses_existing_evidence(zh, &model.configuration().model);
+    let reuse = target.is_none() && (req.reuse_evidence
+        || workspace::Workspace::uses_existing_evidence(zh, &model.configuration().model));
     let prior = reuse.then(|| load_insights_store().agent_impressions.into_iter()
         .filter(|impression| !impression.evidence_sessions.is_empty()
             && corpus.agents.iter().any(|agent| agent.agent == impression.agent))
         .collect::<Vec<_>>()).filter(|prior| !prior.is_empty());
-    let agent_count = if prior.is_some() { 0 } else {
+    let agent_count = if prior.is_some() || target.is_some() { 0 } else {
         corpus.agents.iter().filter(|agent| agent.session_count > 0 || agent.memory_count > 0).count()
     };
     let total_steps = agent_count + 1;
-    let budget = input_budget(req.max_input_tokens_budget, DEFAULT_PROFILE_BUDGET)?;
+    let budget = input_budget(req.max_input_tokens_budget, if target.is_some() {
+        agent_generation::DEFAULT_BUDGET
+    } else {
+        DEFAULT_PROFILE_BUDGET
+    })?;
     if req.dry_run {
+        if let Some(agent) = &target {
+            let preview = agent_generation::estimate(agent, budget).preview(&model, budget);
+            return Ok((StatusCode::OK, Json(serde_json::to_value(preview).map_err(|_| unavailable())?)));
+        }
         let minimum = if prior.is_some() { 6_000 } else { corpus.agents.iter().map(|agent| {
             4_000 + agent.sample_sessions.iter().take(4)
                 .map(|session| (session.mission.len() + session.rolling_digest.len()) as u64)
@@ -439,11 +462,12 @@ async fn start_generate(
             ));
         }
         job.status = InsightsProgress {
+            agent: target.as_ref().map(|agent| agent.agent.clone()),
             running: true,
             stopping: false,
             draft_available: workspace::Workspace::exists(zh),
             sections_saved: 0,
-            stage: "collecting".into(),
+            stage: target.as_ref().map_or_else(|| "collecting".into(), |agent| format!("agent:{}", agent.agent)),
             completed: 0,
             total: total_steps,
             outcome: None,
@@ -454,7 +478,15 @@ async fn start_generate(
         job.keep_running = Some(keep_running.clone());
     }
 
-    tokio::spawn(with_llm_budget(Some(budget), run_generation(state, model, research, corpus, jobs, keep_running, zh, prior)));
+    if let Some(agent) = target {
+        let research = research.for_agent(state.store.clone(), &agent.agent);
+        let privacy = editorial::SharePrivacy::new(&corpus);
+        tokio::spawn(with_llm_budget(Some(budget), agent_generation::run(
+            state, model, research, agent, privacy, jobs, keep_running, zh,
+        )));
+    } else {
+        tokio::spawn(with_llm_budget(Some(budget), run_generation(state, model, research, corpus, jobs, keep_running, zh, prior)));
+    }
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
@@ -803,6 +835,7 @@ fn build_agent_impression(
 
     AgentImpression {
         agent: agent.agent.clone(),
+        generated_at: None,
         headline: redact(raw.headline.trim()).chars().take(60).collect(),
         summary: redact(raw.summary.trim()).chars().take(360).collect(),
         role_badge: String::new(),
@@ -821,6 +854,30 @@ fn build_agent_impression(
     }
 }
 
+fn agent_research_input(agent: &AgentCorpus) -> Value {
+    let sessions: Vec<_> = agent.sample_sessions.iter().take(4).map(|session| json!({
+        "session_id": session.session_id,
+        "project": session.project,
+        "mission": session.mission,
+        "rolling_digest": session.rolling_digest,
+    })).collect();
+    json!({
+        "agent": agent.agent,
+        "session_count": agent.session_count,
+        "memory_count": agent.memory_count,
+        "top_projects": agent.top_projects,
+        "starting_sessions": sessions,
+    })
+}
+
+fn replace_impression(store: &mut PersonalInsightsStore, impression: AgentImpression) {
+    if let Some(existing) = store.agent_impressions.iter_mut().find(|item| item.agent == impression.agent) {
+        *existing = impression;
+    } else {
+        store.agent_impressions.push(impression);
+    }
+}
+
 async fn run_generation(
     state: AppState,
     model: LlmClient,
@@ -832,7 +889,8 @@ async fn run_generation(
     prior: Option<Vec<AgentImpression>>,
 ) {
     let reusing = prior.is_some();
-    let mut workspace = workspace::Workspace::load(zh, &model.configuration().model, reusing);
+    let card_instructions = editorial_prompts::card_instructions(&model.prompt_source(), zh);
+    let mut workspace = workspace::Workspace::load(zh, &model.configuration().model, reusing, &card_instructions);
     let mut impressions = prior.unwrap_or_else(|| workspace.impressions().to_vec());
     let resumed_agents = workspace.impressions().iter().map(|item| item.agent.clone()).collect::<HashSet<_>>();
     if !reusing {
@@ -859,19 +917,7 @@ async fn run_generation(
         }
         let sys_prompt = if zh { editorial_prompts::AGENT_ZH } else { editorial_prompts::AGENT_EN };
 
-        let sessions: Vec<_> = agent.sample_sessions.iter().take(4).map(|session| json!({
-            "session_id": session.session_id,
-            "project": session.project,
-            "mission": session.mission,
-            "rolling_digest": session.rolling_digest,
-        })).collect();
-        let payload = serde_json::json!({
-            "agent": agent.agent,
-            "session_count": agent.session_count,
-            "memory_count": agent.memory_count,
-            "top_projects": agent.top_projects,
-            "starting_sessions": sessions,
-        });
+        let payload = agent_research_input(agent);
 
         let system = format!("{sys_prompt}\n{archetype_instructions}");
         match research.run(&model, &system, &payload.to_string(), &keep_running, pi::TOOL_BUDGET, None, |activity| set_activity(&jobs, activity)).await {
@@ -1105,7 +1151,8 @@ async fn run_generation(
                         })).collect::<Vec<_>>();
                         payload = json!({"agent_impressions": candidates});
                         let brief = if zh { editorial_prompts::ROUNDTABLE_ZH } else { editorial_prompts::ROUNDTABLE_EN };
-                        format!("{brief}\n{instruction}")
+                        let prompt = editorial_prompts::card_prompt(brief, &card_instructions, zh);
+                        format!("{prompt}\n{instruction}")
                     }
                     "guidelines" => {
                         let brief = if zh {
@@ -1167,13 +1214,7 @@ async fn run_generation(
             Ok(parsed) => {
                 let mut current_store = load_insights_store();
                 for impression in &impressions {
-                    if let Some(existing) = current_store.agent_impressions.iter_mut()
-                        .find(|item| item.agent == impression.agent)
-                    {
-                        *existing = impression.clone();
-                    } else {
-                        current_store.agent_impressions.push(impression.clone());
-                    }
+                    replace_impression(&mut current_store, impression.clone());
                 }
                 let mut known_norms: HashSet<String> = current_store
                     .guidelines

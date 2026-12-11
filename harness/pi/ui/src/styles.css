@@ -523,7 +523,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .personal-settings-heading .icon-button:hover { background: var(--accent-pale); }
 .personal-settings-controls { display: flex; align-items: center; gap: 7px; }
 .personal-prompt-form .segmented-control { justify-self: start; max-width: 100%; }
-.personal-prompt-form .segmented-control button { padding-inline: 8px; }
+.personal-prompt-form .segmented-control button { padding: 4px 8px; white-space: normal; text-wrap: balance; }
 .personal-prompt-form .personal-prompt-label { gap: 7px; color: var(--muted); }
 .personal-context-field > span { font-weight: 620; color: var(--ink); }
 .personal-prompt-form textarea { display: block; width: 100%; min-height: 96px; resize: vertical; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--ink); background: var(--canvas); line-height: 1.55; }
@@ -555,6 +555,16 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .model-switch[aria-checked="true"] i::after { transform: translateX(13px); background: var(--on-accent); }
 .personal-source { display: grid; grid-template-columns: minmax(68px, .45fr) minmax(95px, 1fr) auto; align-items: center; gap: 6px; }
 .personal-settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.source-report-heading, .source-report-list li { display: flex; align-items: center; gap: 10px; }
+.source-report-heading { justify-content: space-between; }
+.source-report-heading h3 { margin: 0; font-size: 1.05rem; }
+.source-report p, .source-report-list small { color: var(--muted); font-size: .84rem; line-height: 1.5; }
+.source-report-list { margin: 8px 0; padding: 0; list-style: none; }
+.source-report-list li { flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.source-report-name { display: grid; flex: 1 1 105px; }
+.source-report-result { font-size: .83rem; }
+.source-report summary, .source-directory-editor > summary { padding: 9px 0; font-weight: 600; cursor: pointer; }
+.source-directory-editor { margin-top: 12px; }
 .settings-help-heading { display: inline-flex; gap: 6px; align-items: center; }
 .personal-storage-summary { display: grid; gap: 10px; margin: 3px 0 8px; }
 .personal-storage-summary dt { color: var(--muted); font-size: 12px; }

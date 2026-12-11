@@ -7,6 +7,7 @@ const sections = {
   extraction: ["Conversation extraction", "Tell Amem what to look for in a conversation."],
   memory: ["Writing memories", "Decide which findings are worth keeping and what each memory should contain."],
   wiki: ["Organizing the Wiki", "Describe how to group related memories, structure pages, and write the Wiki."],
+  impression_card: ["Impression card copy", "Adjust the tone and focus of Amem’s impression cards. Applies when you regenerate one card or the full set."],
 };
 
 export default function PromptEditor({ initial, defaults, limit }) {
@@ -47,7 +48,7 @@ export default function PromptEditor({ initial, defaults, limit }) {
 
   return <form onSubmit={save} className="personal-prompt-form">
     <fieldset disabled={saving}>
-      <legend>{t("Memory and Wiki prompts")}</legend>
+      <legend>{t("Writing prompts")}</legend>
       <p>{t("Saved prompts apply to future runs. Existing notes and sources stay available.")}</p>
       <SegmentedControl label={t("Prompt type")} value={active} items={Object.entries(sections).map(([value, [name]]) => ({ value, label: t(name) }))}
         onChange={setActive} />

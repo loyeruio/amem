@@ -8,6 +8,7 @@ import SegmentedControl from "./SegmentedControl.jsx";
 import { BookOpen, History, Layers2, Network, Settings2, X } from "../icons.js";
 import AnnotationActions from "./AnnotationActions.jsx";
 import PromptEditor from "./PromptEditor.jsx";
+import AgentSourceReport from "./AgentSourceReport.jsx";
 
 const groups = [
   ["llm", "Language model", "Extracts memories and organizes the Wiki."],
@@ -41,7 +42,7 @@ const languageChoices = [
 const tabs = [
   ["prompts", "Prompts", BookOpen],
   ["models", "Models", Settings2],
-  ["sources", "Harness directories", Network],
+  ["sources", "Agent sources", Network],
   ["storage", "Local storage", Layers2],
   ["history", "Historical annotations", History],
 ];
@@ -54,6 +55,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
   const [settings, setSettings] = useState(null);
   const [moveTo, setMoveTo] = useState("");
   const [storage, setStorage] = useState(null);
+  const [sourceRevision, setSourceRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -117,6 +119,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
       }
       if (!current) throw new Error(t("Amem is still reconnecting."));
       setSettings(current);
+      if (path.endsWith("/sources")) setSourceRevision(n => n + 1);
       setModelTests({});
       if (path.endsWith("/data") && current.data_dir === settings.data_dir) {
         throw new Error(t("The library is still in its original location."));
@@ -313,13 +316,15 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             </fieldset>
           </div>
           <div role="tabpanel" id={id + "-panel-sources"} aria-labelledby={id + "sources"} hidden={tab !== "sources"}>
+            {tab === "sources" && <AgentSourceReport revision={sourceRevision} />}
+            <details className="source-directory-editor"><summary>{t("Edit log paths")}</summary>
             {settings && (
             <form onSubmit={(event) => save(event, "/v1/collector/sources", "PUT", settings.sources)}>
               <fieldset disabled={busy}>
                 <legend>{t("Harness directories")}</legend>
                 {settings.sources.map((source, index) => <div className="personal-source" key={index}>
                   <input aria-label={t("Harness")} value={source.adapter} onChange={(e) => editSource(index, "adapter", e.target.value)} required />
-                  <input aria-label={t("Directory")} value={source.path} onChange={(e) => editSource(index, "path", e.target.value)} required />
+                  <input aria-label={t("Log directory or database file")} value={source.path} onChange={(e) => editSource(index, "path", e.target.value)} required />
                   <button className="text-button" type="button" onClick={() => setSettings({ ...settings, sources: settings.sources.filter((_, i) => i !== index) })}>{t("Remove")}</button>
                 </div>)}
                 <div className="personal-settings-actions">
@@ -329,6 +334,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
               </fieldset>
             </form>
             )}
+            </details>
           </div>
           <div role="tabpanel" id={id + "-panel-storage"} aria-labelledby={id + "storage"} hidden={tab !== "storage"}>
             {settings && (

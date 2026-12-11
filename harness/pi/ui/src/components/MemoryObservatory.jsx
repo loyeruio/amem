@@ -375,6 +375,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     const term = search.trim().toLowerCase();
     const results = [];
     for (const node of rankedNodes) {
+      if (!term && node.browse_keyword === false) continue;
       if (!term || `${node.label} ${node.id}`.toLowerCase().includes(term)) results.push(node);
       if (results.length === 50) break;
     }

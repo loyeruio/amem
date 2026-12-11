@@ -3,6 +3,7 @@ use super::versioning::WikiRepository;
 use super::watcher::rebuild_index_md;
 use crate::config::{db_path, sha256_hex, AppConfig};
 use crate::embedding::openai_compat::LlmClient;
+use crate::quality::is_discovery_keyword;
 use crate::storage::history::{project_name, redact, WikiMaterial};
 use crate::storage::sqlite::SqliteStore;
 use anyhow::{bail, ensure, Result};
@@ -354,24 +355,28 @@ fn write_page(
 ) -> Result<()> {
     let _lock = super::editor::lock_writes();
     if archived(store, &page.slug)? { return Ok(()); }
-    let (title, summary, marker, tag) = if draft {
+    let (title, summary, marker) = if draft {
         (
             page.title.replace("会话知识", "会话索引"),
             "本地会话摘录与来源索引 · 待模型提炼",
             "amem_history_draft",
-            "待提炼",
         )
     } else {
         (
             page.title.clone(),
             page.summary.as_str(),
             "amem_history_digest",
-            "模型提炼",
         )
     };
+    let tags: Vec<_> = page.rows.first()
+        .and_then(|row| project_name(Some(&row.workspace)))
+        .filter(|topic| is_discovery_keyword(topic) && !topic.contains([',', '"', '\n', '\r']))
+        .into_iter()
+        .collect();
     let mut markdown = format!(
-        "---\ntitle: {}\nsummary: {}\ntags: [会话记忆,{tag}]\n{marker}: {}\n---\n\n{body}\n\n## 会话来源\n\n",
-        serde_json::to_string(&title)?, serde_json::to_string(summary)?, page.signature,
+        "---\ntitle: {}\nsummary: {}\ntags: {}\n{marker}: {}\n---\n\n{body}\n\n## 会话来源\n\n",
+        serde_json::to_string(&title)?, serde_json::to_string(summary)?,
+        serde_json::to_string(&tags)?, page.signature,
     );
     for (index, row) in page.rows.iter().enumerate() {
         markdown.push_str(&format!(

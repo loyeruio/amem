@@ -28,6 +28,7 @@ export default function ShareCardPreview({ theme, finish, mode, data, label, pos
   const idleTimer = useRef(null);
   const [dragging, setDragging] = useState(false);
   const foil = theme === "foil";
+  const review = mode === "impressions" ? data.review : null;
 
   useEffect(() => () => clearTimeout(idleTimer.current), []);
 
@@ -36,14 +37,14 @@ export default function ShareCardPreview({ theme, finish, mode, data, label, pos
   }, [data, theme, mode, finish]);
 
   useLayoutEffect(() => {
-    drawShareMaterial(material.current, theme, pose, finish);
+    drawShareMaterial(material.current, theme, pose, finish, review);
     return () => {
       if (frame.current !== null) {
         cancelAnimationFrame(frame.current);
         frame.current = null;
       }
     };
-  }, [theme, pose, finish]);
+  }, [theme, pose, finish, review]);
 
   function deferIdleSweep(viewport) {
     viewport.dataset.pointerActive = "";
@@ -83,7 +84,7 @@ export default function ShareCardPreview({ theme, finish, mode, data, label, pos
     if (frame.current === null) {
       frame.current = requestAnimationFrame(() => {
         frame.current = null;
-        drawShareMaterial(material.current, theme, state.next, finish);
+        drawShareMaterial(material.current, theme, state.next, finish, review);
       });
     }
   }

@@ -170,25 +170,27 @@ jobs:
     if: github.ref_type == 'tag'
     needs: [github-release, npm-package]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: https://registry.npmjs.org
       - uses: actions/download-artifact@v4
         with:
           name: amem-npm-tarball
           path: dist-npm/
-      - name: Publish the npm package when configured
+      - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           ARCHIVE="$(find dist-npm -maxdepth 1 -type f -name '*.tgz')"
           test -f "$ARCHIVE"
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo "No NPM_TOKEN configured. Skipping npm publication."
-            exit 0
-          fi
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             npm publish "./$ARCHIVE" --access public --tag next
           else

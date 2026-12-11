@@ -16,14 +16,16 @@ def package(target: str, platform: str) -> None:
     shutil.copy2(Path("target") / target / "release" / executable, binary)
     readme = Path("README.md")
     license_file = Path("LICENSE")
+    notice = Path("NOTICE")
+    files = [(binary, executable), (readme, readme.name), (license_file, license_file.name), (notice, notice.name)]
     bundle = root / f'amem-{platform}{".zip" if windows else ".tar.gz"}'
     if windows:
         with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
-            for path, name in [(binary, executable), (readme, readme.name), (license_file, license_file.name)]:
+            for path, name in files:
                 archive.write(path, name)
     else:
         with tarfile.open(bundle, "w:gz") as archive:
-            for path, name in [(binary, executable), (readme, readme.name), (license_file, license_file.name)]:
+            for path, name in files:
                 archive.add(path, name)
             if platform.startswith("macos_"):
                 archive.add("scripts/install.sh", "install.sh")

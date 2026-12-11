@@ -9,7 +9,7 @@ function DeckArrow({ previous }) {
   </svg>;
 }
 
-export default function ProfileCardDeck({ label, compact = false, wheel = false, onSelect, children }) {
+export default function ProfileCardDeck({ label, compact = false, wheel = false, equalHeight = false, onSelect, children }) {
   const { t } = useT();
   const cards = Children.toArray(children);
   const [current, setCurrent] = useState(null);
@@ -38,8 +38,19 @@ export default function ProfileCardDeck({ label, compact = false, wheel = false,
         event.target.closest("select, textarea, input, [data-deck-native-scroll]")) return;
       const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
       const direction = Math.sign(delta);
-      const canMove = direction > 0 ? hasNext : hasPrevious;
-      if (!direction || !canMove || !event.cancelable) return;
+      if (!direction || !event.cancelable) return;
+      const now = performance.now();
+      const state = wheelGesture.current;
+      if (now - state.last > 155 || direction !== state.direction) {
+        Object.assign(state, { direction, delta: 0, flipped: false });
+      }
+      state.last = now;
+      // Momentum from the last flip still belongs to the deck, even at its ends.
+      if (state.flipped) {
+        event.preventDefault();
+        return;
+      }
+      if (direction > 0 ? !hasNext : !hasPrevious) return;
       if (delta === event.deltaY) {
         const bounds = element.getBoundingClientRect();
         const scrollArea = element.closest(".profile-studio-scroll, .user-guide-view");
@@ -48,13 +59,6 @@ export default function ProfileCardDeck({ label, compact = false, wheel = false,
           (direction > 0 ? bounds.bottom > viewport.bottom : bounds.top < viewport.top + 44)) return;
       }
       event.preventDefault();
-      const now = performance.now();
-      const state = wheelGesture.current;
-      if (now - state.last > 155 || direction !== state.direction) {
-        Object.assign(state, { direction, delta: 0, flipped: false });
-      }
-      state.last = now;
-      if (state.flipped) return;
       state.delta += Math.abs(delta) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 100 : 1);
       if (state.delta < 26) return;
       state.flipped = true;
@@ -117,6 +121,8 @@ export default function ProfileCardDeck({ label, compact = false, wheel = false,
   }
 
   if (!card) return null;
+  const visibleCards = outgoing ? [outgoing, card] : [card];
+  const entries = equalHeight ? cards : visibleCards;
   const position = t("Card {0} of {1}", [index + 1, cards.length]);
   return <div className="persona-deck" data-compact={compact || undefined}
     role="group" aria-label={label} onKeyDown={keyDown}>
@@ -138,18 +144,19 @@ export default function ProfileCardDeck({ label, compact = false, wheel = false,
         {hasPrevious && <span className="persona-deck-back persona-deck-back-left" />}
         {hasNext && <span className="persona-deck-back persona-deck-back-right" />}
       </div>}
-      <div className="persona-deck-slide" style={outgoing ? {
+      <div className="persona-deck-slide" data-equal-height={equalHeight || undefined} style={outgoing ? {
         "--deck-direction": current.direction,
         "--deck-exit-from": current.offset + "px",
         "--deck-exit-tilt": current.offset / 40 + "deg",
       } : undefined}>
-        {(outgoing ? [outgoing, card] : [card]).map((item) => {
+        {entries.map((item) => {
           const leaving = item === outgoing;
+          const front = item === card;
           return <div key={item.key} className="persona-deck-entry"
-            data-motion={outgoing ? (leaving ? "exit" : "enter") : undefined}
-            inert={leaving || undefined} aria-hidden={leaving || undefined}
+            data-motion={leaving ? "exit" : front && outgoing ? "enter" : undefined}
+            inert={!front || undefined} aria-hidden={!front || undefined}
             onAnimationEnd={(event) => {
-              if (!outgoing || leaving || event.currentTarget !== event.target) return;
+              if (!outgoing || !front || event.currentTarget !== event.target) return;
               setCurrent((state) => state === current ? { ...state, outgoingKey: null } : state);
             }}>
             {item}

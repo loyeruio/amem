@@ -88,11 +88,12 @@ function MemoryTimeline({ transcript, annotations, references, highlighted, onRe
   </div>;
 }
 
-function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, pulse, waiting, indexError, formatTurnTime, onAddNote }) {
+function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier, pendingTranscript, unavailable, memories, quotes, references, highlighted, pulse, waiting, indexError, formatTurnTime, onAddNote, onCheckSources }) {
   const { t } = useT();
   if (!session) return <div className="transcript-empty" role="status">
     <h1>{t(waiting ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No conversations to display")}</h1>
     {!waiting && !indexError && <p>{t("Indexed conversations appear here as your harnesses are collected.")}</p>}
+    {!waiting && !indexError && onCheckSources && <button className="secondary-button" onClick={onCheckSources}>{t("Check local Agent sources")}</button>}
   </div>;
 
   const turns = transcript ?? [];
@@ -141,8 +142,9 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
     })}</> : traeSummaries?.length ? <TraeSummaries summaries={traeSummaries} formatTurnTime={formatTurnTime} /> : !pendingTranscript && <>
       <div className="transcript-mode"><BookOpen size={14} />{t(session.agent_product === "trae" ? "Local TRAE summary" : "Indexed conversation")}</div>
       {unavailable && <p className="transcript-muted">{t(session.agent_product === "trae"
-        ? "TRAE saved this summary. The original conversation is available in TRAE."
-        : "The original log is unavailable. Showing the indexed record.")}</p>}
+        ? "TRAE stores summaries here. Open TRAE to look for the original conversation."
+        : "This view shows the indexed task and any saved notes. Check the source if you expected the original messages.")}</p>}
+      {unavailable && onCheckSources && <button className="text-button" onClick={onCheckSources}>{t("Check local Agent sources")}</button>}
       {cleanText(session.mission) && <article className="transcript-entry">
         <header className="transcript-role"><span>{t(session.agent_product === "trae" ? "Task summary" : "Original task")}</span></header>
         <ConversationText text={cleanText(session.mission)} />
@@ -736,7 +738,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
         }}
           pendingTranscript={pendingTranscript} unavailable={personal && !pendingTranscript && !transcript?.length} memories={memories} quotes={quotes}
           references={references} highlighted={highlighted} pulse={pulse} waiting={selected ? !currentChain && !chainFailed : loading} indexError={indexError}
-          formatTurnTime={fmt}
+          formatTurnTime={fmt} onCheckSources={personal && onOpenSettings ? () => onOpenSettings("sources") : undefined}
           onAddNote={personal && selectedSession ? (turn, trigger, anchor = trigger.getBoundingClientRect()) => {
             const owner = originalSession(turn, sessionId);
             const localTurn = originalTurn(turn);

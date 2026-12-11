@@ -16,7 +16,26 @@ const MAX_PAGE_TURNS: usize = 24;
 
 pub(crate) fn local_source(state: &AppState, id: &str) -> Option<(String, PathBuf)> {
     let (adapter, path) = state.store.session_source(id).ok().flatten()?;
-    let canonical = PathBuf::from(path).canonicalize().ok()?;
+    let path = PathBuf::from(path);
+    let canonical = path.canonicalize().or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound && matches!(adapter.as_str(), "codex" | "dsh") {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let base = name.strip_suffix(".zstd").or_else(|| name.strip_suffix(".zst")).unwrap_or(name);
+            if base.ends_with(".jsonl") || adapter == "dsh" && base.ends_with(".ndjson") {
+                for suffix in ["", ".zst", ".zstd"] {
+                    let candidate = path.with_file_name(format!("{base}{suffix}"));
+                    if candidate != path {
+                        match candidate.canonicalize() {
+                            Ok(found) => return Ok(found),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        Err(error)
+    }).ok()?;
     crate::collector::watcher::source_roots(&state.cfg)
         .into_iter()
         .any(|(source, path)| {

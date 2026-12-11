@@ -1,7 +1,8 @@
-use crate::collector::adapters::{read_codex_transcript, TranscriptTurn};
+use crate::collector::adapters::{codex_rollout_stem, open_codex_rollout, read_codex_transcript, TranscriptTurn};
+use crate::config::AppConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -40,12 +41,56 @@ struct SourceTurn {
 }
 
 fn header(path: &Path) -> Option<SessionHeader> {
-    let mut reader = BufReader::new(File::open(path).ok()?.take(8 * 1024 * 1024));
+    let mut reader = BufReader::new(open_codex_rollout(path).ok()?.take(8 * 1024 * 1024));
     let mut line = Vec::new();
     reader.read_until(b'\n', &mut line).ok()?;
     let value: InitialRecord =
         serde_json::from_slice(line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)).ok()?;
     (value.kind == "session_meta").then_some(value.payload)
+}
+
+pub(crate) fn find_rollout(cfg: &AppConfig, rollout: &str) -> Option<(String, PathBuf)> {
+    crate::collector::watcher::source_roots(cfg).into_iter()
+        .filter(|(adapter, _)| adapter == "codex")
+        .filter_map(|(_, root)| root.canonicalize().ok())
+        .find_map(|root| rollout_in(&root, rollout))
+}
+
+fn rollout_in(root: &Path, rollout: &str) -> Option<(String, PathBuf)> {
+    if root.is_file() {
+        return matching_rollout(root, root, rollout);
+    }
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = HashSet::from([root.to_path_buf()]);
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory) else { continue; };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue; };
+            let path = entry.path();
+            if kind.is_file() {
+                if let Some(source) = matching_rollout(&path, root, rollout) {
+                    return Some(source);
+                }
+            } else if kind.is_dir() && !kind.is_symlink() {
+                if let Ok(canonical) = path.canonicalize() {
+                    if canonical.starts_with(root) && seen.insert(canonical.clone()) {
+                        pending.push(canonical);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn matching_rollout(path: &Path, root: &Path, rollout: &str) -> Option<(String, PathBuf)> {
+    let stem = codex_rollout_stem(path)?;
+    if stem != rollout && !stem.strip_suffix(rollout).is_some_and(|prefix| prefix.ends_with(['-', '_'])) {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    (canonical.starts_with(root) && codex_rollout_stem(&canonical) == Some(stem))
+        .then(|| (format!("codex:{stem}"), canonical))
 }
 
 pub(crate) fn read(
@@ -146,6 +191,53 @@ mod tests {
         assert_eq!(missing.turns.len(), 1);
         fs::remove_file(parent).unwrap();
         fs::remove_file(child).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn streams_compressed_rollout_as_a_source_and_as_a_history_prefix() {
+        let root = std::env::temp_dir().join(format!("amem-codex-archive-{}", ulid::Ulid::new()));
+        let archive_dir = root.join("2026").join("11").join("04");
+        fs::create_dir_all(&archive_dir).unwrap();
+        let stem = format!("rollout-{THREAD}");
+        let source_id = format!("codex:{stem}");
+        let parent = archive_dir.join(format!("{stem}.jsonl.zst"));
+        let child = root.join(format!("{CHILD}.jsonl"));
+        let prefix = rollout(THREAD, None, &["First request"]);
+        let archived = rollout(THREAD, None, &["First request", "Abandoned parent retry"]);
+        fs::write(&parent, zstd::stream::encode_all(archived.as_bytes(), 1).unwrap()).unwrap();
+        let history = json!({"thread_id":THREAD,"end_byte_offset":prefix.len()});
+        fs::write(&child, rollout(THREAD, Some(history), &["Continued request"])).unwrap();
+
+        let archive = crate::collector::adapters::read_transcript("codex", &parent, &source_id).unwrap();
+        assert_eq!(archive.len(), 2);
+        let result = read(&format!("codex:{CHILD}"), &child, |id| {
+            rollout_in(&root.canonicalize().unwrap(), id)
+        }).unwrap();
+        assert!(!result.history_incomplete);
+        let messages: Vec<_> = result.turns.iter().map(|item| item.turn.text.as_str()).collect();
+        assert_eq!(messages, ["First request", "Continued request"]);
+        assert_eq!(result.turns[0].source_session_id, source_id);
+        assert_eq!(result.turns[0].source_turn_index, 1);
+        assert!(read_codex_transcript(&parent, &source_id, Some(prefix.len() as u64 - 1)).is_err());
+        assert!(read_codex_transcript(&parent, &source_id, Some(archived.len() as u64 + 1)).is_err());
+        assert!(!archive_dir.join(format!("{stem}.jsonl")).exists());
+
+        let alternate = parent.with_extension("zstd");
+        fs::rename(&parent, &alternate).unwrap();
+        let delta = crate::collector::adapters::parse_log_delta("codex", &alternate, 8).unwrap();
+        assert!(delta.reset);
+        assert_eq!(delta.session_id, source_id);
+        assert_eq!(delta.health.valid, 3);
+        let tail = crate::collector::adapters::parse_log_delta("codex", &alternate, delta.new_offset).unwrap();
+        assert_eq!(tail.new_offset, delta.new_offset);
+        assert_eq!(tail.health.valid, 0);
+        assert_eq!(crate::collector::adapters::read_transcript("codex", &alternate, &source_id).unwrap().len(), 2);
+        fs::remove_file(alternate).unwrap();
+        fs::remove_file(child).unwrap();
+        fs::remove_dir(archive_dir).unwrap();
+        fs::remove_dir(root.join("2026").join("11")).unwrap();
+        fs::remove_dir(root.join("2026")).unwrap();
         fs::remove_dir(root).unwrap();
     }
 }

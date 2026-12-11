@@ -49,6 +49,8 @@ fn node(id: &str, label: &str, scope: &str, session: Option<&SessionSummary>) ->
         id: id.into(), node_type: "cue".into(), label: crate::quality::redact(label).chars().take(90).collect(),
         layer: "hippocampus".into(), scope: Some(scope.into()), status: None,
         base_activation: if session.is_some() { 0.27 } else { 0.52 }, degree: 0,
+        browse_keyword: None,
+        user_mentions: None,
         source_agent: session.map(|s| s.agent_product.clone()), source_session_id: session.map(|s| s.session_id.clone()),
         slug: None, valid_from: session.map(|s| s.last_active_at), valid_to: None,
     }

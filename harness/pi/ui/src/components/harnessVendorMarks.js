@@ -9,8 +9,12 @@ import mimoMark from "../assets/harness-mimo.ico?inline";
 
 import qclawMark from "../assets/harness-qclaw.png?inline";
 import qwenWorkMark from "../assets/harness-qwen-work.png?inline";
+import codexMark from "../assets/harness-codex.svg?inline";
+import hermesMark from "../assets/harness-hermes.png?inline";
 
 export const vendorMarks = {
+  codex: { box: [0, 0, 24, 24], image: codexMark },
+  hermes: { box: [0, 0, 88, 88], image: hermesMark },
   // QClaw and Qwen Work desktop product marks from their official sites.
   qclaw: { box: [0, 0, 32, 32], image: qclawMark },
   qwenWork: { box: [0, 0, 48, 48], image: qwenWorkMark },

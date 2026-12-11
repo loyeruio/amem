@@ -2,6 +2,39 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+pub(crate) fn is_discovery_keyword(keyword: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "script", "output", "error", "code", "issue", "agent", "console", "tool",
+        "id", "type", "name", "status", "result", "content", "timestamp",
+        "continue", "please", "user", "task", "check", "okay",
+        "代码", "脚本", "工具", "输出", "错误", "问题", "修复", "系统", "项目",
+        "继续", "这个", "那个", "我们", "一下", "帮我", "看看", "用户", "下一步",
+        "会话记忆", "模型提炼", "待提炼", "session memory", "model extraction", "pending extraction",
+    ];
+    let keyword = keyword.trim().trim_matches(['`', '"', '\'']);
+    let field_name = keyword.contains('_') && keyword.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+    });
+    (2..=48).contains(&keyword.chars().take(49).count())
+        && keyword.chars().any(char::is_alphabetic)
+        && !field_name
+        && !keyword.contains(['{', '}', '\\'])
+        && !keyword.starts_with('/')
+        && !keyword.contains("://")
+        && !keyword.contains("[REDACTED]")
+        && !GENERIC.iter().any(|word| word.eq_ignore_ascii_case(keyword))
+}
+
+/// Both inputs are case-folded. Latin words must stand on their own in the source.
+pub(crate) fn contains_keyword(text: &str, keyword: &str) -> bool {
+    let is_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    text.match_indices(keyword).any(|(start, value)| {
+        let left = !value.starts_with(is_identifier) || !text[..start].ends_with(is_identifier);
+        let right = !value.ends_with(is_identifier) || !text[start + value.len()..].starts_with(is_identifier);
+        left && right
+    })
+}
+
 pub(crate) fn redact(text: &str) -> Cow<'_, str> {
     static SECRETS: OnceLock<Regex> = OnceLock::new();
     SECRETS

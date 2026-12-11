@@ -24,7 +24,7 @@
 ## What you get
 
 - **One Rust binary.** The local workspace uses SQLite in WAL mode and a Markdown Wiki, without Docker, Postgres, Neo4j, Qdrant, or Python. The tested Windows x64 build takes about 40 MiB on disk.
-- **One memory across your tools.** Amem finds supported session files for Claude Code, Codex, Cursor, Cline, Grok Build, DeepSeek Harness, WorkBuddy, CodeBuddy, Pi Agent, GitHub Copilot, Roo Code, and TRAE CN (summaries), then makes them searchable through MCP. Amem also indexes Qoder, Qwen Code, Kimi Code CLI, iFlow CLI, CoStrict CLI, QClaw, Qwen Work, Kimi Work, OpenClaw, Hermes Agent, ZCode CLI, MiMo Code, and MiniMax Code transcripts. [Source formats and MCP setup](./docs/ADAPTERS.md#文件适配器)
+- **One memory across your tools.** Search supported local conversations and saved memories from the workspace or MCP. [Check your Agent’s coverage](#which-agents-have-readable-conversations)
 - **The conversation behind the memory.** Read the original transcript when available, jump from a linked note to its exact turn, and edit or delete a note when it needs correcting.
 - **A 3D map of what came back.** The WebGL star map lights up the recall path and shows how the matching memories, keywords, and Wiki pages connect.
 - **Local by default.** Sessions and memories stay on this machine by default. Pair with a Hub to sync across your devices when you need it. [Hub and Edge setup](./docs/HUB_EDGE.md)
@@ -39,13 +39,15 @@
 
 ## Quick start
 
-**1. Install and start** · Node.js 20+
+**1. Install Amem** · Node.js 20+
 
 ```sh
-npm i -g @loyeruio/amem && amem up
+npm i -g @loyeruio/amem
 ```
 
 npm includes the Windows x64 and Linux x64 binaries. Installs and updates download only from npm. On macOS, check GitHub Releases or build from source below.
+
+Starting with 0.1.6, a desktop global install opens Amem in your default browser when npm allows the install script. Run `amem open` to open the workspace again, or `amem up` to run it in the terminal, including with earlier versions. Set `AMEM_NO_AUTO_OPEN=1` to skip opening the browser during installation.
 
 **2. Add Amem to your client**
 
@@ -72,9 +74,9 @@ Open the local workspace, try a session search, and show me how to find the orig
 
 ### Ask your Agent to write a line about working with you
 
-> Look back at a conversation we worked on together. Tell me one thing you noticed, in your own voice. Show me the line, then use `memory_submit_impression` once I approve it.
+> Think of something we worked on together, including this conversation. Tell me one thing you noticed, in your own voice. Show me the line, then use `memory_submit_impression` once I approve it.
 
-The line appears on that Harness’s card in **AI Impressions**, with a link to its source conversation.
+The signed line appears on the Agent’s card in **AI Impressions**. If the Agent attached a session, you can also open that conversation.
 
 ### Hand off a task to another agent
 
@@ -110,9 +112,21 @@ Once a conversation has saved notes, Amem can use your configured language model
 
 ### Start in the workspace
 
-1. Open [the local workspace](http://127.0.0.1:47319/) and choose **Sessions**. Pick a project and a conversation to read the original turns. If a tool's conversations are missing, check **Settings → Harness directories**.
+1. Open [the local workspace](http://127.0.0.1:47319/) and choose **Sessions**. Pick a project and a conversation to read the original turns. If a tool's conversations are missing, check **Settings → Agent sources**.
 2. Add a note to a turn you want to keep. In **Memory Observatory**, search saved memories by keyword and open the source from a result. The star map fills in as you save memories and add Wiki pages.
 3. To pick up work inside your coding tool, connect MCP as above and ask your agent to find a past decision and show the source. It can use `session_search` to find a conversation, `session_read` to search its original turns, and `memory_remember` to save a decision you confirm.
+
+### Which Agents have readable conversations?
+
+Open **Personal settings → Agent sources** to see what Amem found on this computer. The count is the number of indexed sessions. **Original messages verified** means Amem opened a sampled log and found dialogue. **Original text indexed** means text was indexed earlier; use **Check a session** to read the current file. If only the index remains, check **Edit log paths** for a moved directory or database. All these checks run locally without a model.
+
+| Local history coverage | Agents and limits |
+| --- | --- |
+| Original dialogue in supported files or databases | Claude Code, Codex, Cursor, Grok Build, DeepSeek Harness, Gemini CLI, Antigravity, Kiro, OpenCode, GitHub Copilot, Cline, WorkBuddy, CodeBuddy, Qoder, Qwen Code, Qwen Work, Kimi Code CLI, Kimi Work, iFlow CLI, CoStrict CLI, QClaw, OpenClaw, Hermes Agent, ZCode CLI, MiMo Code and MiniMax Code. Codex and DeepSeek Harness can read supported Zstandard archives in place. |
+| Partial history or format-dependent coverage | TRAE supplies local summaries. Claude Code’s fallback history contains user input only. Pi Agent and Roo Code have collector locations; original turns depend on the recorded format. Pi also supports the Amem lifecycle hook. |
+| No dedicated local reader | Doubao Office, DingTalk Wukong, Baidu Comate, Lingma and TRAE CLI have no dedicated local reader. Cloud-only chats on the ChatGPT and DeepSeek websites are also outside local collection. Installing an MCP server does not import that client's chat history. |
+
+**If your Agent can call MCP**, it can use its own model to recall existing memories and save an approved project decision with `memory_remember`, even without its own indexed session. Even a closed client with no local logs can sign a first-person impression with `memory_submit_impression` after your approval. Its name and words appear under **AI Impressions** and on its share card. Linking its own indexed session is optional. A turn annotation (`session_save_annotation`) needs a verifiable source turn; a new session Wiki (`session_save_wiki`) needs an existing indexed session and an approved draft. Amem’s built-in cross-Agent portrait generation uses its configured language model. [Local formats and paths](./docs/ADAPTERS.md#文件适配器)
 
 ### With or without models
 

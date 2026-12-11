@@ -4,6 +4,7 @@ use crate::embedding::openai_compat::{record_model_usage, remaining_input_budget
 use crate::mcp::stdio_server::{dispatch_tool, tool_definitions};
 use crate::protocol::http_client::DaemonClient;
 use crate::quality::redact;
+use crate::storage::sqlite::SqliteStore;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +20,9 @@ const RESEARCH_TIMEOUT: Duration = Duration::from_secs(360);
 pub(super) const TOOL_BUDGET: usize = 9;
 pub(super) const SYNTHESIS_TOOL_BUDGET: usize = 18;
 pub(super) const RESPONSE_BUDGET: usize = 28_000;
+const CARD_RESPONSE_BUDGET: usize = 10_000;
+const CARD_PAGE_TURNS: u64 = 3;
+const CARD_EXCERPT_CHARS: usize = 240;
 const TOOLS: &[&str] = &[
     "memory_profile", "memory_recall", "memory_read_wiki", "session_search", "session_peek", "session_read",
 ];
@@ -28,6 +32,7 @@ pub(super) struct Research {
     script: PathBuf,
     ca_file: Option<PathBuf>,
     tools: Vec<Value>,
+    source_scope: Option<(SqliteStore, String)>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -36,6 +41,13 @@ pub(super) struct ReadQuote {
     pub turn_index: usize,
     pub text: String,
     pub is_user: bool,
+}
+
+impl ReadQuote {
+    pub(super) fn is_card_evidence(&self) -> bool {
+        self.is_user && !crate::quality::is_noise(&self.text)
+            && self.text.chars().filter(|ch| ch.is_alphanumeric()).take(8).count() == 8
+    }
 }
 
 pub(super) struct ResearchResult {
@@ -94,7 +106,42 @@ impl Research {
             script,
             ca_file: cfg.collector.remote_extraction_ca_file.as_deref().map(expand_tilde),
             tools,
+            source_scope: None,
         })
+    }
+
+    pub(super) fn for_agent(mut self, store: SqliteStore, agent: &str) -> Self {
+        self.tools.retain(|entry| matches!(entry["name"].as_str(), Some("session_search" | "session_read")));
+        self.source_scope = Some((store, agent.to_owned()));
+        self
+    }
+
+    fn scope_source(&self, tool: &str, args: &mut Value) -> bool {
+        let Some((store, agent)) = &self.source_scope else { return true };
+        let Some(args) = args.as_object_mut() else { return false };
+        match tool {
+            "session_search" => {
+                args.insert("agent".into(), json!(agent));
+                true
+            }
+            "session_read" => {
+                let owns_source = args.get("session_id").and_then(Value::as_str)
+                    .and_then(|id| store.get_session_detail(id).ok().flatten())
+                    .is_some_and(|source| {
+                        let owner = source.session.agent_product;
+                        agent.eq_ignore_ascii_case(&owner)
+                            || (agent == "grok-build" && owner.eq_ignore_ascii_case("cursor"))
+                    });
+                if owns_source {
+                    let limit = args.get("limit").and_then(Value::as_u64)
+                        .unwrap_or(CARD_PAGE_TURNS).clamp(1, CARD_PAGE_TURNS);
+                    args.insert("limit".into(), json!(limit));
+                    args.insert("context".into(), json!(0));
+                }
+                owns_source
+            }
+            _ => false,
+        }
     }
 
     pub(super) async fn evidence_turns(&self, session_id: &str) -> Vec<ReadQuote> {
@@ -103,6 +150,22 @@ impl Research {
         }));
         match tokio::time::timeout(Duration::from_secs(9), request).await {
             Ok(Ok(text)) => read_quotes(&redact(&text)),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) async fn card_evidence(&self, session_id: &str, turn_index: Option<usize>) -> Vec<ReadQuote> {
+        let mut args = json!({ "session_id": session_id });
+        if let Some(turn) = turn_index.filter(|turn| *turn > 0) {
+            args["cursor"] = json!(format!("{turn}:0"));
+        }
+        if !self.scope_source("session_read", &mut args) {
+            return Vec::new();
+        }
+        let request = dispatch_tool(&self.client, "session_read", args);
+        match tokio::time::timeout(Duration::from_secs(9), request).await {
+            Ok(Ok(text)) => compact_session_page(&redact(&text), CARD_EXCERPT_CHARS)
+                .map_or_else(Vec::new, |page| read_quotes(&page)),
             _ => Vec::new(),
         }
     }
@@ -153,7 +216,7 @@ impl Research {
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("PI_RUNTIME_UNAVAILABLE"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("PI_RUNTIME_UNAVAILABLE"))?;
         let mut lines = BufReader::new(stdout).lines();
-        let mut offered_tools = self.tools.clone();
+        let mut offered_tools = if tool_limit == 0 { Vec::new() } else { self.tools.clone() };
         if workspace.is_some() {
             offered_tools.extend(Workspace::tool_definitions());
         }
@@ -165,7 +228,8 @@ impl Research {
         let mut result = ResearchResult { text: String::new(), quotes: Vec::new(), tools_used: 0 };
         let reading_limit = if workspace.is_some() { tool_limit.saturating_sub(4) } else { tool_limit };
         let mut attempted = 0;
-        let mut remaining = RESPONSE_BUDGET;
+        let single_card = self.source_scope.is_some();
+        let mut remaining = if single_card { CARD_RESPONSE_BUDGET } else { RESPONSE_BUDGET };
         let mut failure = None;
         let mut estimate = 0;
         while let Some(line) = lines.next_line().await? {
@@ -218,6 +282,10 @@ impl Research {
                     continue;
                 }
                 let mut args = call.args;
+                if !self.scope_source(&call.name, &mut args) {
+                    send(&mut stdin, &json!({"id": call.id, "error": "Use an indexed conversation from the selected Agent."})).await?;
+                    continue;
+                }
                 if call.name == "memory_recall" {
                     args["deep_search"] = json!(false);
                     args["local_only"] = json!(true);
@@ -228,21 +296,36 @@ impl Research {
                 match tool {
                     Ok(Ok(text)) => {
                         let safe = redact(&text);
-                        if call.name == "session_read" {
-                            let quotes = read_quotes(&safe);
+                        let is_transcript = call.name == "session_read";
+                        let compact = if is_transcript && single_card {
+                            compact_session_page(&safe, CARD_EXCERPT_CHARS)
+                        } else if is_transcript && workspace.is_some() {
+                            compact_session_page(&safe, 360)
+                        } else {
+                            None
+                        };
+                        let shown = compact.as_deref().unwrap_or(&safe);
+                        if single_card && shown.chars().count() > remaining {
+                            send(&mut stdin, &json!({"id": call.id, "error": "Use the excerpts already read to finish the card."})).await?;
+                            continue;
+                        }
+                        if is_transcript {
+                            let quotes = read_quotes(if single_card { shown } else { &safe });
                             if let Some((workspace, _, _)) = workspace.as_mut() {
                                 workspace.save_evidence(quotes.clone())?;
                             }
                             result.quotes.extend(quotes);
+                            if single_card && result.quotes.iter().any(ReadQuote::is_card_evidence) {
+                                // Hand the excerpts to the card writer while there is budget left to draft.
+                                return Ok(result);
+                            }
                         }
-                        let compact = if workspace.is_some() && call.name == "session_read" {
-                            compact_session_page(&safe)
+                        let text = if single_card {
+                            shown.to_owned()
                         } else {
-                            None
+                            shown.chars().take(remaining.min(if workspace.is_some() { 3800 } else { 12_000 }))
+                                .collect::<String>()
                         };
-                        let text = compact.as_deref().unwrap_or(&safe)
-                            .chars().take(remaining.min(if workspace.is_some() { 3800 } else { 12_000 }))
-                            .collect::<String>();
                         remaining -= text.chars().count();
                         result.tools_used += 1;
                         send(&mut stdin, &json!({"id": call.id, "text": text})).await?;
@@ -268,13 +351,13 @@ impl Research {
     }
 }
 
-fn compact_session_page(text: &str) -> Option<String> {
+fn compact_session_page(text: &str, excerpt_chars: usize) -> Option<String> {
     let mut page: Value = serde_json::from_str(text).ok()?;
     if let Some(turns) = page.get_mut("turns").and_then(Value::as_array_mut) {
         turns.truncate(6);
         for turn in turns {
             if let Some(content) = turn["text"].as_str() {
-                let excerpt = content.chars().take(360).collect::<String>();
+                let excerpt = content.chars().take(excerpt_chars).collect::<String>();
                 let clipped = excerpt.len() < content.len();
                 turn["text"] = Value::String(excerpt);
                 if clipped { turn["truncated_after"] = Value::Bool(true); }
@@ -282,6 +365,30 @@ fn compact_session_page(text: &str) -> Option<String> {
         }
     }
     Some(page.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compact_session_page, read_quotes, CARD_EXCERPT_CHARS};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn long_chinese_excerpts_keep_the_original_turn_and_pagination() {
+        let original = "这段用户原话有明确的协作偏好。".repeat(800);
+        let input = json!({
+            "session_id": "dsh:archive", "next_cursor": "3:0", "turns": [
+                {"turn_index":2,"role":"user","text":original}
+            ]
+        }).to_string();
+        let compact = compact_session_page(&input, CARD_EXCERPT_CHARS).unwrap();
+        let page: Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(page["next_cursor"], "3:0");
+        assert_eq!(page["turns"][0]["truncated_after"], true);
+        let quote = read_quotes(&compact).pop().unwrap();
+        assert_eq!(quote.turn_index, 2);
+        assert_eq!(quote.text, original.chars().take(CARD_EXCERPT_CHARS).collect::<String>());
+        assert!(compact.len() < input.len() / 20);
+    }
 }
 
 async fn send(stdin: &mut tokio::process::ChildStdin, value: &Value) -> Result<()> {

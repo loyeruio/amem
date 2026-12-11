@@ -21,8 +21,8 @@ const marks = {
 
 const brands = {
   "claude-code": ["Claude Code", "CC", "#a45336", "#f3a98d", marks.claudecode],
-  "codex": ["Codex", "Co", "#39645a", "#a7ddcc", marks.openai],
-  "openai": ["OpenAI", "OA", "#39645a", "#a7ddcc", marks.openai],
+  "codex": ["Codex", "Co", "#5558b2", "#bfc3ff", vendorMarks.codex],
+  "openai": ["OpenAI", "OA", "#34363d", "#e2e4ed", marks.openai],
   "cursor": ["Cursor", "Cu", "#37445f", "#becdee", marks.cursor],
   "copilot": ["GitHub Copilot", "GH", "#635784", "#cbbbf6", marks.githubcopilot],
   "dsh": ["DeepSeek Harness", "DS", "#4167a1", "#adc3ff", marks.deepseek],
@@ -37,7 +37,7 @@ const brands = {
   "qclaw": ["QClaw", "QC", "#a34730", "#ffc0a3", vendorMarks.qclaw],
   "openclaw": ["OpenClaw", "OC", "#ad393a", "#ff9b96", vendorMarks.openclaw],
   "pi": ["Pi Agent", "Pi", "#3b3935", "#e8e5dc", vendorMarks.pi],
-  "hermes": ["Hermes Agent", "He", "#735f9a", "#c8b6f5"],
+  "hermes": ["Hermes Agent", "He", "#3c3e46", "#d8dbe6", vendorMarks.hermes],
   "grok-build": ["Grok Build", "GB", "#383943", "#e1e0e9", vendorMarks.grok],
   "antigravity": ["Google Antigravity", "AG", "#6a5992", "#c9b6ff", vendorMarks.antigravity],
   "kiro": ["Kiro", "Ki", "#765ad0", "#cbb9ff", vendorMarks.kiro],

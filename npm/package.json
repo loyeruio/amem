@@ -1,6 +1,6 @@
 {
   "name": "@loyeruio/amem",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Install the Amem local memory workspace and MCP server.",
   "license": "Apache-2.0",
   "repository": {
@@ -20,6 +20,9 @@
   ],
   "bin": {
     "amem": "bin/amem.js"
+  },
+  "scripts": {
+    "postinstall": "node bin/amem.js --postinstall"
   },
   "files": [
     "bin/",

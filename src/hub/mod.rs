@@ -1050,7 +1050,7 @@ async fn graph(
     let mut snapshot = {
         let graph = tenant.state.graph.read().map_err(|_| anyhow!("graph lock poisoned"))?;
         graph_snapshot(&graph, query.scope.as_deref().unwrap_or("all"), None,
-            query.limit.unwrap_or(400), query.focus.as_deref())
+            query.limit.unwrap_or(400), query.focus.as_deref(), None)
     };
     snapshot.links = tenant.state.store.snapshot_links(&snapshot.nodes)?;
     let mut value = serde_json::to_value(snapshot).map_err(anyhow::Error::from)?;

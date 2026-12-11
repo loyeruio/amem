@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AgentComment {
     pub comment: String,
-    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub turn_index: Option<usize>,
     pub submitted_at: i64,
 }
@@ -22,20 +23,16 @@ pub(super) async fn submit(
     if !request.confirm {
         return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm with the user before saving a comment"));
     }
-    let session_id = request.session_id.trim();
-    if session_id.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Supply an indexed session ID from this Harness"));
-    }
-    let source = state.store.get_session_detail(session_id).map_err(|_| unavailable())?
-        .ok_or((StatusCode::NOT_FOUND, "The source session is not indexed yet"))?;
-    let agent = source.session.agent_product;
-    if agent.trim().is_empty() || agent.eq_ignore_ascii_case("mcp") || agent.eq_ignore_ascii_case("unknown") {
-        return Err((StatusCode::BAD_REQUEST, "The source session has no recognized Harness"));
-    }
-    if request.client_harness.as_deref().is_some_and(|caller| !caller.eq_ignore_ascii_case(&agent)) {
-        return Err((StatusCode::FORBIDDEN, "Choose an original session from the connected Harness"));
-    }
+    let session_id = request.session_id.as_deref().map(str::trim);
+    let owner = match session_id {
+        Some("") => return Err((StatusCode::BAD_REQUEST, "Omit session_id when no linked session is available")),
+        Some(id) => Some(state.store.get_session_detail(id).map_err(|_| unavailable())?
+            .ok_or((StatusCode::NOT_FOUND, "The supplied session is not indexed"))?.session.agent_product),
+        None => None,
+    };
+    let agent = comment_author(request.client_harness.as_deref(), owner.as_deref())?;
     if let Some(index) = request.turn_index {
+        let session_id = session_id.ok_or((StatusCode::BAD_REQUEST, "A turn reference requires a session_id"))?;
         let (adapter, path) = transcript::local_source(&state, session_id)
             .ok_or((StatusCode::BAD_REQUEST, "The original source cannot verify that turn. Omit the turn to cite the session."))?;
         let turns = transcript::load_visible(&adapter, &path, session_id)?;
@@ -51,11 +48,11 @@ pub(super) async fn submit(
     let _job = jobs.0.lock().map_err(|_| unavailable())?;
     let mut store = load_insights_store();
     let already_saved = store.agent_comments.get(&agent).filter(|saved|
-        saved.comment == comment && saved.session_id == session_id && saved.turn_index == request.turn_index);
+        saved.comment == comment && saved.session_id.as_deref() == session_id && saved.turn_index == request.turn_index);
     let changed = already_saved.is_none();
     let note = already_saved.cloned().unwrap_or_else(|| AgentComment {
         comment,
-        session_id: source.session.session_id,
+        session_id: session_id.map(str::to_owned),
         turn_index: request.turn_index,
         submitted_at: now_ts(),
     });
@@ -65,6 +62,21 @@ pub(super) async fn submit(
         state.telemetry.publish("personal_insights_updated", json!({ "agent_comment": agent }));
     }
     Ok(Json(json!({ "saved": true, "changed": changed, "agent": agent, "submission": note })))
+}
+
+fn comment_author(caller: Option<&str>, owner: Option<&str>) -> Result<String, (StatusCode, &'static str)> {
+    if let (Some(name), Some(source)) = (caller, owner) {
+        if !name.eq_ignore_ascii_case(source) {
+            return Err((StatusCode::FORBIDDEN, "The cited session belongs to a different Agent"));
+        }
+    }
+    let name = owner.or(caller).unwrap_or_default().trim();
+    if name.is_empty() || name.chars().count() > 80 || !name.chars().any(char::is_alphanumeric)
+        || !name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.'))
+        || ["mcp", "unknown", "constructor", "prototype", "__proto__"].contains(&name.to_ascii_lowercase().as_str()) {
+        return Err((StatusCode::BAD_REQUEST, "Supply your Agent product name to sign the impression"));
+    }
+    Ok(name.to_owned())
 }
 
 fn validate_comment(privacy: &editorial::SharePrivacy, raw: &str) -> Result<String, (StatusCode, &'static str)> {
@@ -85,6 +97,17 @@ fn validate_comment(privacy: &editorial::SharePrivacy, raw: &str) -> Result<Stri
 mod tests {
     use super::*;
     use crate::storage::sqlite::profile_corpus::ProfileCorpus;
+
+    #[test]
+    fn comments_can_be_signed_without_sources_and_old_source_links_survive() {
+        assert_eq!(comment_author(Some("封闭助手"), None).unwrap(), "封闭助手");
+        assert!(comment_author(None, None).is_err());
+        assert_eq!(comment_author(Some("codex"), Some("claude-code")).unwrap_err().0, StatusCode::FORBIDDEN);
+        let old: AgentComment = serde_json::from_value(json!({"comment":"test","session_id":"known","submitted_at":0})).unwrap();
+        assert_eq!(old.session_id.as_deref(), Some("known"));
+        let new: AgentComment = serde_json::from_value(json!({"comment":"test","submitted_at":0})).unwrap();
+        assert!(serde_json::to_value(new).unwrap().get("session_id").is_none());
+    }
 
     #[test]
     fn agent_comment_needs_first_person_and_safe_complete_copy() {

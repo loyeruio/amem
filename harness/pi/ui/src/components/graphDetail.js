@@ -1,6 +1,9 @@
 import { recallEdgeKey } from "./liveRecall.js";
 
-const rankNode = (a, b) => (b.degree ?? 0) - (a.degree ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+const rankNode = (a, b) =>
+  (b.user_mentions ?? 0) - (a.user_mentions ?? 0)
+  || (b.degree ?? 0) - (a.degree ?? 0)
+  || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 // Keep one complete source graph for search and inspection, but feed a bounded
 // subgraph to the visualization. Real recall paths take precedence over detail budgets.

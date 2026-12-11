@@ -4,7 +4,7 @@ use crate::engine::spreading::RecallStage;
 use crate::protocol::types::{ContinuationChoice, ContinuationContext, GraphNode, GraphSnapshotResponse, RecallRequest, RecallTrace};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use ulid::Ulid;
@@ -167,6 +167,7 @@ pub fn graph_snapshot(
     workspace_path: Option<&str>,
     limit: usize,
     focus: Option<&str>,
+    user_keywords: Option<&HashMap<String, u32>>,
 ) -> GraphSnapshotResponse {
     let include_hippocampus = scope == "all" || scope == "hippocampus";
     let include_neocortex = scope == "all" || scope == "neocortex" || scope == "wiki";
@@ -191,6 +192,8 @@ pub fn graph_snapshot(
                 status: None,
                 base_activation: 0.0,
                 degree: graph.degree(node),
+                browse_keyword: (!crate::quality::is_discovery_keyword(term)).then_some(false),
+                user_mentions: user_keywords.and_then(|keywords| keywords.get(&graph.cue_ids[index])).copied(),
                 source_agent: None,
                 source_session_id: None,
                 slug: None,
@@ -215,6 +218,8 @@ pub fn graph_snapshot(
                 status: Some(memory.status.clone()),
                 base_activation: memory.base_activation,
                 degree: graph.degree(node),
+                browse_keyword: None,
+                user_mentions: None,
                 source_agent: Some(memory.source_agent.clone()),
                 source_session_id: memory.source_session_id.clone(),
                 slug: None,
@@ -241,6 +246,8 @@ pub fn graph_snapshot(
                 status: None,
                 base_activation: wiki.base_activation,
                 degree: graph.degree(node),
+                browse_keyword: None,
+                user_mentions: None,
                 source_agent: None,
                 source_session_id: None,
                 slug: Some(wiki.slug.clone()),
@@ -269,7 +276,11 @@ pub fn graph_snapshot(
         for (kind, budget) in [("cue", limit / 5), ("wiki", limit / 6), ("memory", 3 * limit / 5)] {
             let mut candidates: Vec<_> = nodes.iter().filter(|node| node.node_type == kind).collect();
             if candidates.len() > budget {
-                candidates.select_nth_unstable_by(budget, |left, right| order(left, right));
+                candidates.select_nth_unstable_by(budget, |left, right| {
+                    priority(right).cmp(&priority(left))
+                        .then_with(|| right.user_mentions.cmp(&left.user_mentions))
+                        .then_with(|| order(left, right))
+                });
                 candidates.truncate(budget);
             }
             for node in candidates {
@@ -315,7 +326,33 @@ fn graph_node_id(graph: &NeuronGraph, node: NodeRef) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::sqlite::{GraphSnapshot, StoredWikiRow};
+    use crate::storage::sqlite::{GraphSnapshot, StoredCueRow, StoredWikiRow};
+
+    #[test]
+    fn snapshot_marks_mechanical_keywords_without_removing_the_nodes() {
+        let cues = ["会话记忆", "模型提炼", "project_id", "read_chapter", "契约测试", "HTTP/2", "SQLITE_BUSY"]
+            .into_iter()
+            .map(|term| StoredCueRow {
+                id: term.into(),
+                term: term.into(),
+                norm_term: term.to_lowercase(),
+                embedding: None,
+                degree: 0,
+            })
+            .collect();
+        let graph = NeuronGraph::from_snapshot(GraphSnapshot {
+            cues,
+            memories: Vec::new(),
+            wikis: Vec::new(),
+            synapses: Vec::new(),
+        });
+        let snapshot = graph_snapshot(&graph, "all", None, 0, None, None);
+        assert_eq!(snapshot.nodes.len(), 7);
+        for node in snapshot.nodes {
+            let hidden = matches!(node.label.as_str(), "会话记忆" | "模型提炼" | "project_id" | "read_chapter");
+            assert_eq!(node.browse_keyword, hidden.then_some(false));
+        }
+    }
 
     #[test]
     fn trace_buffer_is_bounded_and_newest_first() {
@@ -364,7 +401,7 @@ mod tests {
             }],
             synapses: Vec::new(),
         });
-        let snapshot = wiki_graph(graph_snapshot(&graph, "all", None, 500, None));
+        let snapshot = wiki_graph(graph_snapshot(&graph, "all", None, 500, None, None));
         assert_eq!(snapshot.nodes.len(), 1);
         assert_eq!(snapshot.nodes[0].id, "wiki:w1");
     }

@@ -84,7 +84,7 @@ function projectedLabels(element) {
         element.append(label);
       }
     },
-    draw(graph, topology) {
+    draw(graph, topology, starmap) {
       const width = graph.width();
       const height = graph.height();
       const boxes = [];
@@ -92,7 +92,10 @@ function projectedLabels(element) {
         const label = items.get(id);
         const node = topology.nodes.get(id);
         if (!node || !Number.isFinite(node.x)) { label.style.visibility = "hidden"; continue; }
-        point.set(node.x, node.y, node.z).project(graph.camera());
+        if (starmap) starmap.getNodeWorldPosition(node, point);
+        else point.set(node.x, node.y, node.z);
+        if (!Number.isFinite(point.x)) { label.style.visibility = "hidden"; continue; }
+        point.project(graph.camera());
         const x = (point.x + 1) * width / 2;
         const y = (1 - point.y) * height / 2 - 11;
         const half = Math.min(112, label.textContent.length * 6 + 9);
@@ -169,6 +172,9 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
     let framedRecall = "";
     let orbitGesture = false;
     let orbitAfter = 0;
+    let orbitsReady = false;
+    let lastDrawNow = 0;
+    let lastPausedKey = "";
     const starmap = createStarmap(!intro);
     const tips = projectedLabels(labels);
 
@@ -197,7 +203,8 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
     const focusCamera = (node) => {
       if (!node || !Number.isFinite(node.x)) return;
       pauseOrbit();
-      const target = new Vector3(node.x, node.y, node.z);
+      const target = starmap.getNodeWorldPosition(node, new Vector3());
+      if (!Number.isFinite(target.x)) return;
       const direction = graph.camera().position.clone().sub(graph.controls().target);
       if (!direction.lengthSq()) direction.set(1, 0.7, 1);
       direction.setLength(Math.max(142, node.starSize * 41, direction.length() * 0.42)).add(target);
@@ -229,6 +236,12 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
         })
         .onEngineStop(() => {
           positionsDirty = true;
+          nodeHomes = new WeakMap();
+          if (topology && !largeGraph) {
+            starmap.initIsolatedOrbits(topology);
+            orbitsReady = true;
+            lastPausedKey = "";
+          }
           if (!userMoved) {
             if (framedRecall) frameRecall();
             else frameGraph(!framed);
@@ -300,7 +313,7 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
     let downPos = null;
     let drag = null;
     let spring = null;
-    const dragHomes = new WeakMap();
+    let nodeHomes = new WeakMap();
     const coordinates = ["x", "y", "z"];
     const pins = ["fx", "fy", "fz"];
     const readPoint = (node) => coordinates.map((key) => node[key]);
@@ -309,11 +322,22 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       node.vx = node.vy = node.vz = 0;
     };
     const springEntry = (node, distance) => {
-      const rest = readPoint(node);
-      return { node, rest, originalPins: [node.fx, node.fy, node.fz], point: [...rest], target: [...rest],
-        velocity: [0, 0, 0], weight: pullWeight(distance), stiffness: springStrength(distance) };
+      const current = readPoint(node);
+      const rest = nodeHomes.get(node) ?? current;
+      if (!nodeHomes.has(node)) nodeHomes.set(node, rest);
+      return {
+        node,
+        rest: [...rest],
+        originalPins: [node.fx, node.fy, node.fz],
+        point: current,
+        target: [...rest],
+        velocity: [0, 0, 0],
+        weight: pullWeight(distance),
+        stiffness: springStrength(distance),
+      };
     };
     const stopSpring = (settle = true) => {
+      starmap.setDragTension(null, 0);
       if (!spring) return;
       for (const { node, rest, originalPins } of spring.entries) {
         if (settle) paintPoint(node, rest);
@@ -326,7 +350,7 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       if (!spring?.moving) return;
       const dt = spring.last ? Math.min(1.5, (now - spring.last) / frameMs) : 1;
       let moving = false;
-      for (const { node, point, target, velocity, stiffness, damping = .73 } of spring.entries) {
+      for (const { node, point, target, velocity, stiffness, damping = 0.80 } of spring.entries) {
         const dragFactor = damping ** dt;
         let active = false;
         for (let axis = 0; axis < 3; axis++) {
@@ -346,6 +370,33 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       spring.last = moving ? now : 0;
       if (!moving && !spring.dragging) stopSpring();
     };
+    const animateDrag = (now) => {
+      if (!drag?.moved) return;
+      const dt = drag.lastFrameNow ? Math.min(1.5, Math.max(0.2, (now - drag.lastFrameNow) / frameMs)) : 1;
+      drag.lastFrameNow = now;
+      const { node, origin, pointerTarget, range, isolated } = drag;
+      const cur = readPoint(node);
+      const alpha = motionPreference.matches ? 1 : 1 - Math.exp(-dt * 0.62);
+      const next = [0, 1, 2].map((axis) => cur[axis] + (pointerTarget[axis] - cur[axis]) * alpha);
+      for (let axis = 0; axis < 3; axis++) {
+        const instV = (next[axis] - cur[axis]) / dt;
+        drag.velocity[axis] = drag.velocity[axis] * 0.55 + instV * 0.45;
+      }
+      paintPoint(node, next);
+      const delta = next.map((value, axis) => value - origin[axis]);
+      const pullDist = Math.hypot(...delta);
+      if (!isolated) {
+        starmap.setDragTension(node.id, pullDist / Math.max(1e-4, range));
+      }
+      if (spring) {
+        const scale = Math.min(1, spring.limit / Math.max(0.001, pullDist));
+        for (const entry of spring.entries) {
+          for (let axis = 0; axis < 3; axis++) entry.target[axis] = entry.rest[axis] + delta[axis] * scale * entry.weight;
+        }
+        spring.moving = true;
+      }
+      positionsDirty = true;
+    };
     let lastHoverCheck = 0;
     const dragPlane = new Plane();
     const planePoint = new Vector3();
@@ -363,34 +414,70 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       return true;
     };
 
-    const pickAt = (event) => setPointerRay(event) ? starmap.pick(raycaster, graph.camera(), graph.height()) : null;
+    const pickAt = (event) => setPointerRay(event) ? starmap.pick(raycaster, graph.camera(), graph.height(), event.pointerType) : null;
 
     const finishDrag = (cancelled = false) => {
       if (!drag) return;
       const current = drag;
       drag = null;
       graph.controls().enabled = current.controlsEnabled;
-      const { node, originalPins } = current;
+      const { node, originalPins, isolated } = current;
+      starmap.setDragTension(null, 0);
       if (current.moved) {
         const point = readPoint(node);
-        const rest = cancelled ? current.origin : starReleasePoint(point, current.home, current.range);
-        if (motionPreference.matches) {
+        if (cancelled) {
           stopSpring();
-          paintPoint(node, rest);
+          paintPoint(node, current.origin);
           [node.fx, node.fy, node.fz] = originalPins;
+          if (isolated) starmap.relaunchNodeOrbit(node);
+        } else if (isolated) {
+          stopSpring();
+          [node.fx, node.fy, node.fz] = originalPins;
+          starmap.relaunchNodeOrbit(node, current.velocity);
         } else {
-          const settle = spring ?? { entries: [], last: 0, tolerance: .22 * current.unitsPerPixel };
-          for (const entry of settle.entries) entry.target = entry.rest;
-          if (rest !== point) {
-            const anchor = springEntry(node, 1);
-            settle.entries.push({ ...anchor, rest, target: rest, originalPins, damping: .62, stiffness: .18 });
-          } else {
-            [node.fx, node.fy, node.fz] = originalPins;
+          const pullDist = Math.hypot(
+            point[0] - current.home[0],
+            point[1] - current.home[1],
+            point[2] - current.home[2],
+          );
+          if (pullDist > 8 * current.unitsPerPixel && !motionPreference.matches) {
+            starmap.triggerPluckRipple(
+              node,
+              topology,
+              performance.now(),
+              Math.min(1.2, pullDist / Math.max(1e-4, current.range)),
+            );
           }
-          spring = { ...settle, last: 0, dragging: false, moving: true };
+          const rest = starReleasePoint(point, current.home, current.range, current.velocity);
+          if (motionPreference.matches) {
+            stopSpring();
+            paintPoint(node, rest);
+            [node.fx, node.fy, node.fz] = originalPins;
+          } else {
+            const settle = spring ?? { entries: [], last: 0, tolerance: 0.22 * current.unitsPerPixel };
+            for (const entry of settle.entries) {
+              for (let axis = 0; axis < 3; axis++) {
+                entry.target[axis] = entry.rest[axis];
+              }
+            }
+            const anchor = springEntry(node, 1);
+            settle.entries.push({
+              ...anchor,
+              rest,
+              target: [...rest],
+              velocity: current.velocity.map((v) => v * 0.45),
+              originalPins,
+              damping: 0.78,
+              stiffness: 0.17,
+            });
+            spring = { ...settle, last: 0, dragging: false, moving: true };
+          }
         }
         positionsDirty = true;
+      } else {
+        [node.fx, node.fy, node.fz] = originalPins;
       }
+      lastPausedKey = "";
       canvas.style.cursor = hovered ? "pointer" : "grab";
       if (canvas.hasPointerCapture(current.pointerId)) canvas.releasePointerCapture(current.pointerId);
     };
@@ -399,10 +486,11 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       pauseOrbit();
       if (event.button !== 0 || !event.isPrimary || drag) return;
       downPos = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
-      if (event.pointerType !== "mouse" || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+      if (!["mouse", "pen", "touch"].includes(event.pointerType) || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
       const node = pickAt(event);
       if (!node || ![node.x, node.y, node.z].every(Number.isFinite)) return;
       stopSpring(false);
+      const wasOrbiting = starmap.freezeNodeOrbit(node);
       const origin = new Vector3(node.x, node.y, node.z);
       graph.camera().getWorldDirection(dragNormal);
       dragPlane.setFromNormalAndCoplanarPoint(dragNormal, origin);
@@ -410,11 +498,25 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       dragOffset.copy(origin).sub(planePoint);
       const camera = graph.camera();
       const depth = -origin.clone().applyMatrix4(camera.matrixWorldInverse).z;
-      const unitsPerPixel = Math.max(.001, 2 * depth * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, graph.height()));
-      const range = Math.min(124, graph.height() * .19) * unitsPerPixel;
+      const unitsPerPixel = Math.max(0.001, 2 * depth * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, graph.height()));
+      const isolated = starmap.isIsolated(node.id);
+      const range = (isolated
+        ? Math.min(240, Math.max(150, graph.height() * 0.34))
+        : Math.min(135, Math.max(88, graph.height() * 0.16))) * unitsPerPixel;
       const point = readPoint(node);
-      drag = { node, pointerId: event.pointerId, moved: false, controlsEnabled: graph.controls().enabled,
-        originalPins: [node.fx, node.fy, node.fz], origin: point, home: dragHomes.get(node) ?? point, range, unitsPerPixel };
+      const home = isolated ? point : (nodeHomes.get(node) ?? point);
+      if (!isolated && !nodeHomes.has(node)) nodeHomes.set(node, home);
+      drag = {
+        node, pointerId: event.pointerId, moved: false, wasOrbiting, isolated,
+        controlsEnabled: graph.controls().enabled,
+        originalPins: [node.fx, node.fy, node.fz],
+        origin: home,
+        home,
+        pointerTarget: [...point],
+        velocity: [0, 0, 0],
+        lastFrameNow: 0,
+        range, unitsPerPixel,
+      };
       graph.controls().enabled = false;
       canvas.style.cursor = "grabbing";
       canvas.setPointerCapture(event.pointerId);
@@ -423,38 +525,29 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
     const onPointerMove = (event) => {
       pauseOrbit();
       if (drag?.pointerId === event.pointerId) {
-        if (Math.hypot(event.clientX - downPos.x, event.clientY - downPos.y) <= 5 && !drag.moved) return;
+        if (Math.hypot(event.clientX - downPos.x, event.clientY - downPos.y) <= 4 && !drag.moved) return;
         if (!setPointerRay(event) || !raycaster.ray.intersectPlane(dragPlane, planePoint)) return;
         planePoint.add(dragOffset);
-        const { node, origin } = drag;
+        const { node } = drag;
         if (!drag.moved) {
-          dragHomes.set(node, drag.home);
-          if (!motionPreference.matches) {
+          paintPoint(node, readPoint(node));
+          if (!motionPreference.matches && !drag.isolated) {
             const entries = [];
             for (const [id, distance] of chainDistances(node.id, topology.links, topology.nodes)) {
-              if (entries.length >= 56 || distance > 4) break;
+              if (entries.length >= 64 || distance > 3) break;
               const neighbor = topology.nodes.get(id);
               if (!readPoint(neighbor).every(Number.isFinite)) continue;
               const entry = springEntry(neighbor, distance);
-              paintPoint(neighbor, entry.rest);
+              paintPoint(neighbor, entry.point);
               entries.push(entry);
             }
-            spring = { entries, limit: maxPullPixels * drag.unitsPerPixel, tolerance: .22 * drag.unitsPerPixel,
+            spring = { entries, limit: maxPullPixels * drag.unitsPerPixel, tolerance: 0.22 * drag.unitsPerPixel,
               last: 0, dragging: true, moving: true };
           }
         }
         drag.moved = true;
         userMoved = true;
-        const target = resistStarPull(planePoint.toArray(), drag.home, drag.range);
-        paintPoint(node, target);
-        if (spring) {
-          const delta = target.map((value, axis) => value - origin[axis]);
-          const scale = Math.min(1, spring.limit / Math.max(.001, Math.hypot(...delta)));
-          for (const entry of spring.entries) {
-            for (let axis = 0; axis < 3; axis++) entry.target[axis] = entry.rest[axis] + delta[axis] * scale * entry.weight;
-          }
-          spring.moving = true;
-        }
+        drag.pointerTarget = resistStarPull(planePoint.toArray(), drag.home, drag.range);
         if (hovered !== node.id) { hovered = node.id; dirtyColors = true; }
         canvas.style.cursor = "grabbing";
         positionsDirty = true;
@@ -534,10 +627,29 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
 
     let frame;
     const controls = graph.controls();
+    const syncPausedOrbits = () => {
+      if (!orbitsReady) return;
+      const { highlight, selectedNode } = props.current;
+      const paused = new Set();
+      if (hovered) paused.add(hovered);
+      if (selectedNode?.id) paused.add(selectedNode.id);
+      if (drag?.node?.id) paused.add(drag.node.id);
+      for (const id of highlight.hits) paused.add(id);
+      for (const id of highlight.seeds) paused.add(id);
+      const key = [...paused].sort().join("|");
+      if (key !== lastPausedKey) {
+        lastPausedKey = key;
+        starmap.setPausedOrbits(paused);
+      }
+    };
     const draw = (now) => {
+      const dtSec = lastDrawNow ? Math.min(0.05, Math.max(0, (now - lastDrawNow) / 1000)) : 0;
+      lastDrawNow = now;
       const allowMotion = props.current.active && !document.hidden && !motionPreference.matches;
       starmap.updateStarBreathing(now, allowMotion);
+      if (allowMotion && orbitsReady) starmap.advanceOrbitTime(dtSec);
       if (topology) {
+        animateDrag(now);
         animateSpring(now);
         if (dirtyColors) {
           const { highlight, lens, selectedNode, colorByMachine, machineColors } = props.current;
@@ -554,13 +666,14 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
           dirtyColors = false;
           positionsDirty = true;
         }
+        syncPausedOrbits();
         if (positionsDirty) {
           starmap.syncPositions();
           positionsDirty = false;
         }
         starmap.updateLegendMotion(now, allowMotion);
         starmap.drawPulses(now, motion);
-        tips.draw(graph, topology);
+        tips.draw(graph, topology, starmap);
       }
       controls.autoRotate = Boolean(framed && allowMotion
         && !orbitGesture && !drag && !spring?.moving && !hovered && !props.current.selectedNode && now >= orbitAfter);
@@ -583,10 +696,16 @@ export default function MemoryGraph({ data, highlight, lens = null, selectedNode
       if (layoutRef) layoutRef.current = topology.nodes;
       if (hovered && !topology.nodes.has(hovered)) hovered = null;
       if (next.changed) {
+        orbitsReady = false;
+        lastPausedKey = "";
+        nodeHomes = new WeakMap();
         starmap.rebuild(topology);
         if (large) {
           // WebGL owns the stars and lines. Leave the main-thread force engine idle.
           if (!largeGraph) graph.graphData({ nodes: [], links: [] });
+          starmap.syncPositions();
+          starmap.initIsolatedOrbits(topology);
+          orbitsReady = true;
           frameGraph(!framed);
         } else {
           graph.cooldownTicks(topology.nodes.size > 600 ? 48 : 70);

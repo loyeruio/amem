@@ -10,6 +10,12 @@ const DEFAULT_WIKI: &str = "按主题把相关记忆合并为易查阅的条目�
 const EN_EXTRACTION: &str = "Extract information that will still help in later conversations. Prioritize verified causes and fixes, explicit decisions and constraints, and the user's durable preferences or corrections to a workflow.";
 const EN_MEMORY: &str = "Keep conclusions, the conditions under which they apply, and mistakes to avoid. Skip status updates, to-do lists, unverified guesses, greetings, and raw tool output.";
 const EN_WIKI: &str = "Group related memories into pages by topic. Keep exact commands, paths, ports, and error codes. When new evidence supersedes an earlier approach, move the original approach into a Superseded approaches section.";
+const DEFAULT_IMPRESSION_CARD: &str = "\
+从你和这位搭档遇到的一件小事里，挑一个能看出对方为人的细节。用「我」对「你」说话，把判断放在最顺口的位置。想让对方读完能知道，我看见了他怎样的判断力、耐心或用心。给没看过会话的朋友留一点前因。长句可以带一点解释、停顿或回想，短句用在自然想停的地方。\n\n\
+让肯定有着落。确实有哪里费劲，可以说清具体的取舍。语气跟着眼前那件事走，平实、克制或有一点打趣都可以。避开工作复盘、绩效评语、流行梗和固定的夸人句式。几张卡放在一起时，借各 Agent 的语气提示拉开观察角度和说话节奏。";
+const EN_IMPRESSION_CARD: &str = "\
+Pick a detail from working together that tells you something about this person. Speak as I to you, and put the judgment wherever it sounds natural. By the end, the person should know what kind of judgment, patience, or care you see in them. Give a friend who has never seen the conversation enough context to follow. Let a long sentence keep the explanation or pause it needs, and use a short one where you would naturally stop.\n\n\
+Give praise a specific footing. If something took extra effort, name the actual trade-off. Let the moment set the tone. Plainspoken, restrained, or gently playful can all fit. Skip recaps, performance-review language, memes, and stock compliments. Across a set, take a light cue from each Agent's voice and vary what it notices and how it tells it.";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum PromptLanguage {
@@ -36,6 +42,7 @@ pub(crate) struct PromptInstructions {
     pub extraction: String,
     pub memory: String,
     pub wiki: String,
+    pub impression_card: String,
 }
 
 impl Default for PromptInstructions {
@@ -51,6 +58,7 @@ impl PromptInstructions {
             extraction: language.text(EN_EXTRACTION, DEFAULT_EXTRACTION).into(),
             memory: language.text(EN_MEMORY, DEFAULT_MEMORY).into(),
             wiki: language.text(EN_WIKI, DEFAULT_WIKI).into(),
+            impression_card: language.text(EN_IMPRESSION_CARD, DEFAULT_IMPRESSION_CARD).into(),
         }
     }
 
@@ -59,6 +67,7 @@ impl PromptInstructions {
             (&mut self.extraction, EN_EXTRACTION, DEFAULT_EXTRACTION),
             (&mut self.memory, EN_MEMORY, DEFAULT_MEMORY),
             (&mut self.wiki, EN_WIKI, DEFAULT_WIKI),
+            (&mut self.impression_card, EN_IMPRESSION_CARD, DEFAULT_IMPRESSION_CARD),
         ] {
             if current.is_empty() || current.as_str() == english || current.as_str() == chinese {
                 *current = language.text(english, chinese).into();
@@ -76,6 +85,7 @@ pub(crate) struct PromptUpdate {
     extraction: Option<String>,
     memory: Option<String>,
     wiki: Option<String>,
+    impression_card: Option<String>,
 }
 
 impl PromptInstructions {
@@ -87,6 +97,11 @@ impl PromptInstructions {
             (&mut updated.extraction, update.extraction, defaults.extraction.as_str()),
             (&mut updated.memory, update.memory, defaults.memory.as_str()),
             (&mut updated.wiki, update.wiki, defaults.wiki.as_str()),
+            (
+                &mut updated.impression_card,
+                update.impression_card,
+                defaults.impression_card.as_str(),
+            ),
         ] {
             if let Some(next) = next {
                 let next = next.trim();
@@ -142,6 +157,37 @@ impl PromptSource {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_settings_localize_the_impression_card_default() {
+        let old: PromptInstructions = serde_json::from_value(json!({
+            "language": "zh-CN", "wiki": "保留核对过程。"
+        })).unwrap();
+        let source = PromptSource::new(old);
+        assert_eq!(source.read().impression_card, DEFAULT_IMPRESSION_CARD);
+        let english = source.read().localized(PromptLanguage::English);
+        assert_eq!(english.impression_card, EN_IMPRESSION_CARD);
+        assert_eq!(english.wiki, "保留核对过程。");
+    }
+
+    #[test]
+    fn impression_card_update_trims_resets_and_preserves_annotation_revision() {
+        let original = PromptInstructions::default();
+        let update = serde_json::from_value(json!({
+            "impression_card": "  说说合作里哪一次让你对我改观。  "
+        })).unwrap();
+        let edited = original.clone().updated(update).unwrap();
+        let chinese = edited.localized(PromptLanguage::Chinese);
+        assert_eq!(chinese.impression_card, "说说合作里哪一次让你对我改观。");
+        assert_eq!(chinese.annotation_revision(), original.annotation_revision());
+
+        let oversized = serde_json::from_value(json!({
+            "impression_card": "字".repeat(MAX_PROMPT_CHARS + 1)
+        })).unwrap();
+        assert!(chinese.clone().updated(oversized).is_none());
+        let reset = serde_json::from_value(json!({"impression_card": " "})).unwrap();
+        assert_eq!(chinese.updated(reset).unwrap().impression_card, DEFAULT_IMPRESSION_CARD);
+    }
 
     #[test]
     fn saved_wiki_instructions_preserve_annotation_progress() {

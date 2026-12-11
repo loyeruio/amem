@@ -35,6 +35,12 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
     },
+    /// Open the local workspace in your browser, starting it when needed
+    Open {
+        /// Override the configured loopback web port
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
     /// Preview or merge archived session evidence into an existing local database
     MergeArchive {
         #[arg(long)]
@@ -303,6 +309,9 @@ async fn main() -> Result<()> {
     if let Commands::Up { port } = command {
         return personal::start(cli.config, port).await;
     }
+    if let Commands::Open { port } = command {
+        return cli::workspace::open(cli.config, port).await;
+    }
     if let Commands::InstallMcp { agent, dry_run, data_dir, port } = &command {
         return cli::mcp_install::install(*agent, *dry_run, cli.config.as_deref(), data_dir.as_deref(), *port);
     }
@@ -319,7 +328,7 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Up { .. } => unreachable!("handled before legacy entry points"),
+        Commands::Up { .. } | Commands::Open { .. } => unreachable!("handled before legacy entry points"),
         Commands::MergeArchive { archive, target, apply } => cli::archive::merge(&archive, &target, apply),
         Commands::Hub { bind, data, ui } => hub::run(
             cfg,

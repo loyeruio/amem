@@ -13,6 +13,7 @@ export function exportReviews(reviews, corpus) {
       quote,
       role: safe(impression.role_badge) ? impression.role_badge : "",
       submittedAt: quote === cleanText(submission?.comment) ? submission.submitted_at : null,
+      generatedAt: impression.generated_at,
       archetype: /^[EI][NS][FT][JP]$/.test(code ?? "") ? {
         code,
         title: safe(archetype.title) ? archetype.title : "",

@@ -487,6 +487,7 @@ impl SharePrivacy {
             .map(|source| source.quote.clone());
 
         for item in &mut store.agent_impressions {
+            item.generated_at = None;
             item.role_badge.clear();
             item.card_comment.clear();
             item.card_angle.clear();

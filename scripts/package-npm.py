@@ -19,6 +19,7 @@ def package(artifacts: Path, output: Path) -> Path:
     files = {
         "package.json": (npm / "package.json", 0o644),
         "LICENSE": (root / "LICENSE", 0o644),
+        "NOTICE": (root / "NOTICE", 0o644),
         "README.md": (root / "README.md", 0o644),
         "bin/amem.js": (npm / "bin/amem.js", 0o755),
     }

@@ -1,5 +1,5 @@
 use super::{editorial::SharePrivacy, pi::ReadQuote, AgentImpression, RawSynthesis};
-use crate::{config::data_dir, quality::redact};
+use crate::{config::{data_dir, sha256_hex}, quality::redact};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -26,6 +26,7 @@ struct Checkpoint {
     model: String,
     reuse_evidence: bool,
     copy_revision: u32,
+    card_prompt_revision: String,
     previous_copy: BTreeMap<String, Value>,
     impressions: Vec<AgentImpression>,
     evidence: Vec<ReadQuote>,
@@ -53,7 +54,7 @@ impl Workspace {
         data_dir().join(if zh { "personal-insights-draft.zh-CN.json" } else { "personal-insights-draft.en.json" })
     }
 
-    pub(super) fn load(zh: bool, model: &str, reuse_evidence: bool) -> Self {
+    pub(super) fn load(zh: bool, model: &str, reuse_evidence: bool, card_instructions: &str) -> Self {
         let mut workspace = Self::open(Self::path(zh), model, reuse_evidence);
         workspace.chinese = zh;
         if workspace.checkpoint.copy_revision != COPY_REVISION {
@@ -64,7 +65,16 @@ impl Workspace {
             }
             workspace.checkpoint.copy_revision = COPY_REVISION;
         }
+        workspace.use_card_instructions(card_instructions);
         workspace
+    }
+
+    fn use_card_instructions(&mut self, instructions: &str) {
+        let revision = sha256_hex(instructions);
+        if self.checkpoint.card_prompt_revision != revision {
+            self.checkpoint.sections.remove("roundtable");
+            self.checkpoint.card_prompt_revision = revision;
+        }
     }
 
     fn open(file: PathBuf, model: &str, reuse_evidence: bool) -> Self {
@@ -257,6 +267,24 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_card_instructions_refresh_only_the_roundtable_draft() {
+        let path = std::env::temp_dir().join(format!("amem-persona-{}.json", Ulid::new()));
+        let mut workspace = Workspace::open(path.clone(), "test", true);
+        workspace.use_card_instructions("first draft style");
+        for section in SECTIONS {
+            workspace.checkpoint.sections.insert((*section).into(), json!({}));
+        }
+        workspace.persist().unwrap();
+        let mut resumed = Workspace::open(path, "test", true);
+        resumed.use_card_instructions("first draft style");
+        assert_eq!(resumed.completed_sections(), 3);
+        resumed.use_card_instructions("different style");
+        assert_eq!(resumed.section_names(), vec!["guidelines", "notes", "portrait"]);
+        assert!(resumed.synthesis().is_none());
+        resumed.finish().unwrap();
+    }
 
     #[test]
     fn resumes_partial_sections_and_keeps_unrelated_fields_out() {

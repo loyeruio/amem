@@ -11,6 +11,7 @@ const TOPIC_ICONS = {
   "model-options": Settings2,
   scenarios: BookOpen,
   sessions: History,
+  coverage: Network,
   notes: Layers2,
   observatory: Network,
   profile: Sparkles,

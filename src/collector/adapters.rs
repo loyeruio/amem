@@ -4,7 +4,7 @@ use crate::quality::{is_noise, omit_context};
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Take};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -92,9 +92,11 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
     if adapter == "trae-summary" {
         return Ok(Vec::new());
     }
-    if adapter == "dsh" && matches!(path.extension().and_then(|ext| ext.to_str()), Some("zstd" | "zst")) {
-        let turns = read_dsh_transcript(path, session_id)?;
-        if !turns.is_empty() { return Ok(turns); }
+    if adapter == "dsh" && is_zstd(path) {
+        if let Some(turns) = read_dsh_transcript(path, session_id)? { return Ok(turns); }
+    }
+    if adapter == "codex" && codex_rollout_stem(path).is_some() {
+        return read_codex_transcript(path, session_id, None);
     }
     if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
         if indexed_jsonl(adapter) {
@@ -103,9 +105,6 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
                 return Ok(parsed.turns);
             }
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
-        }
-        if adapter == "codex" {
-            return read_codex_transcript(path, session_id, None);
         }
         if adapter == "workbuddy" {
             let turns = read_visible_transcript(path, session_id, false)?;
@@ -137,16 +136,17 @@ pub(super) fn read_transcript_row(reader: &mut impl BufRead, row: &mut Vec<u8>) 
     }
 }
 
-fn read_dsh_transcript(path: &Path, session_id: &str) -> std::io::Result<Vec<TranscriptTurn>> {
+fn read_dsh_transcript(path: &Path, session_id: &str) -> io::Result<Option<Vec<TranscriptTurn>>> {
     let decoder = zstd::stream::read::Decoder::new(File::open(path)?)?;
     let mut reader = BufReader::with_capacity(128 * 1024, decoder);
     let mut row = Vec::new();
     let mut belongs_to_session = false;
     let mut turns = Vec::new();
     while read_transcript_row(&mut reader, &mut row)? {
-        let header = &row[..row.len().min(260)];
-        if !header.split(|byte| *byte == b'"').any(|key| matches!(key, b"session" | b"user/message" | b"assistant/message")) {
-            continue;
+        // Most native rows put the event type first. Other JSON field orders are valid too.
+        if let Some(rest) = row.strip_prefix(br#"{"type":""#) {
+            let kind = rest.split(|byte| *byte == b'"').next().unwrap_or_default();
+            if !matches!(kind, b"session" | b"user/message" | b"assistant/message") { continue; }
         }
         let Ok(record) = serde_json::from_slice::<Value>(row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row)) else { continue };
         let adapter = NativeAdapter::Dsh;
@@ -163,7 +163,32 @@ fn read_dsh_transcript(path: &Path, session_id: &str) -> std::io::Result<Vec<Tra
                 timestamp: transcript_timestamp(&record) });
         }
     }
-    Ok(turns)
+    Ok(belongs_to_session.then_some(turns))
+}
+
+fn is_zstd(path: &Path) -> bool {
+    matches!(path.extension().and_then(|ext| ext.to_str()), Some("zstd" | "zst"))
+}
+
+fn archive_rows(path: &Path, offset: u64, native: Option<NativeAdapter>) -> io::Result<(impl BufRead, u64, Option<String>, Option<String>)> {
+    let open = || {
+        zstd::stream::read::Decoder::new(File::open(path)?)
+            .map(|decoder| BufReader::with_capacity(128 * 1024, decoder))
+    };
+    let mut reader = open()?;
+    if offset == 0 {
+        return Ok((reader, 0, None, None));
+    }
+    let mut first = Vec::new();
+    (&mut reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', &mut first)?;
+    if let Some(remaining) = offset.checked_sub(first.len() as u64) {
+        if io::copy(&mut (&mut reader).take(remaining), &mut io::sink())? == remaining {
+            let header = String::from_utf8_lossy(&first);
+            return Ok((reader, offset, codex_workspace_from_header(&header),
+                native.and_then(|kind| kind.header_id(&header, path))));
+        }
+    }
+    Ok((open()?, 0, None, None))
 }
 
 fn harness_metadata(row: &Value) -> bool {
@@ -229,6 +254,13 @@ fn workbuddy_message_text(role: Option<&str>, text: &str) -> Option<String> {
     transcript_text(query)
 }
 
+pub(crate) fn user_keyword_text(text: &str) -> Option<String> {
+    if text.trim_start().starts_with("<teammate-message") {
+        return None;
+    }
+    transcript_text(text).filter(|text| !is_noise(text))
+}
+
 pub(super) fn workbuddy_workspace(workspace: Option<&str>) -> Option<&str> {
     let workspace = workspace?;
     let normalized = workspace.replace('\\', "/").to_ascii_lowercase();
@@ -245,31 +277,57 @@ pub(super) fn workbuddy_workspace(workspace: Option<&str>) -> Option<&str> {
 }
 
 fn read_visible_transcript(path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
-    readable_messages(path, session_id, codex, None)
+    readable_messages(BufReader::with_capacity(128 * 1024, File::open(path)?), path, session_id, codex)
+}
+
+pub(crate) fn codex_rollout_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".zst").or_else(|| name.strip_suffix(".zstd")).unwrap_or(name).strip_suffix(".jsonl")
+}
+
+pub(crate) fn open_codex_rollout(path: &Path) -> std::io::Result<Box<dyn Read>> {
+    let file = File::open(path)?;
+    if is_zstd(path) {
+        return Ok(Box::new(zstd::stream::read::Decoder::new(file)?));
+    }
+    Ok(Box::new(file))
+}
+
+struct CodexPrefix<R> {
+    reader: Take<R>,
+    last_byte: Option<u8>,
+}
+
+impl<R: Read> Read for CodexPrefix<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let length = self.reader.read(buffer)?;
+        if let Some(&last) = buffer[..length].last() {
+            self.last_byte = Some(last);
+        }
+        Ok(length)
+    }
 }
 
 pub(crate) fn read_codex_transcript(path: &Path, session_id: &str, end_offset: Option<u64>) -> std::io::Result<Vec<TranscriptTurn>> {
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-    if session_id.strip_prefix("codex:") != Some(stem) {
+    if codex_rollout_stem(path).is_none_or(|stem| session_id.strip_prefix("codex:") != Some(stem)) {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
     }
-    readable_messages(path, session_id, true, end_offset)
+    let reader = open_codex_rollout(path)?;
+    let Some(end) = end_offset else {
+        return readable_messages(BufReader::with_capacity(128 * 1024, reader), path, session_id, true);
+    };
+    // History offsets refer to decoded bytes, so both representations can be read in one pass.
+    let mut prefix = CodexPrefix { reader: reader.take(end), last_byte: None };
+    let turns = readable_messages(BufReader::with_capacity(128 * 1024, &mut prefix), path, session_id, true)?;
+    if prefix.reader.limit() != 0 || prefix.last_byte != Some(b'\n') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Codex history offset is not on a record boundary"));
+    }
+    Ok(turns)
 }
 
-fn readable_messages(path: &Path, session_id: &str, codex: bool, end_offset: Option<u64>) -> std::io::Result<Vec<TranscriptTurn>> {
+fn readable_messages(mut reader: impl BufRead, path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
     // Native logs can be large because they include tool output and context snapshots.
     // Reuse one record buffer and retain only visible user/assistant text.
-    let mut file = File::open(path)?;
-    if let Some(end) = end_offset {
-        let mut terminator = [0u8];
-        file.seek(SeekFrom::Start(end.checked_sub(1).ok_or(std::io::ErrorKind::InvalidData)?))?;
-        file.read_exact(&mut terminator)?;
-        if terminator != [b'\n'] {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Codex history offset is not on a record boundary"));
-        }
-        file.rewind()?;
-    }
-    let mut reader = BufReader::with_capacity(128 * 1024, file.take(end_offset.unwrap_or(u64::MAX)));
     let mut row = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut previous_event = false;
@@ -325,6 +383,15 @@ pub fn parse_log_delta(
 ) -> std::io::Result<ParsedLogDelta> {
     use super::project_logs::{CODEBUDDY, COSTRICT, IFLOW, KIMI, KIMI_WORK, QWEN};
     match adapter_name {
+        "codex" if is_zstd(path) && codex_rollout_stem(path).is_some() => {
+            // Old cursors on these paths counted compressed bytes. Start them at a record boundary.
+            const ARCHIVE_CURSOR: u64 = 1 << 52;
+            let previous = byte_offset.checked_sub(ARCHIVE_CURSOR);
+            let mut delta = parse_log(adapter_name, path, previous.unwrap_or(0), false)?;
+            delta.reset |= byte_offset > 0 && previous.is_none();
+            delta.new_offset += ARCHIVE_CURSOR;
+            Ok(delta)
+        }
         KIMI | KIMI_WORK => super::kimi::parse(adapter_name, path, byte_offset),
         super::antigravity::ADAPTER => super::antigravity::parse(path, byte_offset),
         super::cline::ADAPTER => super::cline::parse(path, byte_offset),
@@ -387,17 +454,25 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         None
     };
     let mut native_id = None;
-    let compressed = path.extension().and_then(|s| s.to_str()) == Some("zstd");
+    let stream_archive = (native == Some(NativeAdapter::Dsh) || codex && codex_rollout_stem(path).is_some()) && is_zstd(path);
+    let compressed = stream_archive || path.extension().and_then(|s| s.to_str()) == Some("zstd");
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let json_lines = [".jsonl", ".ndjson", ".jsonl.zstd", ".ndjson.zstd"]
+    let json_lines = [".jsonl", ".ndjson", ".jsonl.zstd", ".ndjson.zstd", ".jsonl.zst", ".ndjson.zst"]
         .iter()
         .any(|suffix| name.ends_with(suffix));
     let mut workspace_path = None;
-    let (mut buf, mut new_offset, start) = if compressed {
+    let mut archive = None;
+    let (mut buf, mut new_offset, start) = if stream_archive {
+        let (rows, start, workspace, id) = archive_rows(path, byte_offset, native)?;
+        archive = Some(rows);
+        workspace_path = workspace;
+        native_id = id;
+        (Vec::new(), start, start)
+    } else if compressed {
         let file = File::open(path)?;
         let decoder = zstd::stream::read::Decoder::new(file)?;
         let mut decoded = Vec::new();
@@ -464,10 +539,8 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         workspace_path = workbuddy_workspace(workspace_path.as_deref()).map(str::to_owned);
     }
 
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
+    let stem = if codex { codex_rollout_stem(path) } else { None }
+        .or_else(|| path.file_stem().and_then(|s| s.to_str())).unwrap_or("unknown");
     let mut chunks = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut previous_form: Option<String> = None;
@@ -477,7 +550,22 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
     let mut health = ParseActivity::default();
     let mut times = None;
 
-    for line in buf.split(|byte| *byte == b'\n') {
+    let mut plain_rows = buf.split(|byte| *byte == b'\n');
+    let mut row = Vec::new();
+    loop {
+        let line = if let Some(reader) = &mut archive {
+            row.clear();
+            let consumed = (&mut *reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', &mut row)?;
+            if consumed == 0 { break; }
+            new_offset += consumed as u64;
+            if consumed == TRANSCRIPT_RECORD_LIMIT && row.last() != Some(&b'\n') {
+                new_offset += reader.skip_until(b'\n')? as u64;
+                continue;
+            }
+            row.as_slice()
+        } else if let Some(next) = plain_rows.next() {
+            next
+        } else { break; };
         let text = if workbuddy {
             String::from_utf8_lossy(line)
         } else {
@@ -614,7 +702,7 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                     text
                 };
                 if !is_noise(text) && (!codex || !is_codex_receipt_text(text)) {
-                    if transcript {
+                    if transcript || (!stream_archive && role == Some("user")) {
                         if let Some(role @ ("user" | "assistant" | "tool")) = role {
                             let form = v.get("type").and_then(Value::as_str);
                             let sanitized = crate::quality::redact(text).into_owned();
@@ -1272,9 +1360,25 @@ mod tests {
     }
 
     #[test]
+    fn dsh_replays_reordered_archive_rows_and_recognizes_an_empty_native_session() {
+        let path = std::env::temp_dir().join(format!("amem-dsh-{}.ndjson.zst", ulid::Ulid::new()));
+        let write = |rows: String| fs::write(&path, zstd::stream::encode_all(rows.as_bytes(), 1).unwrap()).unwrap();
+        let header = "{\"type\":\"session\",\"id\":\"replay\"}\n";
+        write(format!("{header}{}\n", serde_json::json!({"type":"tool/result","data":{"text":"tool output"}})));
+        assert!(read_dsh_transcript(&path, "dsh:replay").unwrap().unwrap().is_empty());
+        let row = format!(r#"{{"padding":"{}","type":"user/message","data":{{"content":[{{"type":"text","text":"Read my archive"}}]}}}}"#, "x".repeat(600));
+        write(format!("{header}{row}\n"));
+        let turns = read_transcript("dsh", &path, "dsh:replay").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "Read my archive");
+        assert!(read_transcript("dsh", &path, "dsh:other").is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn parses_appended_zstd_frames_from_decoded_cursor() {
         let path = std::env::temp_dir().join(format!(
-            "amem-dsh-adapter-{}.jsonl.zstd",
+            "amem-dsh-adapter-{}.jsonl.zst",
             std::process::id()
         ));
         let file = File::create(&path).unwrap();

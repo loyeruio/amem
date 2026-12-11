@@ -24,7 +24,7 @@
 ## 能做什么
 
 - **一个二进制就能跑。** 原生 Rust，数据落到本机 SQLite（WAL）和 Markdown Wiki，省去 Docker、Postgres、Neo4j、Qdrant 和 Python 环境。实测 Windows x64 构建产物约 40 MiB。
-- **换工具，记忆接着用。** 自动发现 Claude Code、Codex、Cursor、Cline、Grok Build、DeepSeek Harness、WorkBuddy、CodeBuddy、Pi Agent、GitHub Copilot、Roo Code 的可读会话，以及 TRAE CN 的摘要，接入 MCP 就能查同一份记录。 也支持读取 Qoder、Qwen Code、Kimi Code CLI、iFlow CLI、CoStrict CLI、QClaw、千问办公、Kimi Work、OpenClaw、Hermes Agent、ZCode CLI、小米 MiMo Code 和 MiniMax Code 的本地原文。 [采集范围与 MCP 接入](./docs/ADAPTERS.md#文件适配器)
+- **跨工具查会话和记忆。** 可以在工作台或通过 MCP 查找已接入的本地会话和保存的记忆。[查看你的 Agent 支持范围](#哪些-agent-能读到会话原文)
 - **一条批注，可以回到那轮对话。** 有原文的会话可以逐轮读，带出处的批注能跳回对应消息，发现有出入就直接改或删。
 - **在星图里看见召回。** WebGL 3D 星图会点亮本次查询经过的路径，记忆、关键词和 Wiki 的关联一眼可见。
 - **默认存在本机。** 会话和记忆默认留在自己电脑上。有多设备需求，再配对 Hub 同步。 [Hub 与 Edge 配置](./docs/HUB_EDGE.md)
@@ -39,13 +39,15 @@
 
 ## 快速上手
 
-**1. 安装并启动** · Node.js 20+
+**1. 安装 Amem** · Node.js 20+
 
 ```sh
-npm i -g @loyeruio/amem && amem up
+npm i -g @loyeruio/amem
 ```
 
 npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm。macOS 用户可查看 GitHub Releases，或按下方步骤从源码构建。
+
+从 0.1.6 起，桌面全局安装时，只要 npm 允许运行安装脚本，Amem 就会在默认浏览器中打开。之后可运行 `amem open` 再次打开。想在终端前台运行，或使用早期版本时，运行 `amem up`。设置 `AMEM_NO_AUTO_OPEN=1` 可跳过安装时自动打开。
 
 **2. 接上你常用的工具**
 
@@ -72,9 +74,9 @@ npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm
 
 ### 让 Agent 给你写一条短评
 
-> 找一段我们一起做过事的会话，用你自己的口吻说一句你观察到的事。先让我看一眼，我同意后再用 `memory_submit_impression` 保存。
+> 就我们一起做过的事，用你自己的口吻说说你对我的印象。可以直接根据这次对话来写。先让我看一眼，我同意后再用 `memory_submit_impression` 保存。
 
-短评会显示在「AI 对你的印象」对应的 Harness 卡片上，可以点回所据的会话。
+这条短评会出现在「AI 印象」里该 Agent 的卡片上。如果它附了会话，你也可以从卡片打开出处。
 
 ### 换个 Agent，把做到一半的活接上
 
@@ -110,9 +112,21 @@ npm 包内置 Windows x64 和 Linux x64 二进制，安装和更新只访问 npm
 
 ### 先从工作台开始
 
-1. 打开[本地工作台](http://127.0.0.1:47319/)，在「会话」里选一个项目和一段对话，逐轮查看原文。如果少了某个工具的会话，到「个人设置 → Harness 目录」检查采集位置。
+1. 打开[本地工作台](http://127.0.0.1:47319/)，在「会话」里选一个项目和一段对话，逐轮查看原文。如果少了某个工具的会话，到「个人设置 → Agent 来源」检查采集位置。
 2. 遇到值得留住的结论，可以给那一轮加批注。到「记忆观测台」用关键词查已保存的记忆，打开结果可以回看出处。星图会随记忆和 Wiki 的积累逐渐丰富。
 3. 想在正在用的编程工具里接着做，按上面的命令接入 MCP，问 Agent「上次这个决策是怎么定的？把原话也找出来」。Agent 可以用 `session_search` 找会话、用 `session_read` 查原文，再用 `memory_remember` 保存你确认过的结论。
+
+### 哪些 Agent 能读到会话原文？
+
+打开「个人设置 → Agent 来源」，就能看到本机发现的 Agent 和已索引的会话数。「已读到原文」表示实际打开了一段会话并读到对话；「原文已建索引，待抽查」表示以前读到过，可以点「抽查一段」核对当前文件。如果只剩索引，可在「编辑采集路径」里检查日志目录或数据库是否搬过家。检查在本机完成，无需配置模型。
+
+| 本地历史支持范围 | Agent 与具体限制 |
+| --- | --- |
+| 可读取支持格式的逐轮对话 | Claude Code、Codex、Cursor、Grok Build、DeepSeek Harness、Gemini CLI、Antigravity、Kiro、OpenCode、GitHub Copilot、Cline、WorkBuddy、CodeBuddy、Qoder、Qwen Code、千问办公、Kimi Code CLI、Kimi Work、iFlow CLI、CoStrict CLI、QClaw、OpenClaw、Hermes Agent、ZCode CLI、MiMo Code 和 MiniMax Code。Codex 和 DeepSeek Harness 支持直接读取相应的 Zstandard 归档。 |
+| 仅有部分历史，或取决于日志格式 | TRAE 接入本地摘要。Claude Code 只剩历史输入文件时，仅能读到你的发言。Pi Agent 和 Roo Code 有采集路径，能否逐轮阅读取决于记录格式；Pi 还可通过 Amem 生命周期 Hook 同步。 |
+| 尚无专用本地读取器 | 豆包办公、钉钉悟空、百度 Comate、通义灵码和 TRAE CLI 暂无专用本地读取器。ChatGPT 网页版和 DeepSeek 网页版的云端历史也不在本机采集范围内。安装 MCP 不会自动导入该客户端的聊天历史。 |
+
+**只要 Agent 能调用 MCP**，它就可以用自己的模型查已有记忆，经你确认后用 `memory_remember` 保存项目决定，即使 Amem 还没有索引它自己的会话。封闭 Agent 即使没有本地日志，也能在你确认后用 `memory_submit_impression` 写署名短评。到「AI 印象 → 各 AI 的印象」即可查看，也可以分享它的卡片。有自己的已索引会话时可附上出处。逐轮批注（`session_save_annotation`）需要能核验的原文；新建会话 Wiki（`session_save_wiki`）需要已有的已索引会话和你确认过的草稿。Amem 内置的跨 AI 综合画像生成使用在 Amem 中配置的语言模型。[本地格式与路径](./docs/ADAPTERS.md#文件适配器)
 
 ### 配不配置模型，有什么区别？
 

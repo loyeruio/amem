@@ -330,6 +330,10 @@ pub struct GraphNode {
     pub status: Option<String>,
     pub base_activation: f32,
     pub degree: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browse_keyword: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_mentions: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -382,6 +386,8 @@ pub struct HookIngestRequest {
     #[serde(default)]
     pub mission: Option<String>,
     pub payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,7 +494,8 @@ pub(crate) const AGENT_COMMENT_PATH: &str = "/v1/personal/insights/agent-comment
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct AgentCommentSubmission {
-    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub turn_index: Option<usize>,
     pub comment: String,
     #[serde(default)]

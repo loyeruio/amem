@@ -235,7 +235,7 @@ function drawImpressions(ctx, data, palette, theme, foil) {
   oneLine(ctx, role, LEFT + 83, 184, WIDTH - 83, 17, 13, palette.muted, 550);
   ruleLine(ctx, LEFT, 226, LEFT + WIDTH, 226, palette.line);
 
-  paint(ctx, "“", LEFT - 4, 324, 96, palette.accent, 500, "Georgia, serif");
+  if (!foil) paint(ctx, "“", LEFT - 4, 324, 96, palette.accent, 500, "Georgia, serif");
   const body = quote.replace(/^[“「『]|[”」』]$/gu, "");
   const baseline = 374;
   const bottom = archetype ? 632 : 758;
@@ -253,7 +253,7 @@ function drawImpressions(ctx, data, palette, theme, foil) {
   if (archetype) {
     ruleLine(ctx, LEFT, 664, LEFT + WIDTH, 664, palette.line);
     paint(ctx, t("MBTI archetype"), LEFT, 697, 14, palette.accent, 640);
-    paint(ctx, archetype.code, LEFT - 1, 755, 55, palette.ink, 650, MONO);
+    if (!foil) paint(ctx, archetype.code, LEFT - 1, 755, 55, palette.ink, 650, MONO);
     oneLine(ctx, archetype.title, LEFT + 163, 751, WIDTH - 163, 24, 16, palette.muted, 550);
   }
   ruleLine(ctx, LEFT, 803, LEFT + WIDTH, 803, palette.line);
@@ -299,12 +299,32 @@ function drawRules(ctx, data, palette, theme) {
   });
 }
 
-export function drawShareMaterial(canvas, theme, pose, foil) {
+function foilLettering(ctx, review, foil, { pitch, yaw }) {
+  const offset = yaw * 6 - pitch * 3;
+  const hue = foil.hue + pitch;
+  const shade = `hsl(${hue} 23% ${foil.dark ? 76 : 24}%)`;
+  ctx.save();
+  const stamp = (value, x, y, size, weight, family) => {
+    const shine = ctx.createLinearGradient(x + offset - 74, y - size, x + offset + 180, y);
+    shine.addColorStop(0, shade);
+    shine.addColorStop(.38, shade);
+    shine.addColorStop(.52, `hsl(${foil.secondary} 38% ${foil.dark ? 97 : 49}%)`);
+    shine.addColorStop(.64, shade);
+    shine.addColorStop(1, shade);
+    paint(ctx, value, x, y, size, shine, weight, family);
+  };
+  stamp("“", LEFT - 4, 324, 96, 500, "Georgia, serif");
+  if (review.archetype) stamp(review.archetype.code, LEFT - 1, 755, 55, 650, MONO);
+  ctx.restore();
+}
+
+export function drawShareMaterial(canvas, theme, pose, foil, review) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
   ctx.setTransform(canvas.width / SHARE_WIDTH, 0, 0, canvas.height / SHARE_HEIGHT, 0, 0);
   ctx.lineWidth = 1;
   background(ctx, PALETTES[theme], pose, theme === "foil" ? foil : null);
+  if (theme === "foil" && foil && review) foilLettering(ctx, review, foil, pose);
   return ctx;
 }
 
@@ -324,9 +344,10 @@ export function drawShareArtwork(canvas, theme, mode, data, foil) {
     ? data.t("In {0}’s eyes", [harnessBrand(data.review.agent).label])
     : mode === "impressions" ? data.t("Agent impressions") : "AI COLLABORATION CHARTER",
     LEFT, 77, 14, palette.accent, 700, MONO);
-  const stamp = data.review?.submittedAt
+  const date = data.review?.submittedAt ?? data.review?.generatedAt;
+  const stamp = date
     ? new Intl.DateTimeFormat(data.language, { year: "numeric", month: "short", day: "numeric" })
-      .format(new Date(data.review.submittedAt * 1000))
+      .format(new Date(date * 1000))
     : data.generated;
   if (stamp) {
     ctx.save();
@@ -342,8 +363,8 @@ export function drawShareArtwork(canvas, theme, mode, data, foil) {
   }
 }
 
-export function drawShareCard(canvas, theme, artwork, pose, foil) {
-  const ctx = drawShareMaterial(canvas, theme, pose, foil);
+export function drawShareCard(canvas, theme, artwork, pose, foil, review) {
+  const ctx = drawShareMaterial(canvas, theme, pose, foil, review);
   if (!ctx) throw new Error("Canvas 2D is unavailable");
   ctx.drawImage(artwork, 0, 0, SHARE_WIDTH, SHARE_HEIGHT);
 }
