@@ -26,15 +26,33 @@
 .guide-hero p { max-width: 63ch; margin: 10px 0 0; color: var(--muted); }
 .guide-topic {
   min-height: min(390px, 52dvh);
-  padding: clamp(20px, 5cqi, 48px);
+  padding: clamp(20px, 4.5cqi, 42px) clamp(20px, 5cqi, 48px) 22px;
   background: radial-gradient(ellipse at 97% 0%, var(--persona-hero-glow), transparent 65%), var(--surface);
 }
 .guide-topic-icon {
   display: grid; place-items: center; width: 42px; height: 42px;
-  margin-bottom: 16px; border: 1px solid var(--line); border-radius: 12px;
+  border: 1px solid var(--line); border-radius: 12px;
   background: var(--accent-pale); color: var(--persona-accent);
 }
-.guide-topic h2 { margin-bottom: 16px; font-size: clamp(21px, 3.7cqi, 32px); }
+.guide-chapter {
+  display: flex; align-items: center; gap: 12px; margin-bottom: 16px;
+  color: var(--persona-accent); font-size: 13px; font-weight: 600;
+}
+.user-guide .persona-deck-stage { overflow-clip-margin: 10px; }
+.guide-lead { margin: 0 0 18px; color: var(--muted); }
+.guide-section-actions:empty { display: none; }
+.guide-pager {
+  display: flex; align-items: center; gap: 12px; border-top: 1px solid var(--line);
+  margin-top: 24px; padding-top: 14px;
+}
+.guide-pager .text-button { flex: none; padding-inline: 0; font-size: 13px; color: var(--muted); }
+.guide-pager .guide-forward {
+  flex: 0 1 auto; min-width: 0; margin-left: auto; text-align: right;
+  white-space: normal; color: var(--persona-accent); line-height: 1.5;
+}
+.guide-pager .text-button:hover { color: var(--ink); }
+.guide-pager .text-button span { font-size: 16px; }
+.guide-topic h2 { margin-bottom: 10px; font-size: clamp(21px, 3.7cqi, 32px); }
 .guide-entries {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

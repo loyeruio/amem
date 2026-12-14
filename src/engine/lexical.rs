@@ -154,7 +154,7 @@ impl LexicalIndex {
                     )
                 })
                 .collect::<HashMap<_, _>>(),
-            None => analyze(body, MAX_QUERY_CHARS),
+            None => question_terms(body),
         };
         let exact_count = keywords.map(|_| terms.len());
         let documents = self.lengths.len() as f32;
@@ -206,6 +206,7 @@ impl LexicalIndex {
             }
         }
 
+        let ascii_query = body.is_ascii();
         let mut ranked = Vec::new();
         for (node, item) in evidence {
             if exact_count.is_some_and(|count| item.words != count) {
@@ -215,7 +216,9 @@ impl LexicalIndex {
                 continue;
             };
             let coverage = item.coverage / query_weight;
-            let independent_matches = if in_scope {
+            let independent_matches = if ascii_query {
+                item.words >= 2 && coverage >= if in_scope { 0.45 } else { 0.65 }
+            } else if in_scope {
                 item.han_words >= 1 && (item.words + item.concepts >= 2 || item.fragments >= 3)
                     || item.concepts >= 2 && (item.words >= 1 || item.concepts >= 3)
                     || item.fragments >= 5
@@ -244,6 +247,10 @@ impl LexicalIndex {
             }
             let concept_bonus = if item.concepts >= 2 {
                 0.13 * concept_coverage
+            } else if in_scope && item.concepts == 1 && item.words >= 2 {
+                // Prefer a whole matching concept over an incidental shared
+                // word once multiple literal terms locate the subject.
+                0.06 * concept_coverage
             } else {
                 0.0
             };
@@ -280,6 +287,114 @@ fn stable_order(node: NodeRef) -> (u8, u32) {
 
 pub(crate) fn has_han(text: &str) -> bool {
     text.chars().any(is_han)
+}
+
+pub(crate) fn lookup_terms(text: &str) -> Vec<String> {
+    lookup_plan(text).0
+}
+
+// In an explicit contrast a rejected alternative should not get a
+// positive vote. Only drop complete, short correction clauses when another
+// alternative is named. Preserve questions ("是不是"), negated requirements,
+// identifiers, and generic statements like "不要删除原文".
+pub(crate) fn focus_question(query: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !["不是", "不要", "别查", "不看"].iter().any(|w| query.contains(w)) {
+        return Cow::Borrowed(query);
+    }
+    let mut result = String::new();
+    let mut removed = false;
+    for clause in query.split_inclusive(['，', ',', '。', '；', ';']) {
+        let trimmed = clause.trim().trim_end_matches(['，', ',', '。', '；', ';']).trim();
+        let negative = ["不是", "我不要", "不要", "别查", "不看"].iter()
+            .find_map(|prefix| trimmed.strip_prefix(prefix))
+            .map(|s| s.trim_end_matches('的').trim());
+        // Limit implicit alternatives to unambiguous paired client terms.
+        // Other noun phrases need an explicit correction marker.
+        if negative.is_some_and(|noun| {
+            (2..=8).contains(&noun.chars().count()) && noun.chars().all(is_han)
+                && (COMPETING.iter().any(|(a,b)|
+                    (*a == noun && query.contains(b)) || (*b == noun && query.contains(a)))
+                    || trimmed.starts_with("不是") && ["要的是", "找的是", "查的是", "而是"].iter().any(|m| query.contains(m)))
+        }) {
+            removed = true;
+            result.push(' ');
+        } else {
+            result.push_str(clause);
+        }
+    }
+    if removed && result.chars().any(char::is_alphanumeric) { Cow::Owned(result) } else { Cow::Borrowed(query) }
+}
+
+const COMPETING: &[(&str,&str)] = &[
+    ("移动端","桌面端"), ("手机端","电脑端"), ("客户端","服务端"),
+    ("前端","后端"), ("测试环境","生产环境"), ("导入","导出"), ("上传","下载"),
+];
+
+// Conversational padding otherwise consumes most of the limited FTS probes
+// and dilutes BM25 coverage. Keep literal keyword search and stored text intact.
+fn question_terms(text: &str) -> HashMap<String, Term> {
+    static FRAME: OnceLock<Regex> = OnceLock::new();
+    let text: String = text.chars().take(MAX_QUERY_CHARS).collect();
+    if !has_han(&text) || text.chars().count() < 10 && !text.contains(['，', ',']) {
+        return analyze(&text, MAX_QUERY_CHARS);
+    }
+    let frame = FRAME.get_or_init(|| Regex::new(concat!(
+        "麻烦|能不能|能否|帮我|帮忙|请问|有没有|我印象里|记不记得|还记得|我记得|",
+        "回忆一下|确认一下|查一下|看一下|想问一下|当时|上次|的时候|怎么定的|",
+        "是什么|为什么[要会]?|怎么回事|哪一个|这个|那个|来着"
+    )).unwrap());
+    analyze(&frame.replace_all(&focus_question(&text), " "), MAX_QUERY_CHARS)
+}
+
+// A concept is one piece of evidence even if several of its aliases occur.
+// Restrict expansion to labels already used by the local lexical index.
+pub(crate) fn concept_labels(key: &str) -> Option<&'static [&'static str]> {
+    CONCEPTS.iter().find(|(name, _)| *name == key).map(|(_, labels)| *labels)
+}
+
+// A long numbered reference is more specific than surrounding prose.
+// Leave short product names, protocol versions and numbers alone.
+pub(crate) fn numbered_reference(token: &str) -> bool {
+    let stem = token.trim_end_matches(|c: char| c.is_ascii_digit());
+    token.len() <= 64 && token.len() - stem.len() >= 4
+        && stem.len() >= 2 && stem.bytes().all(|c| c.is_ascii_alphabetic() || matches!(c,b'_' | b'-'))
+        && stem.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+pub(crate) fn lookup_plan(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut terms: Vec<_> = question_terms(question_body(text)).into_iter().collect();
+    terms.sort_by(|(a,x),(b,y)| y.kind.weight().total_cmp(&x.kind.weight())
+        .then_with(|| b.len().cmp(&a.len())).then_with(|| a.cmp(b)));
+    let mut anchors: Vec<_> = terms.iter()
+        .filter(|(_, t)| matches!(t.kind, TermKind::Word | TermKind::Identifier | TermKind::Concept))
+        .map(|(s,_)| s.clone()).take(16).collect();
+    let mut keys: Vec<_> = terms.into_iter().map(|(s,_)| s).take(16).collect();
+    if let Some(words) = keyword_terms(text) {
+        for w in words.into_iter().rev() {
+            if !anchors.contains(&w) { anchors.insert(0, w.clone()); }
+            if !keys.contains(&w) {keys.insert(0,w);}
+        }
+    }
+    (keys, anchors)
+}
+
+// Only the derived FTS field is augmented. Returned text always comes from the source row.
+pub(crate) fn index_body(text: &str, workspace: Option<&str>) -> String {
+    let mut result = text.to_owned();
+    if let Some(ws) = workspace {
+        result.push_str(" amemws");
+        result.push_str(&hex::encode(ws));
+    }
+    if has_han(text) {
+        let mut terms: Vec<_> = analyze(text, MAX_DOCUMENT_CHARS).into_keys().collect();
+        terms.sort_unstable();
+        for term in terms.into_iter().filter(|s| has_han(s) || s.starts_with('@')).take(512) {
+            result.push(' ');
+            result.push_str(&term);
+        }
+    }
+    result
 }
 
 pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
@@ -350,7 +465,7 @@ pub(crate) fn technical_anchors(query: &str) -> Vec<String> {
     let query: String = query.chars().map(normalize_ascii).collect();
     query.split(|ch| !identifier_char(ch))
         .map(|token| token.trim_matches(['-', '/', '_', '.']))
-        .filter(|token| is_file_identifier(token) || token.strip_prefix('p').is_some_and(|p| {
+        .filter(|token| is_file_identifier(token) || numbered_reference(token) || token.strip_prefix('p').is_some_and(|p| {
             (2..=4).contains(&p.len()) && p.bytes().all(|ch| ch.is_ascii_digit())
         }))
         .map(str::to_owned).collect()
@@ -566,6 +681,9 @@ const CONCEPTS: &[(&str, &[&str])] = &[
         "@auth",
         &[
             "鉴权",
+            "校验凭据",
+            "凭证校验",
+            "凭证检查",
             "认证",
             "授权",
             "未授权",
@@ -612,6 +730,8 @@ const CONCEPTS: &[(&str, &[&str])] = &[
             "bearer",
         ],
     ),
+    ("@desktop_client", &["桌面端", "电脑端", "电脑上", "桌面客户端", "desktop client"]),
+    ("@mobile_client", &["移动端", "手机端", "手机上", "移动客户端", "mobile client"]),
     ("@daemon", &["守护进程", "服务进程", "daemon"]),
     (
         "@deployment",

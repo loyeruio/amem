@@ -189,21 +189,34 @@ impl Replication {
         Ok(db)
     }
 
-    pub fn capture(&self, machine: &str) -> Result<()> {
+    /// AUTOINCREMENT survives acknowledgement of the entire queue.
+    pub(crate) fn frontier(path: &Path) -> Result<i64> {
+        if !path.is_file() { return Ok(0); }
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sync_outbox')",
+            [], |r| r.get::<_, bool>(0))? { return Ok(0); }
+        Ok(db.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='sync_outbox'),0)",
+            [], |r| r.get(0))?)
+    }
+
+    pub(crate) fn pending_count(&self, machine: &str) -> Result<usize> {
+        let (pushed, _) = self.cursors(machine)?;
+        Ok(self.connect()?.query_row(
+            "SELECT COUNT(*) FROM (SELECT seq FROM sync_outbox WHERE seq>?1 LIMIT 1001)",
+            [pushed], |r| r.get(0))?)
+    }
+
+    pub fn capture(&self, machine: &str, base: Option<i64>) -> Result<()> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let bound: Option<String> = tx
-            .query_row("SELECT machine_id FROM sync_state LIMIT 1", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        ensure!(
-            bound.as_deref().is_none_or(|id| id == machine),
-            "memory database is bound to another machine"
-        );
+        if base.is_none() {
+            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sync_state WHERE machine_id!=?1)
+                AND NOT EXISTS(SELECT 1 FROM sync_state WHERE machine_id=?1)", [machine], |r| r.get::<_,bool>(0))?,
+                "memory database is bound to another machine");
+        }
         tx.execute(
-            "INSERT OR IGNORE INTO sync_state(machine_id) VALUES (?1)",
-            [machine],
+            "INSERT OR IGNORE INTO sync_state(machine_id,pushed) VALUES (?1,?2)",
+            params![machine, base.unwrap_or(0)],
         )?;
         tx.execute_batch(include_str!("edge_capture.sql"))?;
         tx.commit()?;
@@ -373,12 +386,12 @@ impl Replication {
         Ok(page)
     }
 
-    pub fn apply_page(&self, machine: &str, page: Page) -> Result<bool> {
+    pub fn apply_page(&self, cursor_key: &str, machine: &str, page: Page) -> Result<bool> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pulled: i64 = tx.query_row(
             "SELECT pulled FROM sync_state WHERE machine_id=?1",
-            [machine],
+            [cursor_key],
             |r| r.get(0),
         )?;
         let mut changed = false;
@@ -392,7 +405,7 @@ impl Replication {
         }
         tx.execute(
             "UPDATE sync_state SET pulled=MAX(pulled,?2) WHERE machine_id=?1",
-            params![machine, page.cursor],
+            params![cursor_key, page.cursor],
         )?;
         tx.commit()?;
         Ok(changed)
@@ -480,7 +493,7 @@ fn apply(
                 tx.execute("UPDATE sessions SET rolling_digest=substr(?1,1,400), last_active_at=max(last_active_at,?2)
                     WHERE session_id=?3 AND last_active_at<=?2", params![line,created_at,session])?;
             }
-            tx.execute("INSERT INTO memories_fts(target_type,target_id,compact_text) VALUES ('memory',?1,?2)", params![id,line])?;
+            tx.execute("INSERT INTO memories_fts(target_type,target_id,compact_text) VALUES ('memory',?1,?2)", params![id,crate::engine::lexical::index_body(line, workspace.as_deref())])?;
             if let Some(delta) = graph_delta.as_deref_mut() {
                 delta.memories.push(StoredMemoryRow {
                     id: id.clone(),
@@ -564,9 +577,11 @@ fn apply(
                     [&rid],
                 )?;
                 if status != "archived" {
+                    let workspace: Option<String> = tx.query_row(
+                        "SELECT workspace_hash FROM memories WHERE id=?1", [&rid], |r| r.get(0))?;
                     tx.execute(
                         "INSERT INTO memories_fts(target_type,target_id,compact_text) VALUES ('memory',?1,?2)",
-                        params![rid, line],
+                        params![rid, crate::engine::lexical::index_body(line, workspace.as_deref())],
                     )?;
                 }
             }

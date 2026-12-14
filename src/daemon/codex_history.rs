@@ -1,4 +1,5 @@
-use crate::collector::adapters::{codex_rollout_stem, open_codex_rollout, read_codex_transcript, TranscriptTurn};
+use super::project_review::pages::read_codex_transcript;
+use crate::collector::adapters::{codex_rollout_stem, open_codex_rollout, TranscriptTurn};
 use crate::config::AppConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

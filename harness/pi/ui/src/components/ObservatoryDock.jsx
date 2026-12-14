@@ -1,4 +1,5 @@
 import { useT } from "../i18n/index.js";
+import { X } from "../icons.js";
 import { starTints } from "./starmapPaths.js";
 
 const groups = [
@@ -8,13 +9,39 @@ const groups = [
 ];
 
 export default function ObservatoryDock({
-  status, statusDetail, live, active, onOpenActivity, legend, onPin, onPreview, harnesses, machines, hint, onClear, clearLabel,
+  status, statusDetail, live, active, onOpenActivity, legend, activeLegend, visibleCount, onPin, onPreview, harnesses, machines, hint, onClear, clearLabel,
 }) {
-  const { t } = useT();
-  const items = [...groups, ...harnesses.map((source) => ({
+  const { t, language } = useT();
+  const en = language === "en";
+  const pinned = legend && legend.key === activeLegend?.key;
+  const sources = [...harnesses.map((source) => ({
     key: "harness:" + source.id, kind: "harness", value: source.id, label: source.label, color: source.color,
   })), ...machines];
+  const label = (item) => item.kind === "type" ? t(item.label) : item.label;
+  const chip = (item) => (
+    <button key={item.key} type="button" className="obs-legend-chip"
+      style={{ "--legend-color": item.color }} data-kind={item.kind}
+      aria-pressed={legend?.key === item.key}
+      onFocus={(event) => { if (event.target.matches(":focus-visible")) onPreview(item); }}
+      onBlur={() => onPreview(null)}
+      onPointerEnter={(event) => { if (event.pointerType === "mouse") onPreview(item); }}
+      onPointerLeave={() => onPreview(null)}
+      onClick={() => { onPreview(null); onPin(legend?.key === item.key ? null : item); }}>
+      {item.kind === "type" ? <i className={"star-key " + item.value} style={{ "--star-tint": item.color }} aria-hidden="true"><b /></i>
+        : <i className="obs-legend-line" aria-hidden="true" />}
+      <span>{label(item)}</span>
+    </button>
+  );
   return <div className="observatory-dock obs-glass" role="group" aria-label={t("图例与召回状态")}>
+    {activeLegend && <div className="obs-legend-readout obs-glass" style={{ "--legend-color": activeLegend.color }}>
+      <span role="status">
+        <strong>{label(activeLegend)}</strong>
+        <span>{visibleCount.toLocaleString(language)} {en ? (visibleCount === 1 ? "node" : "nodes") : "个节点"}</span>
+        <span>{pinned ? (en ? "Pinned" : "已固定") : (en ? "Click to pin" : "点击固定")}</span>
+      </span>
+      {pinned && <button type="button" className="icon-button" aria-label={en ? "Unpin legend" : "解除固定"}
+        onClick={() => { onPreview(null); onPin(null); }}><X size={14} /></button>}
+    </div>}
     <div className="obs-dock-status">
       <button type="button" className="obs-status-button" title={statusDetail ?? status} onClick={onOpenActivity}>
         <i className="obs-status-pulse" data-live={live} data-active={active} aria-hidden="true" />
@@ -24,22 +51,14 @@ export default function ObservatoryDock({
     </div>
     <span className="obs-dock-divider" aria-hidden="true" />
     <div className="obs-legend-scroll" role="group" aria-label={t("Filter star map by legend")}>
-      {items.map((item) => <button key={item.key} type="button" className="obs-legend-chip"
-        style={{ "--legend-color": item.color }} data-kind={item.kind}
-        title={item.kind === "type" ? t(item.label) : item.label} aria-pressed={legend?.key === item.key}
-        onFocus={(event) => { if (event.target.matches(":focus-visible")) onPreview(item); }}
-        onBlur={() => onPreview(null)}
-        onPointerEnter={(event) => { if (event.pointerType === "mouse") onPreview(item); }}
-        onPointerLeave={() => onPreview(null)}
-        onClick={() => { onPreview(null); onPin(legend?.key === item.key ? null : item); }}>
-        {item.kind === "type" ? <i className={"star-key " + item.value} style={{ "--star-tint": item.color }} aria-hidden="true"><b /></i>
-          : <i className="obs-legend-line" aria-hidden="true" />}
-        <span>{item.kind === "type" ? t(item.label) : item.label}</span>
-      </button>)}
+      <div className="obs-legend-types">{groups.map(chip)}</div>
+      {sources.length > 0 && <div className="obs-legend-sources">{sources.map(chip)}</div>}
     </div>
     <span className="obs-help">
       <button type="button" aria-label={t("Graph controls")} aria-describedby="observatory-controls-hint">?</button>
-      <span id="observatory-controls-hint" role="tooltip">{hint}</span>
+      <span id="observatory-controls-hint" role="tooltip">{hint}<br />
+        {en ? "Hover to preview a source. Click to pin, then click again or press Esc to clear." : "悬停图例预览，点击固定。再点一次或按 Esc 解除。"}
+      </span>
     </span>
   </div>;
 }

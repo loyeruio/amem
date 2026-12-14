@@ -1,4 +1,8 @@
 mod continuation;
+mod evidence;
+mod project_context;
+mod project_review;
+mod review_analysis;
 pub(crate) mod codex_history;
 pub mod desk;
 pub(crate) mod keyword_origins;

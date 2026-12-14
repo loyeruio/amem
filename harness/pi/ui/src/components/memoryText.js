@@ -9,6 +9,17 @@ const reminder = /^<system-reminder(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?>[\s\S]*?
 const taskNotice = /^<task-notification(?:\s[^>]*)?>[\s\S]*?(?:<\/task-notification>|$)\s*/u;
 const attachedContext = /^(?:<(environment_context|app-context|permissions instructions|manually_attached_skills|skills_instructions|in-app-browser-context)\b[^>]*>[\s\S]*?(?:<\/\1>|$)\s*)/u;
 
+// Older WorkBuddy indexes may still contain the protocol envelope. Keep the
+// source turn untouched because its original bytes are hashed for annotations.
+export function displayUserQuery(agent, text, role = "user") {
+  if (role !== "user" || agent?.toLowerCase() !== "workbuddy" || typeof text !== "string") return text;
+  const wrapped = text.trim();
+  if (!wrapped.startsWith("<user_query>") || !wrapped.endsWith("</user_query>")) return text;
+  const body = wrapped.slice("<user_query>".length, -"</user_query>".length);
+  if (!body.trim() || /<\/?user_query>/u.test(body)) return text;
+  return body;
+}
+
 export function cleanText(value) {
   let text = typeof value === "string" ? value.trim() : "";
   let last;

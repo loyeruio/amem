@@ -35,6 +35,9 @@ type Api<T> = Result<T, (StatusCode, String)>;
 #[derive(Deserialize)]
 pub(crate) struct EditPage {
     content: Option<String>,
+    review_hash: Option<String>,
+    #[serde(default)]
+    confirm_review: bool,
     revision: Option<String>,
     #[serde(default)]
     restore: bool,
@@ -103,15 +106,32 @@ fn edit_page(state: &AppState, slug: &str, input: EditPage) -> Api<Value> {
         let markdown = input.content.filter(|content| !content.trim().is_empty() && content.len() <= 512 * 1024)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Provide Markdown between 1 byte and 512 KiB".into()))?;
         let previous = check_revision(&path, input.revision.as_deref())?;
+        let local_topic = state.store.evidence_dir.is_some()
+            && crate::storage::sqlite::project_review::wiki_review::owner(&row).is_some();
+        if input.review_hash.is_some() != input.confirm_review || (input.confirm_review && !local_topic) {
+            return Err((StatusCode::BAD_REQUEST, "Confirm the project Wiki review".into()));
+        }
+        if local_topic && previous.len() > 512 * 1024 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "The current topic exceeds the edit limit".into()));
+        }
         let markdown = markdown.replace("\r\n", "\n");
         let repository = WikiRepository::open(&root, state.cfg.wiki.git_versioning).map_err(unavailable)?;
         if let Some(repo) = &repository { repo.snapshot(&path, "amem: before editing Wiki").map_err(unavailable)?; }
         write_markdown(&path, &markdown).map_err(unavailable)?;
         let page = parse_wiki_markdown(&root, &path, &markdown);
-        if let Err(error) = state.store.upsert_wiki_page(&page.slug, &page.rel_path, &page.title, &page.compact_summary,
-            &page.scope, row.workspace_hash.as_deref(), &page.headings, &page.content_sha256, &page.tags, &page.wikilinks) {
-            let _ = write_markdown(&path, &previous);
-            return Err(unavailable(error));
+        let result = if local_topic {
+            state.store.commit_topic_edit(&row, &previous, &markdown, &page, input.review_hash.as_deref())
+        } else {
+            state.store.upsert_wiki_page(&page.slug, &page.rel_path, &page.title, &page.compact_summary,
+                &page.scope, row.workspace_hash.as_deref(), &page.headings, &page.content_sha256, &page.tags, &page.wikilinks)
+                .map(|_| true)
+        };
+        if !matches!(result, Ok(true)) {
+            write_markdown(&path, &previous).map_err(unavailable)?;
+            return Err(match result {
+                Err(error) => unavailable(error),
+                _ => (StatusCode::CONFLICT, "Recheck the page and its cited records before saving.".into()),
+            });
         }
         if let Some(repo) = &repository {
             if let Err(error) = repo.snapshot(&path, "amem: edit Wiki") { tracing::warn!(%error, "could not snapshot edited Wiki"); }
@@ -219,6 +239,55 @@ fn create_page(state: &AppState, session_id: &str, content: &str) -> Api<Value> 
         if let Err(error) = snapshot { tracing::warn!(%error, "could not snapshot new Wiki"); }
     }
     Ok(json!({"ok": true, "wiki_id": wiki_id, "slug": slug, "revision": revision, "created": existing.is_none()}))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ImportTopic {
+    project: String,
+    workspace_path: String,
+    content: String,
+    confirmed: bool,
+}
+
+fn import_markdown(state: &AppState, input: ImportTopic) -> Api<Value> {
+    if !input.confirmed || input.content.trim().is_empty() || input.content.len() > 512 * 1024
+        || input.content.contains('\0') || wiki_citations(&input.content).next().is_some()
+        || input.content.contains("## 会话来源") {
+        return Err((StatusCode::BAD_REQUEST, "Confirm a Markdown document without internal source markers".into()));
+    }
+    let owner = state.store.review_projects().map_err(unavailable)?.into_iter()
+        .find(|p| p.id == input.project).and_then(|p| p.owned_root(&input.workspace_path))
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "Choose a workspace in this project".into()))?;
+    let markdown = input.content.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let digest = sha256_hex(&markdown);
+    let slug = format!("projects/ws-{owner}/concepts/import-{}", &digest[..24]);
+    let _lock = lock_writes();
+    let root = state.cfg.resolved_wiki_dir().canonicalize().map_err(unavailable)?;
+    let rel = format!("{slug}.md");
+    let path = file_path(&root, &rel)?;
+    let duplicate = || (StatusCode::CONFLICT, "This document was already imported".into());
+    if state.store.wiki_row(&slug, true).map_err(unavailable)?.is_some() {
+        return Err(duplicate());
+    }
+    let page = parse_wiki_markdown(&root, &path, &markdown);
+    fs::create_dir_all(path.parent().unwrap()).map_err(unavailable)?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|e| if e.kind() == ErrorKind::AlreadyExists { duplicate() } else { unavailable(e) })?;
+    let result = file.write_all(markdown.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.map_err(unavailable).and_then(|_| state.store.upsert_wiki_page(
+        &page.slug, &page.rel_path, &page.title, &page.compact_summary, &page.scope,
+        Some(&owner), &page.headings, &page.content_sha256, &page.tags, &page.wikilinks).map_err(unavailable)) {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(json!({"ok":true, "slug":slug, "created":true}))
+}
+
+pub(crate) async fn import_topic(State(state): State<AppState>, Json(input): Json<ImportTopic>) -> Api<Json<Value>> {
+    let app = state.clone();
+    let outcome = tokio::task::spawn_blocking(move || import_markdown(&app, input)).await.map_err(unavailable)??;
+    publish(&state, "wiki_updated", outcome).await
 }
 
 pub(crate) async fn create_session_wiki(state: &AppState, session_id: String, content: String) -> Api<Json<Value>> {

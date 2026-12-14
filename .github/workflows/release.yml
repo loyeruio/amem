@@ -48,10 +48,13 @@ jobs:
         run: |
           import json, os, tomllib
           from pathlib import Path
-          crate = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-          package = json.loads(Path("npm/package.json").read_text(encoding="utf-8"))["version"]
-          if crate != package or (os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{crate}"):
-              raise SystemExit("The Git tag, Cargo.toml, and npm/package.json must have the same version.")
+          version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          for path in ("npm/package.json", "harness/pi/ui/package.json", "harness/pi/ui/package-lock.json"):
+              manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+              if manifest["version"] != version or ("packages" in manifest and manifest["packages"][""]["version"] != version):
+                  raise SystemExit(f"{path} does not match Amem {version}")
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
+              raise SystemExit(f"Expected tag v{version}")
       - run: rustup toolchain install stable --profile minimal
       - run: rustup target add ${{ matrix.target }} --toolchain stable
       - run: npm ci
@@ -154,11 +157,6 @@ jobs:
         run: |
           npm --prefix npm pkg set "repository.url=git+https://github.com/${GITHUB_REPOSITORY}.git"
           archive="$(python scripts/package-npm.py release/ dist-npm/)"
-          smoke="$(mktemp -d)"
-          npm install --global --prefix "$smoke" --offline --ignore-scripts --no-audit --no-fund "./$archive"
-          version="$(npm --prefix npm pkg get version | tr -d '"')"
-          test "$("$smoke/bin/amem" --version)" = "amem $version"
-          "$smoke/bin/amem" install-mcp --help >/dev/null
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
@@ -166,9 +164,66 @@ jobs:
           path: ${{ steps.npm-package.outputs.archive }}
           if-no-files-found: error
 
+  verify-npm:
+    needs: npm-package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: amem-npm-tarball
+          path: dist-npm/
+      - name: Install the candidate offline and check CLI and MCP
+        shell: python
+        env:
+          AMEM_NO_AUTO_OPEN: "1"
+        run: |
+          import json, os, shutil, subprocess, tempfile, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+          archive, = Path("dist-npm").glob("*.tgz")
+          with tempfile.TemporaryDirectory() as tmp:
+              prefix = Path(tmp)
+              os.environ.update(AMEM_PERSONAL_HOME=tmp, AMEM_PERSONAL_DATA_DIR=str(prefix / "data"))
+              subprocess.run([shutil.which("npm"), "install", "--global", "--prefix", tmp,
+                              "--offline", "--no-audit", "--no-fund", str(archive.resolve())], check=True, timeout=90)
+              cli = prefix / ("amem.cmd" if os.name == "nt" else "bin/amem")
+              def run(*args, stdin=""):
+                  return subprocess.check_output([str(cli), *args], input=stdin, text=True, encoding="utf-8", timeout=30)
+              if run("--version").strip() != f"amem {version}":
+                  raise SystemExit("Unexpected installed version")
+              run("install-mcp", "--help")
+              requests = [
+                  {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                      "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "qa", "version": "1"}}},
+                  {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                  {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+              ]
+              responses = run("mcp", stdin="".join(json.dumps(msg) + "\n" for msg in requests))
+              hello, listing = map(json.loads, responses.splitlines())
+              if hello["result"]["serverInfo"]["version"] != version:
+                  raise SystemExit("Unexpected MCP server version")
+              tools = {entry["name"] for entry in listing["result"]["tools"]}
+              missing = {"project_context", "project_review", "memory_read_wiki", "memory_evidence"} - tools
+              if missing:
+                  raise SystemExit(f"Missing MCP tools: {missing}")
+              print(f"Amem {version}: offline install, CLI and MCP verified ({len(tools)} tools)")
+
   npm-release:
     if: github.ref_type == 'tag'
-    needs: [github-release, npm-package]
+    needs: [github-release, verify-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: read

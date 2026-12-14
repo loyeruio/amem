@@ -15,6 +15,10 @@ pub(crate) struct TurnAnnotation {
     pub turn_index: usize,
     pub text: String,
     pub evidence: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub role: Option<String>,
 }
 
 impl TurnAnnotation {
@@ -63,11 +67,14 @@ impl SqliteStore {
         let compact_text = note.text.replace(" | ", " ｜ ");
         let line = format_compact_line(&code, &compact_text, None, None, None);
         let raw_content = format!("{TURN_ANNOTATION_PREFIX}{}", serde_json::to_string(note)?);
-        // The same note on a different turn or session is a separate source.
+        // Keep the old content identity when a pre-upgrade note is saved again.
+        let legacy = TurnAnnotation { turn_index: note.turn_index, text: note.text.clone(),
+            evidence: note.evidence.clone(), signature: None, role: None };
+        let identity_raw = format!("{TURN_ANNOTATION_PREFIX}{}", serde_json::to_string(&legacy)?);
         let signature = sha256_hex(&serde_json::to_string(&(
             session,
             source_signature,
-            &raw_content,
+            &identity_raw,
         ))?);
         let existing = tx.query_row(
             "SELECT id,status FROM memories WHERE content_sha256=?1 AND scope=?2 AND workspace_hash IS ?3",

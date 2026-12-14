@@ -10,7 +10,7 @@ const itemPath = ({ kind, id }) => kind === "wiki"
   ? "/v1/wiki/" + id.split("/").map(encodeURIComponent).join("/")
   : "/v1/memories/" + encodeURIComponent(id);
 
-export default function ContentActions({ kind, id, title, onChange }) {
+export default function ContentActions({ personal, kind, id, title, onChange }) {
   const { t } = useT();
   const [action, setAction] = useState(null);
   const [draft, setDraft] = useState(null);
@@ -50,7 +50,7 @@ export default function ContentActions({ kind, id, title, onChange }) {
         result = await daemonRequest(target, { method: "DELETE" });
       } else {
         const body = wiki ? { content: draft.content, revision: draft.revision }
-          : { edit: { text: draft.text, context: draft.context, gotcha: draft.gotcha, expected_revision: draft.revision } };
+          : { edit: { text: draft.text, context: draft.context, gotcha: draft.gotcha, reason: draft.reason, verification: draft.verification, expected_revision: draft.revision } };
         result = await daemonRequest(path, { method: "PATCH", body });
       }
       setAction(null);
@@ -86,7 +86,10 @@ export default function ContentActions({ kind, id, title, onChange }) {
                 {!draft.note && <div className="content-memory-fields">
                   <label>{t("When it applies")}<input maxLength={90} value={draft.context} onChange={change("context")} /></label>
                   <label>{t("What to watch for")}<input maxLength={120} value={draft.gotcha} onChange={change("gotcha")} /></label>
-                </div>}</> : busy && <p role="status">{t("Loading…")}</p>}
+                </div>}
+                {personal && <><label>{t("Reason for change")}<input maxLength={400} placeholder={t("What changed? Optional")} value={draft.reason ?? ""} onChange={change("reason")} /></label>
+                  <label>{t("Verification evidence")}<input maxLength={400} placeholder={t("Leave empty if unverified")} value={draft.verification ?? ""} onChange={change("verification")} /></label></>}
+              </> : busy && <p role="status">{t("Loading…")}</p>}
             {error && <p className="content-danger" role="alert">{error}</p>}
             <div className="content-edit-buttons">
               <Dialog.Close type="button" className="secondary-button" disabled={busy}>{t("取消")}</Dialog.Close>

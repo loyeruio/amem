@@ -325,22 +325,110 @@ pub(crate) fn read_codex_transcript(path: &Path, session_id: &str, end_offset: O
     Ok(turns)
 }
 
-fn readable_messages(mut reader: impl BufRead, path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
+fn readable_messages(reader: impl BufRead, path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
+    visible_records(reader, path, session_id, codex, None).map(|(turns, _)| turns)
+}
+
+// Only the outer type counts. Embedded JSON from a tool is not a snapshot.
+fn compaction_record(row: &[u8]) -> bool {
+    let header = String::from_utf8_lossy(&row[..row.len().min(256)]);
+    header.split_once("\"type\"")
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
+        .is_some_and(|value| value.trim_start().starts_with("\"compacted\""))
+}
+
+type ReviewObserver<'a> = &'a mut dyn FnMut(usize, &Value);
+
+pub(crate) fn review_codex(path: &Path, id: &str, observer: ReviewObserver<'_>) -> io::Result<(Vec<TranscriptTurn>,bool)> {
+    if codex_rollout_stem(path).is_none_or(|stem| id.strip_prefix("codex:") != Some(stem)) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Unmatched log"));
+    }
+    let mut reader = open_codex_rollout(path)?.take(1536 * 1024 * 1024);
+    let (turns, partial) = visible_records(
+        BufReader::with_capacity(128 * 1024, &mut reader), path, id, true, Some(observer),
+    )?;
+    Ok((turns, partial || reader.limit() == 0))
+}
+
+// Plain, newline-terminated local Codex logs only. Preserve event/message
+// de-duplication and observer turn numbers across the previous EOF.
+pub(crate) fn resume_codex(
+    path: &Path, id: &str, offset: u64, turns: Vec<TranscriptTurn>,
+    last_event: &mut bool, observer: Option<ReviewObserver<'_>>,
+) -> io::Result<(Vec<TranscriptTurn>, bool)> {
+    if path.extension().is_none_or(|ext| ext != "jsonl")
+        || codex_rollout_stem(path).is_none_or(|stem| id.strip_prefix("codex:") != Some(stem))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Unmatched log"));
+    }
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let max = if observer.is_some() { 1536 * 1024 * 1024u64 } else { u64::MAX };
+    let mut reader = file.take(max.saturating_sub(offset));
+    let (turns, partial) = records_from(
+        BufReader::with_capacity(128 * 1024, &mut reader), path, id, true, observer, turns, last_event,
+    )?;
+    Ok((turns, partial || reader.limit() == 0))
+}
+
+fn visible_records(
+    reader: impl BufRead, path: &Path, session_id: &str, codex: bool,
+    observer: Option<ReviewObserver<'_>>,
+) -> io::Result<(Vec<TranscriptTurn>, bool)> {
+    records_from(reader, path, session_id, codex, observer, Vec::new(), &mut false)
+}
+
+fn records_from(
+    mut reader: impl BufRead, path: &Path, session_id: &str, codex: bool,
+    mut observer: Option<ReviewObserver<'_>>, mut turns: Vec<TranscriptTurn>, previous_event: &mut bool,
+) -> io::Result<(Vec<TranscriptTurn>, bool)> {
     // Native logs can be large because they include tool output and context snapshots.
     // Reuse one record buffer and retain only visible user/assistant text.
     let mut row = Vec::new();
-    let mut turns: Vec<TranscriptTurn> = Vec::new();
-    let mut previous_event = false;
     let mut workbuddy_session_matches = false;
-    while read_transcript_row(&mut reader, &mut row)? {
-        let prefix = &row[..row.len().min(768)];
-        let visible_candidate = [b"\"message\"".as_slice(), b"\"user_message\"", b"\"agent_message\"", b"\"session-meta\""]
-            .iter().any(|kind| prefix.windows(kind.len()).any(|part| part == *kind));
-        if !visible_candidate { continue; }
+    let mut visible_bytes = turns.iter().map(|t| t.text.len()).sum::<usize>();
+    loop {
+        // Large tool payloads and snapshots are not dialogue. Inspect the
+        // same header as before, then skip their bodies without growing row.
+        row.clear();
+        let head = (&mut reader).take(768).read_until(b'\n', &mut row)?;
+        if head == 0 { break; }
+        let prefix = &row[..];
+        static DIALOGUE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(||
+            regex::bytes::Regex::new(r#""(?:message|user_message|agent_message|session-meta)""#).unwrap());
+        static COMPLETED: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(||
+            regex::bytes::Regex::new(r#""item_completed""#).unwrap());
+        let visible_candidate = DIALOGUE.is_match(prefix);
+        let native_item = observer.is_some() && COMPLETED.is_match(prefix)
+            && (prefix.windows(18).any(|v|v==b"\"CommandExecution\"")
+               || prefix.windows(12).any(|v|v==b"\"FileChange\""));
+        let needed = visible_candidate || native_item;
+        if head == 768 && row.last() != Some(&b'\n') {
+            if !needed && (observer.is_none() || compaction_record(&row)) {
+                reader.skip_until(b'\n')?;
+                continue;
+            }
+            (&mut reader).take((TRANSCRIPT_RECORD_LIMIT - head) as u64).read_until(b'\n', &mut row)?;
+            if row.len() == TRANSCRIPT_RECORD_LIMIT && row.last() != Some(&b'\n') {
+                // Unknown oversized records may contain a lost turn.
+                if observer.is_some() && !compaction_record(&row) {
+                    return Ok((turns, true));
+                }
+                reader.skip_until(b'\n')?;
+                continue;
+            }
+        }
+        if !needed { continue; }
         let Ok(record) = serde_json::from_slice::<Value>(row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row)) else { continue };
         let envelope = record.get("type").and_then(Value::as_str);
         let body = record.get("payload").unwrap_or(&record);
         let kind = body.get("type").and_then(Value::as_str);
+        if native_item && envelope==Some("event_msg") && kind==Some("item_completed") {
+            if let Some(observe) = observer.as_mut() {
+                observe(turns.len(), &body["item"]);
+            }
+            continue;
+        }
         let role = if codex {
             match (envelope, kind) {
                 (Some("event_msg"), Some("user_message")) => Some("user"),
@@ -365,14 +453,20 @@ fn readable_messages(mut reader: impl BufRead, path: &Path, session_id: &str, co
         let clean = if codex { transcript_text(&text) } else { workbuddy_message_text(Some(role), &text) };
         let Some(text) = clean else { continue };
         let is_event = envelope == Some("event_msg");
-        if previous_event != is_event && turns.last().is_some_and(|turn| turn.role == role && turn.text == text) {
+        if *previous_event != is_event && turns.last().is_some_and(|turn| turn.role == role && turn.text == text) {
             continue;
         }
-        previous_event = is_event;
+        if observer.is_some() {
+            visible_bytes += text.len();
+            if visible_bytes>32*1024*1024 || turns.len()>=100_000 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,"Review limit reached"));
+            }
+        }
+        *previous_event = is_event;
         turns.push(TranscriptTurn { turn_index: turns.len() + 1, role: role.into(), text,
             timestamp: transcript_timestamp(&record) });
     }
-    Ok(turns)
+    Ok((turns, false))
 }
 
 /// Incrementally tail a local session log file from byte_offset without re-reading history.
@@ -465,10 +559,25 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         .iter()
         .any(|suffix| name.ends_with(suffix));
     let mut workspace_path = None;
-    let mut archive = None;
-    let (mut buf, mut new_offset, start) = if stream_archive {
+    // Keep a plain rollout on a seekable byte cursor. Snapshot the initial length
+    // so a growing log cannot monopolize the collector, and retry unfinished rows.
+    let stream_plain = codex && !compressed && !transcript;
+    let mut archive: Option<Box<dyn BufRead>> = None;
+    let (mut buf, mut new_offset, start) = if stream_plain {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let start = if len < byte_offset { 0 } else { byte_offset };
+        if start > 0 {
+            let mut first = Vec::new();
+            BufReader::new((&mut file).take(TRANSCRIPT_RECORD_LIMIT as u64)).read_until(b'\n', &mut first)?;
+            workspace_path = codex_workspace_from_header(&String::from_utf8_lossy(&first));
+            file.seek(SeekFrom::Start(start))?;
+        }
+        archive = Some(Box::new(BufReader::with_capacity(128 * 1024, file.take(len - start))));
+        (Vec::new(), start, start)
+    } else if stream_archive {
         let (rows, start, workspace, id) = archive_rows(path, byte_offset, native)?;
-        archive = Some(rows);
+        archive = Some(Box::new(rows));
         workspace_path = workspace;
         native_id = id;
         (Vec::new(), start, start)
@@ -557,6 +666,27 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
             row.clear();
             let consumed = (&mut *reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', &mut row)?;
             if consumed == 0 { break; }
+            if stream_plain && row.last() != Some(&b'\n') {
+                // Skip oversized tool snapshots without buffering the rest. Only
+                // advance after a newline, including when EOF splits a long row.
+                let mut bytes = consumed as u64;
+                loop {
+                    let part = reader.fill_buf()?;
+                    if part.is_empty() { break; }
+                    let end = part.iter().position(|b| *b == b'\n');
+                    let count = end.map_or(part.len(), |i| i + 1);
+                    reader.consume(count);
+                    bytes += count as u64;
+                    if end.is_some() {
+                        new_offset += bytes;
+                        if !compaction_record(&row) {
+                            record_parse(&mut health, false);
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
             new_offset += consumed as u64;
             if consumed == TRANSCRIPT_RECORD_LIMIT && row.last() != Some(&b'\n') {
                 new_offset += reader.skip_until(b'\n')? as u64;
@@ -702,6 +832,9 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                     text
                 };
                 if !is_noise(text) && (!codex || !is_codex_receipt_text(text)) {
+                    if !workbuddy && matches!(role, Some("user" | "assistant")) {
+                        native_jsonl::extend_times(&mut times, desktop_timestamp.or_else(|| transcript_timestamp(&v)));
+                    }
                     if transcript || (!stream_archive && role == Some("user")) {
                         if let Some(role @ ("user" | "assistant" | "tool")) = role {
                             let form = v.get("type").and_then(Value::as_str);
@@ -765,7 +898,7 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         new_offset,
         reset: start != byte_offset,
         health,
-        times: if workbuddy { native_jsonl::source_times(times, path) } else { None },
+        times: if workbuddy { native_jsonl::source_times(times, path) } else { times },
         turns,
     })
 }

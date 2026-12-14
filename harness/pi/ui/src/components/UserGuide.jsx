@@ -1,51 +1,56 @@
 import { useEffect, useRef, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
-import { ArrowUpRight, BookOpen, Check, Copy, History, Layers2, Network, Settings2, Sparkles } from "../icons.js";
+import { ArrowUpRight, BookOpen, Folder, History, Layers2, Network, Settings2, Sparkles, Terminal } from "../icons.js";
 import { guides } from "../i18n/guide.js";
+import { McpSetup } from "./AgentSourceReport.jsx";
+import OptionMenu from "./OptionMenu.jsx";
 import ProfileCardDeck from "./ProfileCardDeck.jsx";
 import "./profileStudio.css";
 import "./userGuide.css";
 
 const TOPIC_ICONS = {
   "model-options": Settings2,
-  scenarios: BookOpen,
+  review: Folder,
   sessions: History,
   coverage: Network,
   notes: Layers2,
   observatory: Network,
   profile: Sparkles,
   models: Settings2,
-  mcp: ArrowUpRight,
+  mcp: Terminal,
 };
-const TOPIC_ACTIONS = { "model-options": "sessions", sessions: "sessions", observatory: "graph", models: "models" };
+const TOPIC_ACTIONS = {
+  sessions: "sessions", notes: "sessions", review: "review", profile: "profile",
+  observatory: "graph", coverage: "sources", models: "models", "model-options": "models",
+};
 
-export default function UserGuide({ onOpenSessions, onOpenGraph, onOpenProfile, onOpenSettings }) {
+export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, onOpenProfile, onOpenSettings }) {
   const { language, t } = useT();
   const guide = guides[language] ?? guides.en;
   const heading = useRef(null);
-  const [copyStatus, setCopyStatus] = useState("");
-  const [installCommand, setInstallCommand] = useState("");
+  const [topic, setTopic] = useState(guide.sections[0].id);
+  const [installCommand, setInstallCommand] = useState();
 
-  async function copyCommand(command) {
-    try {
-      await navigator.clipboard.writeText(command);
-      setCopyStatus("Command copied");
-    } catch {
-      setCopyStatus("Select the command to copy it");
-    }
-  }
   useEffect(() => { heading.current?.focus(); }, []);
   useEffect(() => {
+    const scroller = heading.current?.closest(".user-guide-view");
+    if (scroller && scroller.scrollTop > 0) scroller.scrollTop = 0;
+  }, [topic]);
+  useEffect(() => {
+    if (topic !== "mcp") return;
     const controller = new AbortController();
+    setInstallCommand(undefined);
     daemonRequest("/v1/personal/settings", { signal: controller.signal })
-      .then((settings) => setInstallCommand(settings.mcp_install_command || "")).catch(() => {});
+      .then((settings) => { if (!controller.signal.aborted) setInstallCommand(settings.mcp_install_command || null); })
+      .catch(() => { if (!controller.signal.aborted) setInstallCommand(null); });
     return () => controller.abort();
-  }, []);
+  }, [topic]);
   const actions = {
     sessions: onOpenSessions,
     graph: () => onOpenGraph(),
     profile: onOpenProfile,
+    review: onOpenReview,
     models: () => onOpenSettings("models"),
     sources: () => onOpenSettings("sources"),
   };
@@ -55,40 +60,56 @@ export default function UserGuide({ onOpenSessions, onOpenGraph, onOpenProfile, 
       <div className="guide-heading">
         <BookOpen size={22} aria-hidden="true" />
         <h1 id="guide-title" ref={heading} tabIndex={-1}>{t("User guide")}</h1>
+        <div className="guide-tools">
+          <OptionMenu label={guide.contents} value={topic} onChange={setTopic} icon={Layers2}
+            options={guide.sections.map(({ id, menu }, i) => ({ value: id, label: menu, meta: i + 1 }))} />
+          <button type="button" className="secondary-button guide-mcp"
+            onClick={() => setTopic(topic === "mcp" ? guide.sections[0].id : "mcp")}>
+            {topic === "mcp" ? <BookOpen size={15} aria-hidden="true" /> : <Terminal size={15} aria-hidden="true" />}
+            {topic === "mcp" ? guide.overview : guide.mcp.title}
+          </button>
+        </div>
       </div>
       <p>{guide.description}</p>
     </header>
-    <ProfileCardDeck label={t("User guide")} wheel>
-      {guide.sections.map(({ id, title, entries, steps, example, command, action }) => {
+    <ProfileCardDeck label={t("User guide")} wheel selectedId={topic} onSelect={setTopic}>
+      {guide.sections.map(({ id, title, lead, entries, steps }, index) => {
         const Icon = TOPIC_ICONS[id];
         const shortcut = TOPIC_ACTIONS[id];
-        const links = [...(shortcut ? [[shortcut, guide[shortcut]]] : []), ...(action ? [action] : [])];
-        return <section className="persona-card guide-topic" key={id} data-deck-label={title} aria-label={title}>
-          <div className="guide-topic-icon"><Icon size={22} aria-hidden="true" /></div>
+        const prev = guide.sections[index - 1];
+        const next = guide.sections[index + 1];
+        const group = id === "coverage" ? guide.help : index < 3 ? guide.start : index < 6 ? guide.more : guide.advanced;
+        return <section className="persona-card guide-topic" key={id} data-deck-id={id} data-deck-label={title} aria-label={title}>
+          <div className="guide-chapter">
+            <span className="guide-topic-icon"><Icon size={20} aria-hidden="true" /></span>
+            {group}
+          </div>
           <h2>{title}</h2>
+          <p className="guide-lead">{lead}</p>
           {entries && <dl className="guide-entries">
             {entries.map(([label, detail]) => <div key={label}>
               <dt>{label}</dt>
               <dd>{detail}</dd>
             </div>)}
           </dl>}
+          {id === "mcp" && <McpSetup installCommand={installCommand} />}
           {steps && <ol>{steps.map((step) => <li key={step}>{step}</li>)}</ol>}
-          {command && <>
-            <div className="guide-command">
-              <pre><code>{installCommand || command}</code></pre>
-              <button type="button" className="icon-button" aria-label={t("Copy command")}
-                title={t(copyStatus || "Copy command")} onClick={() => copyCommand(installCommand || command)}>
-                {copyStatus === "Command copied" ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}
-              </button>
-            </div>
-            {copyStatus && <p className="guide-copy-status" role="status">{t(copyStatus)}</p>}
-          </>}
-          {example && <blockquote>{example}</blockquote>}
-          {links.length > 0 && <div className="guide-section-actions">
-            {links.map(([name, label]) => <button className="secondary-button" key={name} onClick={actions[name]}>
-              {label}<ArrowUpRight size={14} aria-hidden="true" />
-            </button>)}
-          </div>}
+          <div className="guide-section-actions">
+            {shortcut && <button type="button" className="secondary-button" onClick={actions[shortcut]}>
+              {guide[shortcut]}<ArrowUpRight size={14} aria-hidden="true" />
+            </button>}
+            {id === "sessions" && <button type="button" className="text-button" onClick={() => setTopic("coverage")}>
+              {guide.missing}
+            </button>}
+          </div>
+          <footer className="guide-pager">
+            {prev && <button type="button" className="text-button" onClick={() => setTopic(prev.id)}>
+              <span aria-hidden="true">←</span> {guide.back}
+            </button>}
+            <button type="button" className="text-button guide-forward" onClick={() => setTopic(next?.id ?? guide.sections[0].id)}>
+              {next ? <>{guide.next} · {next.title}</> : guide.overview} <span aria-hidden="true">→</span>
+            </button>
+          </footer>
         </section>;
       })}
     </ProfileCardDeck>

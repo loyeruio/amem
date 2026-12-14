@@ -236,7 +236,7 @@ pub(crate) fn ingest(conn: &mut Connection, input: &[HistorySession]) -> Result<
                 if existing {
                     clear_search.execute([&memory_id])?;
                 }
-                insert_search.execute(params![memory_id, raw])?;
+                insert_search.execute(params![memory_id, crate::engine::lexical::index_body(&raw, hash.as_deref())])?;
                 for term in &keywords {
                     let normalized = term.to_lowercase();
                     add_cue.execute(params![sha256_hex(&normalized), term, normalized, now])?;
@@ -385,7 +385,7 @@ pub(crate) fn quarantine_noise(conn: &mut Connection, apply: bool) -> Result<Noi
             )?;
             transaction.execute(
                 "INSERT INTO memories_fts(target_type,target_id,compact_text) VALUES('memory',?1,?2)",
-                params![id, search],
+                params![id, crate::engine::lexical::index_body(&search, None)],
             )?;
             report.repaired += 1;
         }

@@ -1,0 +1,23 @@
+.topic-review { margin: 0 0 24px; padding: 0 14px; background: color-mix(in srgb,var(--accent) 5%,transparent); border-radius: 12px; font-size: 14px; line-height: 1.65; }
+.topic-review summary { padding-block: 11px; font-weight: 600; color: var(--accent); cursor: pointer; }
+.topic-review summary svg { vertical-align: middle; }
+.topic-check, .topic-version, .topic-review details + details { border-top: 1px solid var(--line); }
+.topic-check { padding: 10px 0; }
+.topic-check > div, .topic-draft p { font-size: 13px; color: var(--muted); }
+.topic-review p { margin: 5px 0; }
+.topic-check > button, .topic-version > button { padding: 6px 0; text-align: left; color: var(--accent); font-weight: 600; }
+.topic-check > button:hover, .topic-version > button:hover { text-decoration: underline; }
+.topic-version pre { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; padding-bottom: 12px; }
+.topic-draft { padding: 14px 0; }
+.topic-draft textarea { display: block; margin-block: 8px; width: 100%; box-sizing: border-box; padding: 10px; font: 14px/22px monospace; white-space: pre; resize: vertical; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.topic-confirm, .topic-draft > div { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.topic-confirm input { margin: 0; accent-color: var(--accent); }
+.topic-draft > div { justify-content: flex-end; }
+.topic-check > button, .topic-version > button, .topic-check > small {
+  display: inline-flex; max-width: 100%; overflow-wrap: anywhere; background: transparent; border: 0;
+  font-size: 13px; font-weight: 500; padding: 4px 0; margin-right: 16px; min-height: 30px;
+}
+.topic-check > button, .topic-version > button { cursor: pointer; }
+.topic-check > button::after { content: "↗"; margin-left: 4px; opacity: .7; }
+.topic-check > button:hover, .topic-version > button:hover { text-underline-offset: 3px; }
+.topic-check p { line-height: 1.75; }

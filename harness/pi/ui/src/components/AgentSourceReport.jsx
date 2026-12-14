@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
+import { guides } from "../i18n/guide.js";
+import { Check, ChevronDown, Copy, Terminal } from "../icons.js";
 import HarnessIcon from "./HarnessIcon.jsx";
 import { harnessBrand } from "./harnessBrands.js";
+import OptionMenu from "./OptionMenu.jsx";
+import SegmentedControl from "./SegmentedControl.jsx";
+import "./mcpSetup.css";
 
 const labels = {
   readable: "Original messages verified", partial: "User messages only", summary: "Summary only",
@@ -11,8 +16,83 @@ const labels = {
   inaccessible: "Path inaccessible", failed: "Could not check this session", mcp_only: "MCP impression only",
 };
 
-export default function AgentSourceReport({ revision }) {
+const clients = [
+  { value: "codex", label: "Codex" },
+  { value: "claude-code", label: "Claude Code" },
+  { value: "cursor", label: "Cursor" },
+  { value: "gemini-cli", label: "Gemini CLI" },
+];
+
+// Keep the launcher's quoting, config, port and data directory intact. Don't guess
+// a default library if the daemon didn't supply its instance-specific command.
+function targetCommand(template, agent, preview) {
+  const marker = " install-mcp all --port ";
+  const parts = template?.split(marker);
+  if (parts?.length !== 2 || !/^\d+ --data-dir /.test(parts[1])) return null;
+  return parts[0] + " install-mcp " + agent + " --port " + parts[1] + (preview ? " --dry-run" : "");
+}
+
+function CopyAction({ label, text, messages }) {
+  const [result, setResult] = useState(null);
+  const current = result?.text === text ? result : null;
+  useEffect(() => {
+    if (!result) return;
+    const timer = setTimeout(() => setResult(null), 2400);
+    return () => clearTimeout(timer);
+  }, [result]);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setResult({ text, success: true });
+    } catch {
+      setResult({ text, success: false });
+    }
+  }
+  return <>
+    <button type="button" className="icon-button" aria-label={label} title={label} onClick={copy}>
+      {current?.success ? <Check size={16} /> : <Copy size={16} />}
+    </button>
+    {current && <span role="status" className="mcp-copy-status">{current.success ? messages.copied : messages.manual}</span>}
+  </>;
+}
+
+export function McpSetup({ installCommand, inDialog = false }) {
   const { t, language } = useT();
+  const messages = (guides[language] ?? guides.en).mcp;
+  const [target, setTarget] = useState("codex");
+  const [mode, setMode] = useState("preview");
+  const preview = mode === "preview";
+  const command = targetCommand(installCommand, target, preview);
+  return <div className="mcp-setup">
+    {command ? <>
+      <div className="mcp-options">
+        <OptionMenu label={messages.agent} value={target} menuClassName={inDialog ? "dialog-option-list" : ""}
+          options={[...clients, { value: "all", label: messages.all }]}
+          onChange={(agent) => { setTarget(agent); setMode("preview"); }} />
+        <SegmentedControl label={messages.mode} value={mode} onChange={setMode}
+          items={[{ value: "preview", label: messages.preview }, { value: "install", label: messages.install }]} />
+      </div>
+      <div className="mcp-line guide-command" data-deck-native-scroll>
+        <div className="mcp-command">
+          <code><span>amem install-mcp</span> <span>{target}{preview && " --dry-run"}</span></code>
+          <details key={target + mode}><summary>{messages.full}</summary>
+            <pre data-deck-native-scroll><code>{command}</code></pre>
+          </details>
+        </div>
+        <CopyAction label={t("Copy command")} text={command} messages={messages} />
+      </div>
+      <p>{preview ? messages.previewHint : messages.installHint} {command.startsWith("& ") && messages.shell}</p>
+    </> : <p role="status">{installCommand === undefined ? t("Loading personal settings…") : messages.unavailable}</p>}
+    <strong>{messages.verify}</strong>
+    <div className="mcp-line mcp-example" data-deck-native-scroll><span>{messages.request}</span>
+      <CopyAction label={messages.copyRequest} text={messages.request} messages={messages} />
+    </div>
+  </div>;
+}
+
+export default function AgentSourceReport({ revision, installCommand }) {
+  const { t, language } = useT();
+  const mcp = (guides[language] ?? guides.en).mcp;
   const [report, setReport] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -66,6 +146,12 @@ export default function AgentSourceReport({ revision }) {
     </li>;
   };
   return <section className="source-report" aria-label={t("Local Agent sources")}>
+    <details className="source-mcp">
+      <summary><Terminal size={18} aria-hidden="true" /><strong>{mcp.title}</strong><span>{mcp.hint}</span>
+        <ChevronDown size={15} aria-hidden="true" /></summary>
+      <p>{mcp.distinction}</p>
+      <McpSetup installCommand={installCommand} inDialog />
+    </details>
     <div className="source-report-heading"><h3>{t("Local Agent sources")}</h3>
       <button type="button" className="secondary-button" disabled={!report && !failed}
         onClick={() => setAttempt(n => n + 1)}>{t("Refresh results")}</button></div>

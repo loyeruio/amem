@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub(crate) mod annotations;
+mod boundaries;
 mod cost;
 pub(crate) mod foil;
 pub(crate) mod insights;
@@ -42,6 +43,7 @@ pub(crate) const MAX_PERSONAL_CONTEXT_CHARS: usize = 1_500;
 
 #[derive(Clone)]
 pub(crate) struct Runtime {
+    boundaries: boundaries::Boundaries,
     pub(crate) reload: Arc<Notify>,
     pub(crate) annotations: annotations::Jobs,
     pub(crate) insights: insights::Jobs,
@@ -61,6 +63,10 @@ enum Change {
 }
 
 impl Runtime {
+    pub(crate) fn project_index(&self) -> Arc<crate::storage::project_identity::ProjectIndex> {
+        self.boundaries.index.clone()
+    }
+
     async fn begin_edit(&self) -> Api<tokio::sync::MutexGuard<'_, ()>> {
         let lock = self.edit.lock().await;
         if self.pending.lock().map_err(|_| failed())?.is_some() {
@@ -84,11 +90,18 @@ impl Runtime {
     }
 }
 
-pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()> {
+pub async fn start(config_path: Option<PathBuf>, port: Option<u16>, legacy_edge: bool) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         loop {
             let path = config_path.clone().unwrap_or_else(config::config_path);
             let mut cfg = config::load_config_from(&path)?;
+            // The compatibility command retains its pairing, host and OTA policy.
+            if legacy_edge {
+                ensure!(cfg.daemon.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                    || cfg.daemon.host == "localhost", "Edge daemon must listen on loopback");
+                ensure!(config::data_dir().join("machine.key").is_file(),
+                    "No paired machine. Run amem up for local use, or amem machine enroll to pair.");
+            }
             // The personal HTTP policy is only available on loopback.
             cfg.daemon.host = "127.0.0.1".into();
             cfg.daemon.port = port.unwrap_or(cfg.daemon.port);
@@ -96,23 +109,17 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            let link = if config::data_dir().join("machine.key").exists() {
+            let link = if legacy_edge || config::data_dir().join("machine.key").exists() {
                 Some(edge::load()?)
             } else {
                 None
             };
-            if let Some(link) = &link {
-                if let Err(error) =
-                    executor.block_on(edge::fetch_model_defaults(link, &path, &mut cfg))
-                {
-                    tracing::warn!(%error, "using personal model settings");
-                }
-            }
             let settings = load_settings()?;
-            settings.apply(&mut cfg);
+            let boundaries = executor.block_on(boundaries::Boundaries::load(&settings, link.as_ref(), &path, &mut cfg));
             cfg.validate()?;
             config::ensure_layout(&cfg)?;
             let runtime = Runtime {
+                boundaries,
                 reload: Arc::new(Notify::new()),
                 annotations: annotations::Jobs::default(),
                 insights: insights::Jobs::default(),
@@ -126,7 +133,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()
                 explicit_config_path: config_path.clone(),
             };
             let pending = runtime.pending.clone();
-            executor.block_on(server::run_local(cfg, link, Some(runtime)))?;
+            executor.block_on(server::run_local(cfg, link, Some(runtime), legacy_edge))?;
             drop(executor);
             let change = pending.lock().expect("restart state").take();
             match change {
@@ -214,6 +221,10 @@ pub(crate) async fn guard(State(access): State<Access>, req: Request, next: Next
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Settings {
+    #[serde(default)]
+    projects: Vec<crate::storage::project_identity::Project>,
+    #[serde(default)]
+    consent: Option<boundaries::Consent>,
     models: Models,
     sources: Option<Vec<CollectorSource>>,
     #[serde(default)]
@@ -251,10 +262,11 @@ impl Settings {
                 if let Some(model) = &self.models.$name {
                     cfg.$name.enabled = model.enabled;
                     cfg.$name.model.clone_from(&model.model);
-                    cfg.$name.base_url.clone_from(&model.base_url);
-                    if let Some(key) = model.api_key.as_deref() {
-                        cfg.$name.api_key = Some(ApiKey::from(key));
+                    if model.api_key.is_some() || boundaries::endpoint(&model.base_url) != boundaries::endpoint(&cfg.$name.base_url) {
+                        cfg.$name.api_key = model.api_key.as_deref().filter(|k| !k.trim().is_empty()).map(ApiKey::from);
+                        cfg.$name.api_key_env.clear();
                     }
+                    cfg.$name.base_url.clone_from(&model.base_url);
                     if let Some(timeout) = model.timeout_ms {
                         cfg.$name.timeout_ms = timeout;
                     }
@@ -356,6 +368,8 @@ pub(crate) fn routes(runtime: Runtime) -> Router {
             get(|| async { Json(json!({"mode":"personal","account":null})) }),
         )
         .route("/v1/personal/settings", get(settings))
+        .route("/v1/personal/projects", put(boundaries::save_projects))
+        .route("/v1/personal/sync", get(boundaries::preview).put(boundaries::set_sync))
         .route("/v1/personal/storage-usage", get(storage_usage::read))
         .route("/v1/personal/share-foil", get(foil::read).post(foil::draw_card))
         .route(PERSONAL_CONTEXT_PATH, get(read_personal_context).put(save_personal_context))
@@ -457,7 +471,8 @@ async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     macro_rules! model {
         ($name:ident) => { json!({
-            "enabled": cfg.$name.enabled, "model": cfg.$name.model, "base_url": cfg.$name.base_url,
+            "enabled": cfg.$name.enabled, "model": cfg.$name.model, "base_url": if boundaries::valid_target(&cfg.$name.base_url) { &cfg.$name.base_url } else { "" },
+            "source": runtime.boundaries.origins[stringify!($name)],
             "timeout_ms": cfg.$name.timeout_ms, "configured": config::resolve_credentials(cfg.$name.api_key.as_ref(), &cfg.$name.api_key_env).is_configured()
         }) };
     }
@@ -469,7 +484,7 @@ async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
         headers,
         Json(json!({
             "data_dir":config::data_dir(), "hub":hub, "machine_id":machine, "sources":cfg.collector.sources,
-            "mcp_install_command": install_command,
+            "projects":runtime.boundaries.projects, "mcp_install_command": install_command,
             "prompts":prompts, "prompt_defaults":PromptInstructions::defaults(prompts.language), "prompt_limit":MAX_PROMPT_CHARS,
             "personal_context":context, "personal_context_limit":MAX_PERSONAL_CONTEXT_CHARS,
             "llm":model!(llm), "embedding":embedding, "reranker":model!(reranker)
@@ -539,14 +554,25 @@ async fn save_prompts(
 async fn models(State(runtime): State<Runtime>, Json(input): Json<Models>) -> Api<StatusCode> {
     let _edit = runtime.begin_edit().await?;
     let mut stored = load_settings().map_err(|_| failed())?;
-    for (previous, update) in [
-        (&mut stored.models.llm, input.llm),
-        (&mut stored.models.embedding, input.embedding),
-        (&mut stored.models.reranker, input.reranker),
+    for (previous, update, active) in [
+        (&mut stored.models.llm, input.llm, &runtime.cfg.llm.base_url),
+        (&mut stored.models.embedding, input.embedding, &runtime.cfg.embedding.base_url),
+        (&mut stored.models.reranker, input.reranker, &runtime.cfg.reranker.base_url),
     ] {
         if let Some(mut updated) = update {
+            updated.base_url = boundaries::endpoint(&updated.base_url).to_owned();
+            if !boundaries::valid_target(&updated.base_url) {
+                return Err((StatusCode::BAD_REQUEST, "Use an HTTP(S) model endpoint without credentials, query or fragment"));
+            }
+            updated.api_key = updated.api_key.filter(|v| !v.trim().is_empty());
             if updated.api_key.is_none() {
-                updated.api_key = previous.as_ref().and_then(|model| model.api_key.clone());
+                updated.api_key = if updated.base_url == boundaries::endpoint(active) {
+                    previous.as_ref().filter(|old| boundaries::endpoint(&old.base_url) == updated.base_url)
+                        .and_then(|model| model.api_key.clone())
+                } else {
+                    // Persist a clear even if a future default has this same URL.
+                    Some(String::new())
+                };
             }
             if let Some(previous) = previous.as_ref() {
                 updated.dimensions = updated.dimensions.or(previous.dimensions);
@@ -868,6 +894,7 @@ pub(crate) async fn annotate_turn(
         }
         let note = crate::storage::sqlite::TurnAnnotation {
             turn_index: turn.turn_index, text, evidence: turn.text.chars().take(900).collect(),
+            signature: Some(request.source_signature.clone()), role: Some(turn.role.clone()),
         };
         store.save_turn_annotation(&owner, &note, &request.source_signature).map_err(|_| failed())?
             .ok_or((StatusCode::NOT_FOUND, "Conversation not found"))
@@ -1063,6 +1090,7 @@ pub(crate) async fn overview(
         let mut value = serde_json::to_value(index).map_err(|_| failed())?;
         if let Some(sessions) = value["sessions"].as_array_mut() {
             for session in sessions {
+                boundaries::Boundaries::annotate(&state.store.projects, session);
                 if session["agent_product"] == "codex" {
                     if let Some(thread) = session["session_id"].as_str().and_then(codex_thread_id) {
                         session["native_thread_id"] = json!(thread);
@@ -1101,6 +1129,7 @@ pub(crate) async fn session(
         crate::daemon::desk::session(State(state.clone()), Path(id.clone()), query).await?;
     let mut value = serde_json::to_value(chain).map_err(|_| failed())?;
     value = tokio::task::spawn_blocking(move || {
+        boundaries::Boundaries::annotate(&state.store.projects, &mut value["session"]);
         let source = local_source(&state, &id);
         let available = source.as_ref().is_some_and(|(adapter, _)| adapter != "trae-summary");
         if let Some(title) = runtime.session_titles().title_for(&value["session"])

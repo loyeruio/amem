@@ -135,6 +135,21 @@ impl SqliteStore {
                 insert.execute(params![rowid, session, turn_index, turn.text])?;
             }
         }
+        // Only a full, verified transcript can replace an import timestamp.
+        // Commit its bounds with the search revision, never with a delta.
+        if !append && revision.starts_with("dialogue-v2:") {
+            let mut clock = turns.iter()
+                .filter(|t| matches!(t.role.as_str(), "user" | "assistant"))
+                .filter_map(|t| t.timestamp.filter(|&ts| ts > 0));
+            if let Some(first) = clock.next() {
+                let (start, last) = clock.fold((first, first), |(a,b), t| (a.min(t), b.max(t)));
+                transaction.execute(
+                    "UPDATE sessions SET started_at=?2,last_active_at=?3 WHERE session_id=?1
+                     AND (started_at<>?2 OR last_active_at<>?3)",
+                    params![session, start, last],
+                )?;
+            }
+        }
         transaction.execute(
             "INSERT INTO transcript_search_state(session_id,source_path,revision) VALUES (?1,?2,?3)
              ON CONFLICT(session_id) DO UPDATE SET source_path=excluded.source_path, revision=excluded.revision",

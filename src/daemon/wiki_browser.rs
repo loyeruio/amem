@@ -236,10 +236,16 @@ fn load_library(state: AppState, query: LibraryQuery) -> Result<Library, BrowseE
 #[derive(Deserialize)]
 pub(super) struct DocumentQuery {
     slug: String,
+    version: Option<i64>,
 }
 
 #[derive(Serialize)]
 pub(super) struct Document {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review: Option<serde_json::Value>,
+    wiki_id: String,
+    revision: String,
+    history: crate::storage::sqlite::evidence::Journal,
     title: String,
     project: Option<String>,
     preview: String,
@@ -249,6 +255,7 @@ pub(super) struct Document {
 
 #[derive(Serialize)]
 struct Source {
+    memory_id: Option<String>,
     number: usize,
     session_id: String,
     title: String,
@@ -429,13 +436,13 @@ pub(super) async fn document(
     State(state): State<AppState>,
     Query(query): Query<DocumentQuery>,
 ) -> Result<Json<Document>, BrowseError> {
-    tokio::task::spawn_blocking(move || load_document(state, &query.slug))
+    tokio::task::spawn_blocking(move || load_document(state, &query.slug, query.version))
         .await
         .map_err(failure)?
         .map(Json)
 }
 
-fn load_document(state: AppState, slug: &str) -> Result<Document, BrowseError> {
+fn load_document(state: AppState, slug: &str, version: Option<i64>) -> Result<Document, BrowseError> {
     let row = state
         .store
         .get_wiki_by_slug(slug)
@@ -443,10 +450,18 @@ fn load_document(state: AppState, slug: &str) -> Result<Document, BrowseError> {
         .ok_or_else(missing)?;
     let raw =
         fs::read_to_string(state.cfg.resolved_wiki_dir().join(&row.rel_path)).map_err(failure)?;
+    let mut review = state.store.topic_review(&row, &raw, version).map_err(failure)?;
     let raw = raw.replace("\r\n", "\n");
     let (body, mut citations) = split_document(&raw);
     let legacy = !citations.is_empty();
     let (content, preview) = display_body(body, &mut citations, legacy);
+    if let Some(meta) = review.as_mut() {
+        let visible = meta.as_object_mut().and_then(|m| m.remove("visible_ids")).unwrap_or_default();
+        citations.retain(|_, c| visible.as_array().is_some_and(|ids| ids.iter().any(|id| id == c.memory)));
+        // For a project topic, the visible memory owns the session. A legacy
+        // footer cannot redirect it to an arbitrary conversation.
+        for citation in citations.values_mut() { citation.session = None; }
+    }
     let topics = row
         .headings
         .iter()
@@ -488,6 +503,7 @@ fn load_document(state: AppState, slug: &str) -> Result<Document, BrowseError> {
                 .filter(|(id, _)| id == session_id)
                 .and_then(|(_, turn)| *turn);
             Some(Source {
+                memory_id: memory.filter(|(id,_)|id==session_id).map(|_|citation.memory.to_owned()),
                 number,
                 session_id: session_id.to_owned(),
                 turn_index,
@@ -497,6 +513,10 @@ fn load_document(state: AppState, slug: &str) -> Result<Document, BrowseError> {
         })
         .collect();
     Ok(Document {
+        review,
+        history: state.store.wiki_history(&row.id,&row.content_sha256).map_err(failure)?,
+        wiki_id: row.id,
+        revision: row.content_sha256,
         title: page.title,
         project,
         preview,

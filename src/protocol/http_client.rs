@@ -23,6 +23,19 @@ impl DaemonClient {
         })
     }
 
+    pub(crate) async fn project_context(&self, review: bool, args: &serde_json::Value) -> Result<serde_json::Value> {
+        let suffix = if review { "/review" } else { "" };
+        let response = self.http.post(format!("{}/v1/personal/project-context{suffix}", self.base_url))
+            .bearer_auth(&self.token).json(args).send().await?;
+        parse_json(response).await
+    }
+
+    pub(crate) async fn memory_evidence(&self,args:&serde_json::Value)->Result<serde_json::Value>{
+        let response=self.http.post(format!("{}/v1/personal/evidence",self.base_url))
+            .bearer_auth(&self.token).json(args).send().await?;
+        parse_json(response).await
+    }
+
     pub async fn health(&self) -> Result<HealthResponse> {
         let resp = self
             .http
@@ -117,7 +130,7 @@ impl DaemonClient {
             "inspect" => self.http.get(url),
             "edit" if wiki => self.http.patch(url).json(&serde_json::json!({ "content": args["content"], "revision": revision })),
             "edit" => self.http.patch(url).json(&serde_json::json!({ "edit": {
-                "text": args["content"], "context": args["context"], "gotcha": args["gotcha"], "expected_revision": revision,
+                "text": args["content"], "context": args["context"], "gotcha": args["gotcha"], "reason": args["reason"], "expected_revision": revision,
             }})),
             "delete" => {
                 if wiki {

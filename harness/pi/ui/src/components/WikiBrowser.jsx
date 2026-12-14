@@ -1,3 +1,5 @@
+import TopicReview from "./TopicReview.jsx";
+import Evidence, { Revisions } from "./Evidence.jsx";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { ArrowUpRight, BookOpen, X } from "../icons.js";
@@ -69,7 +71,7 @@ export function WikiPages({ library, selected, onSelect }) {
   </div>;
 }
 
-export function WikiDocument({ slug, revision, tokenRevision, onOpenSource, onContentChange, harnessLabel }) {
+export function WikiDocument({ personal, slug, revision, tokenRevision, onOpenSource, onContentChange, harnessLabel }) {
   const { t } = useT();
   const response = useWikiDocument(slug, revision, tokenRevision);
   const page = response?.data;
@@ -85,16 +87,22 @@ export function WikiDocument({ slug, revision, tokenRevision, onOpenSource, onCo
         <h1>{page.title}</h1>
         <ContentActions kind="wiki" id={slug} title={page.title} onChange={onContentChange} />
       </header>
+      {personal && page.review && <TopicReview key={page.review.fingerprint || slug} slug={slug}
+        review={page.review} onChange={onContentChange} onOpenSource={onOpenSource}/>}
       <ConversationText text={page.content} wikiSources={sources} onWikiSource={open} />
       {page.sources.length > 0 && <section className="wiki-sources">
         <h2>{t("Wiki sources")}</h2>
-        {page.sources.map((source) => <button type="button" key={source.number} className="wiki-source-row" onClick={() => open(source.number)}>
+        {page.sources.map((source) => <div key={source.number}><button type="button" className="wiki-source-row" onClick={() => open(source.number)}>
           <span className="wiki-source-number">{source.number}</span>
           <span><strong>{source.title || t("View conversation")}</strong><small>{harnessLabel(source.agent)}
             {source.turn_index != null && " · " + t("Go to turn #{0}", [source.turn_index])}</small></span>
           <ArrowUpRight size={15} aria-hidden="true" />
-        </button>)}
+        </button>
+          {personal && source.memory_id && <div className="wiki-evidence-link">
+            <Evidence memoryId={source.memory_id} onOpenSource={onOpenSource}/></div>}
+        </div>)}
       </section>}
+      {personal && <Revisions history={page.history} wiki/>}
     </article>
   </div>;
 }

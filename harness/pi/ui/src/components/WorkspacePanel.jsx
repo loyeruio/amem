@@ -152,7 +152,7 @@ export function WorkspaceScrim({ visible, onClick }) {
 }
 
 export default function WorkspacePanel({
-  id, side, open, modal, title, label, className, triggerRef, onClose, resize, onOpenChange, singleToggle = false, children,
+  id, side, open, modal, title, label, className, triggerRef, onClose, resize, onOpenChange, singleToggle = false, inert = false, children,
 }) {
   useT();
   const closeButton = useRef(null);
@@ -167,7 +167,7 @@ export default function WorkspacePanel({
     requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true }));
   };
 
-  return <div className="workspace-panel-slot" data-side={side} data-expanded={open}>
+  return <div className="workspace-panel-slot" data-side={side} data-expanded={open} inert={inert}>
     <aside id={id} className={`workspace-panel ${className}`} aria-label={label}
       aria-hidden={!open} inert={!open} role={modal && open ? "dialog" : undefined}
       aria-modal={modal && open ? true : undefined} onKeyDown={(event) => {

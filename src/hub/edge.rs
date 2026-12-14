@@ -1,6 +1,6 @@
 use super::control::MachineSecret;
 use crate::config::{data_dir, db_path, expand_tilde, AppConfig};
-use crate::daemon::server::{run_edge_daemon, AppState};
+use crate::daemon::server::AppState;
 use crate::engine::graph::NeuronGraph;
 use crate::storage::replication::{Page, PushResult, Replication};
 use anyhow::{ensure, Context, Result};
@@ -27,6 +27,42 @@ pub struct EdgeLink {
     identity: MachineSecret,
     #[serde(default)]
     allow_insecure_http: bool,
+    // Absent on legacy bindings.
+    #[serde(default)]
+    pub(crate) sequence_base: Option<i64>,
+    #[serde(skip)]
+    pub(crate) sending: Arc<tokio::sync::RwLock<bool>>,
+}
+
+impl EdgeLink {
+    pub(crate) fn binding_id(&self) -> String {
+        crate::config::sha256_hex(&format!("{}\n{}\n{}\n{}", self.hub, self.identity.user_id,
+            self.identity.machine_id, self.identity.machine_key))
+    }
+
+    // Independent Hubs may allocate identical machine IDs. Preserve the
+    // original cursor key only for bindings from before the opt-in flow.
+    fn cursor_key(&self) -> String {
+        match self.sequence_base {
+            Some(_) => format!("device:{}", self.binding_id()),
+            None => self.identity.machine_id.clone(),
+        }
+    }
+
+    pub(crate) fn preview(&self) -> Result<serde_json::Value> {
+        let count = Replication::open(&db_path())?.pending_count(&self.cursor_key())?;
+        Ok(json!({"hub":self.hub, "account":self.identity.user_id, "machine":self.identity.machine_id,
+            "binding": self.binding_id(), "pending":count.min(1000), "more":count>1000}))
+    }
+
+    // Pause waits only for an in-flight request. A pending writer has priority
+    // over the next batch. Also notice unbinds made by the CLI.
+    async fn permit(&self) -> Option<tokio::sync::RwLockReadGuard<'_, bool>> {
+        let permit = self.sending.read().await;
+        if *permit && load().is_ok_and(|active| active.binding_id() == self.binding_id()) {
+            Some(permit)
+        } else { None }
+    }
 }
 
 fn env_allow_insecure_http() -> bool {
@@ -105,6 +141,7 @@ pub async fn enroll(hub: &str, code: &str, allow_insecure_http: bool) -> Result<
     let path = binding();
     ensure!(!path.exists(), "This data directory is already paired (run `amem machine unbind` first to re-pair)");
     fs::create_dir_all(data_dir())?;
+    let sequence_base = Some(Replication::frontier(&db_path())?);
     let identity: MachineSecret = transport()?.post(format!("{hub}/v1/machines/enroll"))
         .json(&json!({ "code": code, "os_type": std::env::consts::OS, "arch": std::env::consts::ARCH }))
         .send().await?.error_for_status()?.json().await?;
@@ -113,6 +150,8 @@ pub async fn enroll(hub: &str, code: &str, allow_insecure_http: bool) -> Result<
         hub,
         identity,
         allow_insecure_http: allow_http,
+        sequence_base,
+        sending: Default::default(),
     })?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -121,34 +160,18 @@ pub async fn enroll(hub: &str, code: &str, allow_insecure_http: bool) -> Result<
     let mut file = options.open(path)?;
     file.write_all(&body)?;
     file.sync_all()?;
-    println!("Paired machine {id}. Start it with amem edge start.");
+    println!("Paired machine {id}. Sync paused. Open amem up, then Personal settings > Projects & sync to review and enable.");
     Ok(())
 }
 
-pub async fn start(mut cfg: AppConfig, config_path: &Path) -> Result<()> {
-    let link = load()?;
-    ensure!(
-        cfg.daemon
-            .host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-            || cfg.daemon.host == "localhost",
-        "Edge daemon must listen on loopback"
-    );
-    if let Err(error) = fetch_model_defaults(&link, config_path, &mut cfg).await {
-        warn!(%error, "Edge will start with its local model settings");
-    }
-    run_edge_daemon(cfg, link).await
-}
-
-pub(crate) async fn fetch_model_defaults(link: &EdgeLink, config_path: &Path, cfg: &mut AppConfig) -> Result<()> {
+pub(crate) async fn fetch_model_defaults(link: &EdgeLink, config_path: &Path, cfg: &mut AppConfig) -> Result<Vec<&'static str>> {
     let local = if config_path.exists() {
         serde_yaml::from_slice::<serde_yaml::Value>(&fs::read(config_path)?)?
     } else {
         serde_yaml::Value::Null
     };
     if ["llm", "embedding", "reranker"].iter().all(|group| local.get(*group).is_some()) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let url = format!("{}/v1/machines/model-config", link.hub);
     let parsed = Url::parse(&url)?;
@@ -156,14 +179,27 @@ pub(crate) async fn fetch_model_defaults(link: &EdgeLink, config_path: &Path, cf
         "Hub model credentials require HTTPS or a loopback Hub");
     let response = transport()?.get(parsed).bearer_auth(&link.identity.machine_key).send().await?;
     if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut settings: super::UserModelSettings = response.error_for_status()?.json().await?;
     if local.get("llm").is_some() { settings.llm = None; }
     if local.get("embedding").is_some() { settings.embedding = None; }
     if local.get("reranker").is_some() { settings.reranker = None; }
+    let mut supplied = Vec::new();
+    macro_rules! isolate {
+        ($name:ident) => {
+            if settings.$name.is_some() {
+                cfg.$name.api_key = None;
+                cfg.$name.api_key_env.clear();
+                supplied.push(stringify!($name));
+            }
+        };
+    }
+    isolate!(llm);
+    isolate!(embedding);
+    isolate!(reranker);
     super::apply_model_settings(settings, cfg);
-    Ok(())
+    Ok(supplied)
 }
 
 pub fn status() -> Result<()> {
@@ -171,7 +207,7 @@ pub fn status() -> Result<()> {
     println!("Hub: {}\nMachine: {}", link.hub, link.identity.machine_id);
     if db_path().exists() {
         let replication = Replication::open(&db_path())?;
-        if let Ok((pushed, pulled)) = replication.cursors(&link.identity.machine_id) {
+        if let Ok((pushed, pulled)) = replication.cursors(&link.cursor_key()) {
             println!("Push cursor: {pushed}\nPull cursor: {pulled}");
         }
     }
@@ -180,8 +216,8 @@ pub fn status() -> Result<()> {
 
 pub fn setup(link: &EdgeLink) -> Result<(Replication, Arc<AtomicBool>)> {
     let replication = Replication::open(&db_path())?;
-    replication.capture(&link.identity.machine_id)?;
-    let enabled = replication.collector_enabled(&link.identity.machine_id)?;
+    replication.capture(&link.cursor_key(), link.sequence_base)?;
+    let enabled = replication.collector_enabled(&link.cursor_key())?;
     Ok((replication, Arc::new(AtomicBool::new(enabled))))
 }
 
@@ -284,7 +320,7 @@ pub async fn sync(
         ticks.tick().await;
         ota_ticks += 1;
         if enable_ota && (ota_ticks == 6 || ota_ticks % 180 == 0) {
-            check_ota_update(&http, &link).await;
+            if let Some(_permit) = link.permit().await { check_ota_update(&http, &link).await; }
         }
         if let Err(cause) = sync_once(&http, &link, &replication, &allowed, &state).await {
             if cause
@@ -308,7 +344,9 @@ async fn sync_once(
     allowed: &AtomicBool,
     state: &AppState,
 ) -> Result<()> {
-    let machine = &link.identity.machine_id;
+    let Some(permit) = link.permit().await else { return Ok(()) };
+    let machine = &link.cursor_key();
+    let base = link.sequence_base.unwrap_or(0);
     let key = &link.identity.machine_key;
     let agents: Vec<_> = state
         .cfg
@@ -327,15 +365,19 @@ async fn sync_once(
         .error_for_status()?
         .json()
         .await?;
+    drop(permit);
     replication.set_collector_enabled(machine, heartbeat.collector_enabled)?;
     allowed.store(heartbeat.collector_enabled, Ordering::Relaxed);
 
     for _ in 0..40 {
         let (pushed, _) = replication.cursors(machine)?;
-        let pending = replication.outgoing(pushed)?;
+        ensure!(pushed >= base, "sync cursor belongs to a previous registration");
+        let mut pending = replication.outgoing(pushed)?;
         let Some(last) = pending.last().map(|entry| entry.seq) else {
             break;
         };
+        for event in &mut pending { event.seq -= base; }
+        let Some(_permit) = link.permit().await else { return Ok(()) };
         let ack: PushResult = http
             .post(format!("{}/v1/sync/push", link.hub))
             .bearer_auth(key)
@@ -346,7 +388,7 @@ async fn sync_once(
             .json()
             .await?;
         ensure!(
-            ack.acknowledged >= last,
+            ack.acknowledged >= last - base,
             "Hub acknowledged only part of the submitted batch"
         );
         replication.acknowledge(machine, last)?;
@@ -354,6 +396,7 @@ async fn sync_once(
 
     for _ in 0..8 {
         let (_, cursor) = replication.cursors(machine)?;
+        let Some(permit) = link.permit().await else { return Ok(()) };
         let page: Page = http
             .get(format!("{}/v1/sync/pull", link.hub))
             .bearer_auth(key)
@@ -363,10 +406,11 @@ async fn sync_once(
             .error_for_status()?
             .json()
             .await?;
+        drop(permit);
         if page.cursor <= cursor {
             break;
         }
-        if replication.apply_page(machine, page)? {
+        if replication.apply_page(machine, &link.identity.machine_id, page)? {
             let mut graph = state
                 .graph
                 .write()

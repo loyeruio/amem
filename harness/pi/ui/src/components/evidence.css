@@ -1,0 +1,22 @@
+.settings-dialog.evidence-modal { width:min(540px,calc(100vw - 28px)); padding:22px 24px; max-height: min(82dvh,750px); display:flex; flex-direction:column; gap:14px; color:var(--ink); font-size:14px; line-height:1.6; }
+.evidence-modal > header { display:flex; justify-content:space-between; gap:14px; align-items:start; }
+.evidence-modal header p, .evidence-modal small, .evidence-muted, .evidence-revisions small { font-size:12px; color:var(--muted); }
+.evidence-modal h2, .evidence-modal p, .evidence-revisions p { margin:0; }
+.evidence-modal > .text-button { align-self:start; }
+.evidence-body { min-height:0; overscroll-behavior:contain; overflow:auto; overflow-wrap:anywhere; padding-right:5px; }
+.evidence-body section, .wiki-document > .evidence-revisions { border-top:1px solid var(--line); padding:14px 0; }
+.evidence-body h3, .evidence-revisions h3 { font-size:14px; margin:0 0 6px; color:var(--ink); }
+.evidence-facts { display:flex; gap:6px 10px; color:var(--muted); font-size:12px; align-items:center; flex-wrap:wrap; }
+.evidence-facts strong { background:var(--control); padding:2px 7px; border-radius:6px; }
+.evidence-facts strong[data-current=true] { color:var(--accent); background:var(--accent-pale); }
+.evidence-modal .evidence-note { font-size:17px; font-weight:600; margin:8px 0 16px; }
+.evidence-body blockquote { white-space:pre-wrap; border-left:2px solid var(--accent); margin:10px 0; padding:0 12px; }
+.evidence-revisions summary { cursor:pointer; padding:6px 0; font-weight:500; }
+.evidence-diff, button.evidence-related { display:grid; gap:4px; padding:12px; background:var(--canvas); border:1px solid var(--line); border-radius:12px; text-align:start; color:var(--ink); width:100%; overflow-wrap:anywhere; }
+.evidence-diff p { white-space:pre-wrap; }
+.evidence-diff p + small { margin-top:6px; }
+.evidence-related:hover { border-color:var(--accent); }
+.evidence-related + .evidence-related { margin-top:6px; }
+.evidence-id { user-select:all; }
+.wiki-evidence-link { margin:0 0 6px 30px; }
+.annotation-item > footer:has(.evidence-link) {flex-wrap:wrap}

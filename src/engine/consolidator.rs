@@ -24,7 +24,7 @@ pub async fn embed_pending_cues(
     }
     let mut changed = Vec::new();
     let embedded = persist_cue_batches(store, graph, embedder, &pending, Some(&mut changed)).await?;
-    if embedded > 0 {
+    if embedded > 0 && !store.paged()? {
         let links = store.load_cue_synapses()?;
         let graph_needs_reload = {
             let mut active = graph.write().expect("graph write lock poisoned");

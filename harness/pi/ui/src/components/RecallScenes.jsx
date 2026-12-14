@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, BookOpen, ChevronDown } from "../icons.js";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
-import { memoryLabel } from "./memoryText.js";
+import { displayUserQuery, memoryLabel } from "./memoryText.js";
 import ContentActions from "./ContentActions.jsx";
 import { WikiNodePreview } from "./WikiBrowser.jsx";
 import { harnessStyle } from "./starmapPaths.js";
@@ -56,12 +56,13 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
 
   const session = indexed || scene.session;
   const evidence = [...new Set(scene.hits.map((hit) => memoryLabel(hit.compact_line)))];
-  const mission = session?.mission?.trim() && memoryLabel(session.mission);
+  const product = session?.agent_product ?? scene.hits[0]?.source_agent;
+  const mission = session?.mission?.trim() && memoryLabel(displayUserQuery(product, session.mission));
   const progress = session?.rolling_digest?.trim() && memoryLabel(session.rolling_digest);
-  const agent = harnessStyle(session?.agent_product ?? scene.hits[0]?.source_agent);
+  const agent = harnessStyle(product);
   const path = session?.workspace_path ?? scene.hits[0]?.workspace_path;
   const project = session?.project_label || path?.split(/[\\/]/).filter(Boolean).at(-1);
-  const title = session?.native_title || evidence[0] || mission ||
+  const title = displayUserQuery(product, session?.native_title) || evidence[0] || mission ||
     t("{0} conversation", [agent?.label ?? "Amem"]);
   const hasAnchor = Number.isInteger(context?.anchor_turn);
   const turns = hasAnchor ? context.turns : [];
@@ -81,7 +82,7 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
         <h3>{t("From the original conversation")}</h3>
         {turns.map((turn) => <div className="recall-excerpt-turn" key={turn.turn_index} data-anchor={turn.turn_index === context.anchor_turn}>
           <span>{t(roles[turn.role])}{turn.turn_index === context.anchor_turn && <> · {t(context.matched_by === "evidence" ? "Source message" : "Keyword match")}</>}</span>
-          <p>{turn.text}</p>
+          <p>{displayUserQuery(product, turn.text, turn.role)}</p>
         </div>)}
       </section> : context === null ? <p className="recall-scene-status" role="status">{t("Reading original conversation…")}</p> :
         <section className="recall-excerpt">

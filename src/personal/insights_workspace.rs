@@ -10,7 +10,7 @@ const MAX_SECTION_BYTES: usize = 20_000;
 const MAX_EVIDENCE_TURNS: usize = 160;
 const COPY_REVISION: u32 = 9;
 const SECTIONS: &[&str] = &["notes", "portrait", "roundtable", "guidelines"];
-pub(super) const FINAL_SECTIONS: &[&str] = &["portrait", "roundtable", "guidelines"];
+pub(super) const FINAL_SECTIONS: &[&str] = &["roundtable", "portrait", "guidelines"];
 
 pub(super) const READ: &str = "profile_workspace_read";
 pub(super) const SAVE: &str = "profile_workspace_save";
@@ -27,6 +27,7 @@ struct Checkpoint {
     reuse_evidence: bool,
     copy_revision: u32,
     card_prompt_revision: String,
+    perspectives_revision: String,
     previous_copy: BTreeMap<String, Value>,
     impressions: Vec<AgentImpression>,
     evidence: Vec<ReadQuote>,
@@ -54,9 +55,10 @@ impl Workspace {
         data_dir().join(if zh { "personal-insights-draft.zh-CN.json" } else { "personal-insights-draft.en.json" })
     }
 
-    pub(super) fn load(zh: bool, model: &str, reuse_evidence: bool, card_instructions: &str) -> Self {
+    pub(super) fn load(zh: bool, model: &str, reuse_evidence: bool, card_instructions: &str, perspectives: String) -> Self {
         let mut workspace = Self::open(Self::path(zh), model, reuse_evidence);
         workspace.chinese = zh;
+        workspace.use_perspectives(perspectives);
         if workspace.checkpoint.copy_revision != COPY_REVISION {
             for section in ["portrait", "roundtable"] {
                 if let Some(copy) = workspace.checkpoint.sections.remove(section) {
@@ -67,6 +69,33 @@ impl Workspace {
         }
         workspace.use_card_instructions(card_instructions);
         workspace
+    }
+
+    fn use_perspectives(&mut self, revision: String) {
+        let saved = &mut self.checkpoint;
+        if saved.perspectives_revision != revision {
+            // Notes, researched summaries and previous drafts can all carry a withdrawn reading.
+            *saved = Checkpoint {
+                model: saved.model.clone(),
+                reuse_evidence: saved.reuse_evidence,
+                perspectives_revision: revision,
+                ..Checkpoint::default()
+            };
+        }
+    }
+
+    pub(super) fn grounded_comments(&self, agents: &[Value]) -> Vec<Value> {
+        let Some(cards) = self.checkpoint.sections.get("roundtable")
+            .and_then(|round| round["cards"].as_array()) else { return Vec::new() };
+        cards.iter().filter_map(|card| {
+            let agent = card["agent"].as_str()?;
+            let id = card["evidence_session_id"].as_str()?;
+            let index = card["evidence_turn_index"].as_u64()?;
+            let turns = agents.iter().find(|a| a["agent"] == agent)?["verified_user_turns"].as_array()?;
+            turns.iter().find(|turn| turn["session_id"] == id && turn["turn_index"] == index)?;
+            Some(json!({"agent":agent, "comment":card["card_comment"].as_str()?.chars().take(240).collect::<String>(),
+                "session_id":id, "turn_index":index}))
+        }).take(6).collect()
     }
 
     fn use_card_instructions(&mut self, instructions: &str) {

@@ -1,0 +1,129 @@
+.personal-observations {
+  min-width: 0;
+  container-type: inline-size;
+  border-top: 1px solid var(--persona-line);
+  padding-top: 21px;
+  color: var(--persona-ink);
+}
+.personal-observations > header, .observation-meta, .observation-status, .observation-angle,
+.personal-observations button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.personal-observations > header, .observation-meta {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.personal-observations h2 { margin: 0; font-size: 21px; letter-spacing: -.02em; }
+.personal-observations button {
+  min-height: 30px; padding: 0; background: transparent; border: 0;
+  font-size: 12px; font-weight: 600; color: var(--persona-accent); cursor: pointer;
+}
+.personal-observations button:disabled { cursor: default; opacity: .55; }
+.personal-observations button:enabled:hover { text-decoration: underline; text-underline-offset: 4px; }
+.personal-observations > p, .observation-meta, .observation-status, .observation-evidence {
+  color: var(--persona-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.personal-observations > p, .observation-meta { margin: 5px 0 8px; }
+.personal-observations > p[role="alert"] { color: var(--persona-red); }
+.observation-meta details { margin-left: auto; }
+.observation-meta details[open] { width: 100%; }
+.observation-meta summary { cursor: pointer; }
+.observation-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+  margin-block: 16px 12px;
+  align-items: start;
+}
+.observation-moment {
+  min-width: 0;
+  border: 1px solid var(--persona-line);
+  border-radius: 15px;
+  background: var(--persona-paper);
+  container-type: inline-size;
+}
+.observation-moment > summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16px;
+  align-items: start;
+  gap: 7px;
+  padding: 16px 18px;
+  cursor: pointer;
+  list-style: none;
+}
+.observation-moment > summary::-webkit-details-marker { display: none; }
+.observation-angle { color: var(--persona-accent); font-weight: 650; font-size: 13px; line-height: 25px; }
+.observation-impression { grid-column: 1 / -1; grid-row: 2; font-size: 14px; color: var(--body-ink); line-height: 1.75; overflow-wrap: anywhere; }
+.observation-moment > summary > svg { margin-top: 6px; color: var(--persona-muted); }
+.observation-moment > summary:hover .observation-impression { color: var(--persona-accent); }
+.observation-moment[open] > summary > svg { rotate: 180deg; }
+.observation-evidence {
+  margin: 0 18px 18px; padding-left: 14px; border-left: 2px solid var(--persona-line);
+  overflow-wrap: anywhere;
+}
+.observation-evidence p { margin: 0; }
+.observation-evidence blockquote { color: var(--persona-ink); font-size: 14px; margin: 4px 0; white-space: pre-wrap; }
+@media (prefers-reduced-motion: no-preference) {
+  .observation-moment > summary > svg { transition: rotate .15s ease; }
+  .observation-moment[open] .observation-evidence { animation: observation-open .18s ease-out; }
+  @keyframes observation-open { from { opacity: 0; transform: translateY(-3px); } }
+}
+
+.observation-entry, .observation-edit fieldset { min-width: 0; }
+.observation-impression b, .observation-my-view strong { color: var(--persona-accent); }
+.observation-time, .observation-actions, .observation-choices, .observation-past > summary,
+.observation-my-view { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; }
+.observation-impression small {
+  display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 9px;
+  font-size: 12px; color: var(--persona-muted); white-space: nowrap;
+}
+.observation-my-view, .observation-edit {
+  padding: 12px 14px; margin-top: 10px; border-radius: 12px; color: var(--persona-ink);
+  background: color-mix(in srgb, var(--persona-accent) 6%, transparent);
+}
+.observation-my-view span { color: var(--persona-muted); }
+.observation-my-view p { width: 100%; white-space: pre-wrap; font-size: 14px; }
+.observation-evidence .observation-reading { margin-block: 8px 3px; }
+.observation-edit fieldset { margin: 0; padding: 0; border: 0; }
+.observation-edit legend { font-size: 14px; font-weight: 600; padding: 0; }
+.observation-choices { gap: 6px; margin-block: 10px; }
+.observation-choices button, .observation-actions button.observation-commit {
+  padding: 3px 11px; border-radius: 16px; border: 1px solid var(--persona-line);
+}
+.observation-choices [aria-pressed=true], .observation-actions button.observation-commit {
+  background: var(--persona-accent); color: var(--persona-surface, white);
+}
+:root[data-theme="dark"] :is(.observation-choices [aria-pressed=true], .observation-actions button.observation-commit) { color: #162338; }
+.observation-edit textarea {
+  resize: vertical; width: 100%; display: block; margin-bottom: 8px; font: inherit; font-size: 14px;
+  padding: 8px 10px; border: 1px solid var(--persona-line); border-radius: 9px;
+  background: transparent; color: var(--persona-ink);
+}
+.observation-edit .observation-actions { justify-content: end; }
+.observation-edit .observation-actions span { margin-right: auto; color: var(--persona-muted); }
+.observation-actions[role="alert"] { color: var(--persona-red); }
+.observation-past > summary { cursor: pointer; gap: 6px; padding-block: 8px; width: fit-content; }
+.observation-past[open] > summary svg:last-child { rotate: 180deg; }
+.observation-past article { border-top: 1px solid var(--persona-line); padding-top: 10px; margin-bottom: 8px; }
+.share-type-switch {
+  display: flex; gap: 6px; align-items: center; margin-inline-start: auto; padding: 6px 0;
+  background: transparent; border: none; font-size: 12px; color: var(--persona-ink); cursor: pointer;
+}
+.share-type-switch span { width: 30px; background: var(--persona-muted); border-radius: 10px; padding: 3px; }
+.share-type-switch span::before { content: ""; display: block; width: 12px; height: 12px; border-radius: 50%; background: white; }
+.share-type-switch[aria-checked=true] span { background: var(--persona-accent); }
+.share-type-switch[aria-checked=true] span::before { transform: translateX(12px); }
+:root[data-theme="dark"] .share-type-switch span::before { background: #162338; }
+.personal-observations :focus-visible, .share-type-switch:focus-visible { outline: 2px solid var(--persona-accent); outline-offset: 3px; }
+@media (prefers-reduced-motion: no-preference) {
+  .share-type-switch span::before { transition: transform .16s ease-out; }
+  .observation-edit, .observation-my-view { animation: observation-open .18s ease-out; }
+}
+@container (max-width: 380px) {
+  .observation-edit .observation-actions span { width: 100%; }
+  .observation-evidence { padding-left: 9px; }
+}

@@ -1,6 +1,5 @@
 use super::server::AppState;
 use crate::collector::adapters::{self, TranscriptTurn};
-use crate::config::workspace_hash;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -56,7 +55,11 @@ pub(crate) fn load_visible(
     path: &std::path::Path,
     id: &str,
 ) -> ReadResult<Vec<TranscriptTurn>> {
-    let mut turns = adapters::read_transcript(adapter, path, id)
+    let mut turns = if adapter == "codex" && adapters::codex_rollout_stem(path).is_some() {
+        super::project_review::pages::read_codex_transcript(path, id, None)
+    } else {
+        adapters::read_transcript(adapter, path, id)
+    }
         .map_err(|_| (StatusCode::NOT_FOUND, "The session log is unavailable"))?;
     if adapter == "workbuddy" {
         for turn in &mut turns {
@@ -238,14 +241,11 @@ pub(crate) async fn read(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid session read parameters"));
     }
-    if let Some(requested) = workspace_hash(query.workspace_path.as_deref()) {
-        let actual = state.store.session_workspace(&id).map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not load session owner",
-            )
-        })?;
-        if workspace_hash(actual.as_deref()).as_deref() != Some(requested.as_str()) {
+    if let Some(path) = query.workspace_path.as_deref() {
+        let scope = state.store.projects.scope(Some(path));
+        if state.store.context_member(&scope, &id).map_err(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not load session owner")
+        })?.is_none() {
             return Err((StatusCode::NOT_FOUND, "Session is not in this project"));
         }
     }

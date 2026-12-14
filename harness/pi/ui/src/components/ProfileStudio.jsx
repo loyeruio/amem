@@ -13,6 +13,7 @@ import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
 
 import HarnessIcon from "./HarnessIcon.jsx";
 import ProfileCardDeck from "./ProfileCardDeck.jsx";
+import PersonalObservations from "./PersonalObservations.jsx";
 import { harnessBrand } from "./harnessBrands.js";
 import "./profileStudio.css";
 import { exportReviews, publicRules } from "./profileShareData.js";
@@ -61,7 +62,7 @@ function ProfileSourceLink({ title, onClick }) {
   </button>;
 }
 
-function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect, t }) {
+function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect, onOpenSource, t }) {
   const boxRef = useRef(null);
   const wheelState = useRef({ last: 0, direction: 0, delta: 0, flipped: false });
   const count = quotes.length;
@@ -121,6 +122,11 @@ function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect,
             title={item.quote}
             onClick={() => onSelect(idx)} />)}
         </span>}
+        {active.sessionId && onOpenSource && <button className="persona-quote-origin" type="button"
+          title={active.label || t("Open the original quote")}
+          onClick={() => onOpenSource({ sessionId: active.sessionId, turnIndex: active.turnIndex })}>
+          {t("Open the original quote")}<ArrowUpRight size={13} aria-hidden="true" />
+        </button>}
       </figcaption>
     </figure>
   );
@@ -133,22 +139,44 @@ function ArchetypeMark({ archetype }) {
   </span>;
 }
 
-function ArchetypeComparison({ reviews, t }) {
-  const opinions = reviews.filter(({ impression }) => impression.mbti_archetype);
-  const codes = new Set(opinions.map(({ impression }) => impression.mbti_archetype.code));
-  if (codes.size < 2) return null;
-
-  const label = t("Collaboration archetypes by AI");
-  return <div className="persona-archetype-comparison">
-    <span>{label}</span>
-    <ul aria-label={label}>
-      {opinions.map(({ agent, impression }) => <li key={agent.agent}>
-        <HarnessIcon agent={agent.agent} size={19} />
-        <span>{agentLabel(agent.agent)}</span>
-        <span className="persona-archetype-code">{impression.mbti_archetype.code}</span>
-      </li>)}
-    </ul>
-  </div>;
+function ArchetypeComparison({ reviews, selectedId, onSelect, t, language }) {
+  const [expanded, setExpanded] = useState(false);
+  const many = reviews.length > 6;
+  const zh = language === "zh-CN";
+  const count = new Intl.NumberFormat(language).format(reviews.length);
+  const comments = reviews.filter(({ quote }) => quote).length;
+  const privateLabel = zh ? "暂无短评" : "No comment yet";
+  const label = t(reviews.some(({ impression }) => impression.mbti_archetype)
+    ? "Collaboration archetypes by AI" : "Agent impressions");
+  return <>
+    <header className="persona-section-title">
+      <h2>{t("Impressions across AIs")}
+        {many && <small>{zh ? `${comments} 条短评` : `${comments} comments`}</small>}
+      </h2>
+      {many ? <button className="persona-compare-toggle" type="button" aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>
+        {expanded ? (zh ? "收起对比" : "Collapse") : (zh ? `对比 ${count} 位 AI` : `Compare all ${count} AIs`)}
+        <ChevronDown size={14} aria-hidden="true" />
+      </button> : reviews.length > 0 && <span>{t("{0} impressions", [count])}</span>}
+    </header>
+    {reviews.length > 1 && <div className="persona-archetype-comparison" data-compact={many && !expanded || undefined}>
+      <ul aria-label={label}>
+        {reviews.map(({ agent, impression, quote }) => {
+          const name = agentLabel(agent.agent);
+          const mark = quote ? impression.mbti_archetype?.code : privateLabel;
+          const description = [name, mark].filter(Boolean).join(" · ");
+          return <li key={agent.agent}>
+            <button type="button" aria-pressed={agent.agent === selectedId} onClick={() => onSelect(agent.agent)}
+              title={description} aria-label={description} data-unwritten={!quote || undefined}>
+              <HarnessIcon agent={agent.agent} size={many && !expanded ? 24 : 19} />
+              <span>{name}</span>
+              {mark && <span className="persona-archetype-code">{mark}</span>}
+            </button>
+          </li>;
+        })}
+      </ul>
+    </div>}
+  </>;
 }
 
 function useImpressionCopyMotion(text) {
@@ -167,11 +195,13 @@ function useImpressionCopyMotion(text) {
   return copy;
 }
 
-function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen, onEvidenceChange, onOpenSource, generation, t, language }) {
+function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen, onEvidenceChange, onOpenSource, onShare, generation, t, language }) {
   const archetype = impression.mbti_archetype;
   const summary = cleanText(impression.summary);
   const headline = cleanText(impression.headline);
   const amemDraft = submission ? cleanText(impression.card_comment) : "";
+  const hasTurn = impression.evidence_sessions?.some(source => source.turn_index != null);
+  const zh = language === "zh-CN";
   const publicCopy = useImpressionCopyMotion(quote || headline || summary);
   const draftCopy = useImpressionCopyMotion(amemDraft);
   const normalizedSummary = normalizeText(summary);
@@ -202,17 +232,22 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
             <ChevronDown className="persona-disclosure" size={17} weight="bold" aria-hidden="true" />
           </span>
         </span>
+        {quote ? <span ref={publicCopy} className="persona-ai-quote" aria-live="polite">
+          <span aria-hidden="true" className="persona-quotation">“</span><span>{quote}</span>
+        </span> : <span ref={publicCopy} className="persona-ai-private-label" aria-live="polite">
+          <strong>{zh ? "暂无可分享的短评" : "No shareable comment yet"}</strong>
+          {hasTurn ? (headline || summary || t("Read this AI’s observations"))
+            : zh ? "这张卡还没关联到你的具体发言。展开依据可以查看已有的会话记录。"
+              : "No specific user turn is linked yet. Open the evidence to review the available records."}
+        </span>}
         <span className="persona-ai-numbers">
           {submission ? <span className="persona-role-badge">{t("Submitted via MCP")}</span>
             : impression.role_badge && <span className="persona-role-badge">{impression.role_badge}</span>}
+          {quote && archetype && <span className="persona-archetype-code" title={archetype.title}>{archetype.code}</span>}
           {!submission && quote && <span>{t("Amem draft")}</span>}
           {agent.session_count != null && <span>{t("{0} sessions", [format.format(agent.session_count)])}</span>}
           {agent.memory_count != null && <span>{t("{0} memories", [format.format(agent.memory_count)])}</span>}
         </span>
-        {quote ? <span ref={publicCopy} className="persona-ai-quote" aria-live="polite">
-          <span aria-hidden="true" className="persona-quotation">“</span><span>{quote}</span>
-        </span> : headline ? <span ref={publicCopy} className="persona-ai-quote" aria-live="polite">{headline}</span>
-          : <span ref={publicCopy} className="persona-ai-private-label" aria-live="polite">{summary || t("Read this AI’s observations")}</span>}
       </summary>
       <div className="persona-ai-details">
         {submission && !submission.session_id && <p>{t("This Agent sent its impression directly without attaching a conversation.")}</p>}
@@ -226,7 +261,8 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
           <ArchetypeMark archetype={archetype} />
           <p className="persona-archetype-reason">{archetype.reason}</p>
         </div>}
-        {normalizedSummary && (quote || headline) && ![quote, archetype?.reason].some((text) => normalizeText(text) === normalizedSummary) &&
+        {!quote && !hasTurn && headline && <strong>{headline}</strong>}
+        {normalizedSummary && (quote || headline || !hasTurn) && ![quote, archetype?.reason].some((text) => normalizeText(text) === normalizedSummary) &&
           <p className="agent-summary">{summary}</p>}
         {tags.length > 0 && <div className="profile-tag-row">
           {tags.map((tag) => <span className="profile-tag" key={tag}>{tag}</span>)}
@@ -251,12 +287,20 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
         {sources.length > 0 && <ul className="agent-evidence-list">
           {sources.map(({ sessionId, turnIndex, label, quote: excerpt }) => <li key={sessionId + ":" + (turnIndex ?? "")}>
             <ProfileSourceLink title={label} onClick={() => onOpenSource?.({ sessionId, turnIndex })} />
-            {excerpt && <p>“{excerpt}”</p>}
+            {excerpt && <p>{turnIndex == null
+              ? (zh ? "会话摘录 · " : "Excerpt · ") + excerpt : `“${excerpt}”`}</p>}
           </li>)}
         </ul>}
       </div>
     </details>
-    {generation}
+    <div className="persona-ai-actions">
+      {generation}
+      <button type="button" className="persona-icon-button persona-ai-share" onClick={onShare}
+        disabled={!onShare} title={onShare ? t("Share") : t("No shareable AI comments yet")}
+        aria-label={t("Share") + " · " + agentLabel(agent.agent)}>
+        <ShareNetworkIcon size={16} aria-hidden="true" />
+      </button>
+    </div>
     </div>
   );
 }
@@ -564,7 +608,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const { t, language } = useT();
   const scroll = useRef(null);
   const shareTrigger = useRef(null);
-  const [shareOpen, setShareOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(null);
+  const [selectedAgent, setSelectedAgent] = useState(null);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -602,7 +647,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     const connect = () => streamDaemonEvents({
       signal: controller.signal,
       onEvent: ({ kind, data: event }) => {
-        if (kind !== "personal_insights_updated" || !(event?.agent_comment || event?.agent_impression) || refresh) return;
+        if (kind !== "personal_insights_updated" || !(event?.agent_comment || event?.agent_impression || event?.observations) || refresh) return;
         refresh = setTimeout(() => {
           refresh = undefined;
           loadInsights(controller.signal);
@@ -627,7 +672,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const estimateTrigger = useRef(null);
   const running = Boolean(data?.progress?.running);
   const cardProgress = data?.progress?.agent ? data.progress : null;
-  const portraitProgress = cardProgress ? null : data?.progress;
+  const observationProgress = data?.progress?.stage?.startsWith("observations") ? data.progress : null;
+  const portraitProgress = cardProgress || observationProgress ? null : data?.progress;
   const generationOutcome = portraitProgress?.outcome;
   const hasResearchStatus = portraitProgress?.running || generationOutcome || portraitProgress?.draft_available;
   const generateLabel = data?.progress?.draft_available ? "Continue research"
@@ -693,6 +739,12 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     () => profileReviews(corpus.agents, insights.agent_impressions || [], insights.agent_comments || {}),
     [corpus.agents, insights.agent_impressions, insights.agent_comments],
   );
+  const activeAgent = reviews.find(({ agent }) => agent.agent === selectedAgent)?.agent.agent ?? reviews[0]?.agent.agent;
+  const shareable = useMemo(() => {
+    // A filtered signed comment must never silently turn into a different Amem draft.
+    const visible = new Map(reviews.map(({ agent, quote }) => [agent.agent, quote]));
+    return exportReviews(reviews, corpus).filter((item) => visible.get(item.agent) === item.quote);
+  }, [reviews, corpus]);
   const displayedSummary = cleanText(insights.synthesis_summary || data?.personal_context?.profile);
   const archetype = insights.mbti_archetype;
   const publicTitle = cleanText(insights.persona_title);
@@ -719,7 +771,6 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const activeQuoteIndex = signatureQuotes.length
     ? ((quoteState.index % signatureQuotes.length) + signatureQuotes.length) % signatureQuotes.length
     : 0;
-  const activeSignature = signatureQuotes[activeQuoteIndex] || null;
   const stepSignatureQuote = useCallback((delta) => {
     setQuoteState((prev) => {
       const len = Math.max(1, signatureQuotes.length);
@@ -777,13 +828,28 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
 
   const hasVerifiedEvidence = Boolean((insights.agent_impressions || []).some((item) => item.evidence_sessions?.length));
   const useExistingEvidence = hasVerifiedEvidence && reuseEvidence;
-  const generationOptions = reviewGeneration?.agent
-    ? { language, agent: reviewGeneration.agent }
-    : { language, reuse_evidence: useExistingEvidence };
-  const openGenerationReview = (event, agent) => {
+  const reviewingObservations = Boolean(reviewGeneration?.observations);
+  const zh = language === "zh-CN";
+  const usePerspectives = reviewGeneration?.reference && !reviewGeneration.skipReference;
+  const referenceOptions = usePerspectives ? {
+    observation_revision: reviewGeneration.reference.revision,
+    reference_model: reviewGeneration.reference.model,
+  } : {};
+  const generationOptions = reviewingObservations
+    ? { language, observations_for: reviewGeneration.observations }
+    : reviewGeneration?.agent
+    ? { language, agent: reviewGeneration.agent, ...referenceOptions }
+    : { language, reuse_evidence: useExistingEvidence, ...referenceOptions };
+  const openGenerationReview = (event, agent, observations) => {
     estimateTrigger.current = event.currentTarget;
     setGenerationStartError("");
-    setReviewGeneration({ agent });
+    const report = data?.observations;
+    const eligible = report?.items?.filter(item => item.available && (!agent || item.agent === agent)
+      && (!item.feedback || item.feedback.view === "consistent"));
+    const reference = !observations && report?.revision && data.observation_model && eligible?.length
+      ? { revision: report.revision, count: eligible.length, model: data.observation_model }
+      : null;
+    setReviewGeneration({ agent, observations, reference });
   };
 
   const startGenerate = async (budget) => {
@@ -946,27 +1012,47 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const blockedGeneration = running || startingGeneration ? t("An impression task is already running.")
     : !data?.model_ready ? t("Configure a language model to regenerate impressions.") : "";
 
-  const exportData = shareOpen ? {
-    generated: updated,
-    reviews: exportReviews(reviews, corpus),
-    agents: contributingAgents,
-    ruleCount: activeCount,
-    rules: publicRules(insights.guidelines || [], corpus),
-  } : null;
+  const canShare = (id) => shareable.some((item) => item.agent === id);
+  const unavailable = pane === "impressions" && !canShare(activeAgent);
+  const openShare = (event, reviewKey = activeAgent) => {
+    if (pane === "impressions" && !canShare(reviewKey)) return;
+    shareTrigger.current = event.currentTarget;
+    // Freeze this batch while the dialog is open, including during background refreshes.
+    setShareOpen({
+      mode: pane,
+      reviewKey,
+      data: {
+        generated: updated,
+        reviews: shareable,
+        agents: contributingAgents,
+        ruleCount: activeCount,
+        rules: publicRules(insights.guidelines || [], corpus),
+      },
+    });
+  };
 
   return (
     <div className="profile-studio-scroll" ref={scroll}>
       <div className="profile-studio">
         <header className="profile-hero">
           <h1>{t("How every AI sees you")}</h1>
+          {!loading && <div className="profile-pane-bar">
+            <SegmentedControl label={t("AI Impressions")} value={pane} onChange={(next) => {
+              setPane(next);
+              scroll.current?.scrollTo({ top: 0, behavior: "instant" });
+            }} items={[
+              { value: "impressions", label: t("Personal impressions") },
+              { value: "guidelines", label: t("Collaboration guidelines") },
+            ]} />
+          </div>}
           <div className="profile-hero-actions">
             {pane === "guidelines" && <button type="button" className="secondary-button" onClick={copyMarkdown}>
               {copiedMd ? <Check size={15} /> : <Copy size={15} />}
               {copiedMd ? t("Copied") : t("Copy AGENTS.md")}
             </button>}
-            <button ref={shareTrigger} type="button" className="secondary-button persona-share-launch"
-              disabled={loading || (!contributingAgents.length && !displayedSummary && !activeCount)}
-              onClick={() => setShareOpen(true)}>
+            <button type="button" className="secondary-button persona-share-launch"
+              disabled={loading || unavailable || (!contributingAgents.length && !displayedSummary && !activeCount)}
+              title={unavailable ? t("No shareable AI comments yet") : undefined} onClick={openShare}>
               <ShareNetworkIcon size={17} aria-hidden="true" />{t("Share")}
             </button>
           </div>
@@ -977,15 +1063,6 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
 
         {loading ? <div className="profile-loading">{t("Loading AI impressions…")}</div> : (
           <div className="profile-layout">
-            <div className="profile-pane-bar">
-              <SegmentedControl label={t("AI Impressions")} value={pane} onChange={(next) => {
-                setPane(next);
-                scroll.current?.scrollTo({ top: 0, behavior: "instant" });
-              }} items={[
-                { value: "impressions", label: t("Personal impressions") },
-                { value: "guidelines", label: t("Collaboration guidelines") },
-              ]} />
-            </div>
             {pane === "impressions" && <div className="profile-impressions profile-section">
               <section className="persona-card persona-main-card" aria-label={t("Cross-AI profile")}>
                 <header className="persona-card-header">
@@ -1031,7 +1108,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                     </div>}
                     {signatureQuotes.length > 0 && <SignatureQuoteWheel quotes={signatureQuotes}
                       activeIndex={activeQuoteIndex} direction={quoteState.direction}
-                      onStep={stepSignatureQuote} onSelect={selectSignatureQuote} t={t} />}
+                      onStep={stepSignatureQuote} onSelect={selectSignatureQuote} onOpenSource={onOpenSource} t={t} />}
                   </div>
                 </div>
 
@@ -1041,13 +1118,9 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                       <dt>{label}</dt><dd>{value}</dd>
                     </div>)}
                   </dl>
-                  {contributingAgents.length > 0 && <div className="persona-signers" role="group" aria-label={t("Connected AIs")}>
-                    <span>{t("Across your AI tools")}</span>
-                    <div>{contributingAgents.map(agent => <HarnessIcon key={agent} agent={agent} named size={26} />)}</div>
-                  </div>}
                 </footer>
 
-                {(displayedSummary || legacyTitle || activeSignature?.sessionId || archetype) && <details className="persona-summary-details">
+                {(displayedSummary || legacyTitle || contributingAgents.length > 0 || archetype) && <details className="persona-summary-details">
                   <summary>{t("Read the full portrait")}<ChevronDown size={14} aria-hidden="true" /></summary>
                   {legacyTitle && <strong>{legacyTitle}</strong>}
                   {displayedSummary && <p>{displayedSummary}</p>}
@@ -1057,33 +1130,23 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                     <ArchetypeMark archetype={archetype} />
                     <p className="persona-archetype-reason">{archetype.reason}</p>
                   </div>}
-                  {activeSignature?.sessionId && <ProfileSourceLink
-                    title={activeSignature.label || t("Open the original quote")}
-                    onClick={() => onOpenSource?.({ sessionId: activeSignature.sessionId, turnIndex: activeSignature.turnIndex })} />}
+                  {contributingAgents.length > 0 && <div className="persona-signers" role="group" aria-label={t("Connected AIs")}>
+                    <span>{t("Across your AI tools")}</span>
+                    <div>{contributingAgents.map(agent => <HarnessIcon key={agent} agent={agent} named size={26} />)}</div>
+                  </div>}
                 </details>}
               </section>
 
-              {data && !data.model_ready && <aside className="persona-model-note">
-                <span>{t("Connect a model for a cross-AI portrait, or ask your own Agent to sign an impression via MCP.")}</span>
-                <button type="button" className="text-button" onClick={() => onOpenSettings?.("models")}>{t("Configure model")}</button>
-                <button type="button" className="text-button" onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(t("Based on our work together, write me a first-person impression. Show it to me, then save it with memory_submit_impression after I approve. You can omit the session ID."));
-                    setNotice(t("Copied"));
-                  } catch { setError(t("Could not copy")); }
-                }}>{t("Copy prompt for my agent")}</button>
-              </aside>}
-
               <section className="profile-section persona-review-section">
-                <header className="persona-section-title">
-                  <h2>{t("Impressions across AIs")}</h2>
-                  {reviews.length > 0 && <span>{t("{0} impressions", [number.format(reviews.length)])}</span>}
-                </header>
-                <ArchetypeComparison reviews={reviews} t={t} />
+                <ArchetypeComparison reviews={reviews} selectedId={activeAgent} onSelect={setSelectedAgent}
+                  t={t} language={language} />
                 {reviews.length > 0 ? (
-                  <ProfileCardDeck label={t("Impressions across AIs")} wheel equalHeight>
+                  <ProfileCardDeck label={t("Impressions across AIs")} wheel dots={false} equalHeight
+                    selectedId={activeAgent} onSelect={setSelectedAgent}>
                     {reviews.map(({ agent, impression, quote, submission }) => (
                       <AgentImpressionRow key={agent.agent} agent={agent} impression={impression} quote={quote}
+                        data-deck-id={agent.agent} data-deck-label={agentLabel(agent.agent)}
+                        onShare={canShare(agent.agent) ? (event) => openShare(event, agent.agent) : undefined}
                         submission={submission}
                         evidenceOpen={evidenceOpen} onEvidenceChange={setEvidenceOpen} onOpenSource={onOpenSource}
                         generation={agent.session_count > 0 && <AgentGenerationControl agent={agent.agent} signed={!!submission}
@@ -1113,6 +1176,30 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                   </ul>
                 </details>}
               </section>
+
+              {data && !data.model_ready && <aside className="persona-model-note">
+                <span>{t("Connect a model for a cross-AI portrait, or ask your own Agent to sign an impression via MCP.")}</span>
+                <button type="button" className="text-button" onClick={() => onOpenSettings?.("models")}>{t("Configure model")}</button>
+                <button type="button" className="text-button" onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(t("Based on our work together, write me a first-person impression. Show it to me, then save it with memory_submit_impression after I approve. You can omit the session ID."));
+                    setNotice(t("Copied"));
+                  } catch { setError(t("Could not copy")); }
+                }}>{t("Copy prompt for my agent")}</button>
+              </aside>}
+
+              {data && <PersonalObservations report={data.observations} progress={observationProgress}
+                language={language} onOpenSource={onOpenSource} onStop={stopGenerate}
+                onReload={() => loadInsights()}
+                onSave={async body => {
+                  const observations = await daemonRequest("/v1/personal/insights/observation-feedback", { method: "PUT", body });
+                  setData(current => current ? { ...current, observations } : current);
+                }}
+                disabled={!!blockedGeneration || !data.observation_model || !corpus.total_sessions}
+                onReview={event => openGenerationReview(event, null, data.observation_model)}
+                ring={observationProgress?.running && <ResearchRing running
+                  spin={observationProgress.stage === "observations-writing"}
+                  percent={Math.round(100 * observationProgress.completed / observationProgress.total)} />} />}
             </div>}
 
             {pane === "guidelines" && <section className="profile-section profile-guidelines">
@@ -1193,12 +1280,40 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
       {active && reviewGeneration && !running && <ModelTaskReview endpoint="/v1/personal/insights/generate"
         options={generationOptions} busy={startingGeneration} onStart={startGenerate} startError={generationStartError}
         dialogTrigger={estimateTrigger} onCancel={() => setReviewGeneration(null)}
-        title={reviewGeneration.agent ? t("Regenerate {0}’s impression", [agentLabel(reviewGeneration.agent)]) : undefined}
+        title={reviewingObservations ? (language === "zh-CN" ? "从会话中提炼六维观察" : "Explore six perspectives")
+          : reviewGeneration.agent ? t("Regenerate {0}’s impression", [agentLabel(reviewGeneration.agent)]) : undefined}
         showSessions={!reviewGeneration.agent}
-        startLabel={t(reviewGeneration.agent ? "Regenerate card" : generateLabel)}>
+        startLabel={reviewingObservations ? (language === "zh-CN" ? "开始提炼" : "Start analysis")
+          : t(reviewGeneration.agent ? "Regenerate card" : generateLabel)}>
+        {reviewingObservations && <div className="persona-estimate-notes">
+          <strong>{reviewGeneration.observations}</strong>
+          <span>{language === "zh-CN"
+            ? "从上列数量的本机会话中抽样，将过滤后的用户原话和相邻的 AI 回复片段发给此模型。只更新六维观察，结果保存在本机。"
+            : "Filtered excerpts from sampled local conversations, including your words and preceding AI replies, will go to this model. Only your local observations will change."}</span>
+        </div>}
+        {!reviewingObservations && <div className="persona-reference">
+          {reviewGeneration.reference && <>
+            <label className="persona-reuse-toggle">
+              <input type="checkbox" checked={!!usePerspectives} disabled={startingGeneration}
+                onChange={event => setReviewGeneration({ ...reviewGeneration, skipReference: !event.target.checked })} />
+              <span>{zh ? "先参考六维观察" : "Start with six perspectives"}</span>
+            </label>
+            {usePerspectives && <p>{zh
+              ? `最多核对 ${reviewGeneration.reference.count} 条。原话对得上的解读会发给 ${reviewGeneration.reference.model}。你写的补充留在本机。`
+              : `Check up to ${reviewGeneration.reference.count} readings against the original messages. Matching readings go to ${reviewGeneration.reference.model}. Your notes stay on this device.`}</p>}
+          </>}
+          <p>{reviewGeneration.agent
+            ? (zh ? "这张卡只用这位 Agent 的对话作依据。已有公开画像用于避免重复。" : "Only this Agent’s conversations count as evidence. Your public portrait helps avoid repetition.")
+            : (zh ? "各位 AI 先从自己的对话里写短评，再对照这些短评和原话写综合画像。" : "Each AI draws on its own conversations. The portrait compares their comments with the original messages.")}</p>
+          {!reviewGeneration.reference && !data?.observations && data?.observation_model && !!corpus.total_sessions &&
+            <button type="button" className="text-button" disabled={startingGeneration}
+              onClick={() => setReviewGeneration({ observations: data.observation_model })}>
+              {zh ? "想先看看六维观察？查看提炼用量" : "Explore six perspectives first · Review usage"}
+            </button>}
+        </div>}
         {reviewGeneration.agent && insights.agent_comments?.[reviewGeneration.agent] &&
           <p className="persona-estimate-notes">{t("Amem’s new draft appears under evidence. The Agent’s signed comment stays on the card.")}</p>}
-        {!reviewGeneration.agent && hasVerifiedEvidence && <label className="persona-reuse-toggle" style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", margin: "8px 0" }}>
+        {!reviewingObservations && !reviewGeneration.agent && hasVerifiedEvidence && <label className="persona-reuse-toggle">
           <input type="checkbox" checked={reuseEvidence} onChange={(event) => setReuseEvidence(event.target.checked)} disabled={startingGeneration} />
           <span>{t("Reuse verified conversations to refresh comments and per-Agent MBTI")}</span>
         </label>}
@@ -1214,7 +1329,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
           setNotice(t("Profile and guidelines saved."));
         }} />}
       {active && shareOpen && <Suspense fallback={null}>
-        <ProfileShareCard data={exportData} initialMode={pane} triggerRef={shareTrigger} onClose={() => setShareOpen(false)} />
+        <ProfileShareCard data={shareOpen.data} initialMode={shareOpen.mode} initialReviewKey={shareOpen.reviewKey}
+          triggerRef={shareTrigger} onClose={() => setShareOpen(null)} />
       </Suspense>}
     </div>
   );

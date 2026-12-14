@@ -157,19 +157,11 @@ async fn distill(
     let wiki_root = cfg.resolved_wiki_dir();
     let min = cfg.wiki.distill_min_cluster;
     let clusters = store.find_distill_clusters(min)?;
-    let themes = if all {
-        plan_themes(clusters)
-    } else {
-        clusters
-            .into_iter()
-            .take(4)
-            .map(|(cue, rows)| Theme {
-                cue,
-                rows,
-                scope: ThemeScope::Global,
-            })
-            .collect()
-    };
+    let mut themes = plan_themes(clusters);
+    if !all {
+        themes.retain(|t| t.rows.len() >= min && !matches!(t.scope, ThemeScope::Unsupported(_)));
+        themes.truncate(4);
+    }
     let mut progress = WikiProgress {
         total: themes.len(),
         ..Default::default()
@@ -241,12 +233,10 @@ async fn distill(
                     if wiki_was_deleted(store, &slug)? {
                         return Ok(Outcome::Skipped("wiki_deleted"));
                     }
-                    if all {
-                        let current = store.current_wiki_evidence(&memories)?;
-                        memories.retain(|m| current.contains(&m.id));
-                        if memories.len() < min {
-                            return Ok(Outcome::Skipped("insufficient_evidence"));
-                        }
+                    let current = store.current_wiki_evidence(&memories)?;
+                    memories.retain(|m| current.contains(&m.id));
+                    if memories.len() < min {
+                        return Ok(Outcome::Skipped("insufficient_evidence"));
                     }
                     let file_path = wiki_root.join(format!("{}.md", slug));
                     let existing = read_page(&file_path)?;
@@ -296,15 +286,11 @@ async fn distill(
                         tracing::warn!(%slug, %cue, "Wiki output failed citation validation");
                         return Ok(Outcome::Skipped("evidence_rejected"));
                     };
-                    let linked_ids: Vec<_> = if all {
-                        mem_ids
-                            .into_iter()
-                            .filter(|id| cited.contains(id.as_str()))
-                            .collect()
-                    } else {
-                        mem_ids
-                    };
-                    if all && store.current_wiki_evidence(&memories)?.len() != memories.len() {
+                    let linked_ids: Vec<_> = mem_ids
+                        .into_iter()
+                        .filter(|id| cited.contains(id.as_str()))
+                        .collect();
+                    if store.current_wiki_evidence(&memories)?.len() != memories.len() {
                         return Ok(Outcome::Skipped("evidence_changed"));
                     }
                     let _lock = super::editor::lock_writes();
@@ -741,8 +727,19 @@ mod tests {
                 .iter()
                 .filter(|row| row.status == "consolidated")
                 .count(),
-            6
+            4
         );
+        for theme in themes.iter().filter(|t| matches!(t.scope, ThemeScope::Project(_))) {
+            let cited = &theme.rows[0].id;
+            let item = store.evidence(cited, None).unwrap().unwrap().data;
+            assert_eq!(item["state"], "current");
+            assert_eq!(item["wikis"].as_array().unwrap().len(), 1);
+            let pending = store.current_wiki_evidence(&theme.rows).unwrap();
+            assert!(!pending.contains(cited));
+            assert!(pending.contains(&theme.rows[1].id));
+            assert!(store.find_distill_clusters(1).unwrap().iter()
+                .all(|(_, rows)| rows.iter().all(|r| &r.id != cited)));
+        }
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 8);

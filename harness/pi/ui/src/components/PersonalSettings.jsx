@@ -5,9 +5,10 @@ import { useT } from "../i18n/index.js";
 import HelpTip, { keepDialogOpenForHelp } from "./HelpTip.jsx";
 import OptionMenu from "./OptionMenu.jsx";
 import SegmentedControl from "./SegmentedControl.jsx";
-import { BookOpen, History, Layers2, Network, Settings2, X } from "../icons.js";
+import { BookOpen, Folder, History, Layers2, Network, Settings2, X } from "../icons.js";
 import AnnotationActions from "./AnnotationActions.jsx";
 import PromptEditor from "./PromptEditor.jsx";
+import ProjectBoundaries from "./ProjectBoundaries.jsx";
 import AgentSourceReport from "./AgentSourceReport.jsx";
 
 const groups = [
@@ -43,11 +44,16 @@ const tabs = [
   ["prompts", "Prompts", BookOpen],
   ["models", "Models", Settings2],
   ["sources", "Agent sources", Network],
+  ["projects", "Projects & sync", Folder],
   ["storage", "Local storage", Layers2],
   ["history", "Historical annotations", History],
 ];
 
-export default function PersonalSettings({ onClose, onSaved, initialTab = "prompts" }) {
+const originLabels = { personal: "Personal settings", hub: "Hub account", default: "Built-in default", config: "Configuration file", environment: "Environment variable", none: "No key" };
+const endpoint = value => value?.trim().replace(/\/+$/, "");
+const changed = model => endpoint(model.original ?? model.base_url) !== endpoint(model.base_url);
+
+export default function PersonalSettings({ onClose, onSaved, initialTab = "prompts", onRestoreFocus }) {
   const { t, language, setLanguage } = useT();
   const id = useId();
   const scroll = useRef(null);
@@ -75,7 +81,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
   useEffect(() => {
     const controller = new AbortController();
     daemonRequest("/v1/personal/settings", { signal: controller.signal })
-      .then(setSettings).catch((cause) => { if (!controller.signal.aborted) setError(cause.message); });
+      .then(setSettings).catch((cause) => { if (!controller.signal.aborted) setError(t(cause.message)); });
     return () => controller.abort();
   }, []);
 
@@ -96,7 +102,12 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
 
   const editModel = (group, key, value) => {
     setModelTests((current) => ({ ...current, [group]: null }));
-    setSettings((current) => ({ ...current, [group]: { ...current[group], [key]: value } }));
+    setSettings((current) => {
+      const old = current[group];
+      const next = { ...old, original: old.original ?? old.base_url, [key]: value };
+      if (key === "base_url" && endpoint(old.base_url) !== endpoint(value)) next.api_key = undefined;
+      return { ...current, [group]: next };
+    });
   };
   const editSource = (index, key, value) => {
     setSettings((current) => ({ ...current,
@@ -128,12 +139,12 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
       onSaved();
     } catch (cause) {
       setNotice("");
-      setError(cause.message);
+      setError(t(cause.message));
     } finally { setBusy(false); }
   }
 
   const modelBody = () => Object.fromEntries(groups.map(([group]) => {
-    const { configured, api_key, dimensions, max_dimensions, ...model } = settings[group];
+    const { configured, original, source, api_key, dimensions, max_dimensions, ...model } = settings[group];
     return [group, { ...model, dimensions: dimensions == null ? undefined : Number(dimensions), api_key: api_key?.trim() || undefined }];
   }));
 
@@ -169,7 +180,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     setCheckingOllama(true);
     setError("");
     try { setOllama(await daemonRequest("/v1/personal/ollama-models")); }
-    catch (cause) { setError(cause.message); }
+    catch (cause) { setError(t(cause.message)); }
     finally { setCheckingOllama(false); }
   }
 
@@ -177,7 +188,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     if (!model) return;
     setModelTests((current) => ({ ...current, llm: null }));
     setSettings((current) => ({ ...current, llm: {
-      ...current.llm, enabled: true, base_url: ollama.base_url, model, api_key: undefined,
+      ...current.llm, original: current.llm.original ?? current.llm.base_url, enabled: true, base_url: ollama.base_url, model, api_key: undefined,
     } }));
   }
 
@@ -189,7 +200,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     try {
       const result = await daemonRequest("/v1/personal/ollama-embedding", { method: "POST", body: { model } });
       setSettings((current) => ({ ...current, embedding: {
-        ...current.embedding, enabled: true, base_url: result.base_url, model,
+        ...current.embedding, original: current.embedding.original ?? current.embedding.base_url, enabled: true, base_url: result.base_url, model,
         api_key: undefined, dimensions: result.dimensions, request_dimensions: false,
       } }));
     } catch (cause) { setError(t(cause.message)); }
@@ -199,7 +210,10 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
   return <Dialog.Root open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
     <Dialog.Portal>
       <Dialog.Overlay className="modal-backdrop" />
-      <Dialog.Content className="settings-modal settings-dialog personal-settings" aria-describedby={undefined} onEscapeKeyDown={keepDialogOpenForHelp}>
+      <Dialog.Content className="settings-modal settings-dialog personal-settings" aria-describedby={undefined}
+        onEscapeKeyDown={keepDialogOpenForHelp} onCloseAutoFocus={(event) => {
+          if (onRestoreFocus) { event.preventDefault(); onRestoreFocus(); }
+        }}>
         <header className="personal-settings-heading">
           <div className="personal-settings-title">
             <Dialog.Title>{t("Personal settings")}</Dialog.Title>
@@ -279,7 +293,12 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                   <label>{t("API base URL")}<input type="url" value={settings[name].base_url} onChange={(e) => editModel(name, "base_url", e.target.value)} /></label>
                   <label>{t("Model name")}<input value={settings[name].model} onChange={(e) => editModel(name, "model", e.target.value)} /></label>
                   <label>{t("API key")}<input type="password" autoComplete="off" value={settings[name].api_key ?? ""}
-                    placeholder={settings[name].configured ? t("Key configured") : ""} onChange={(e) => editModel(name, "api_key", e.target.value)} /></label>
+                    placeholder={!changed(settings[name]) && settings[name].configured ? t("Key configured") : ""} onChange={(e) => editModel(name, "api_key", e.target.value)} /></label>
+                  <p className="model-origin" data-changed={changed(settings[name])}>
+                    {t("Active endpoint · {0} · {1}", [t(originLabels[settings[name].source?.endpoint] ?? "Configuration file"), (settings[name].original ?? settings[name].base_url) || t("Not set")])}
+                    {" · "}{t("Key · {0}", [t(originLabels[settings[name].source?.credential] ?? "No key")])}
+                    {changed(settings[name]) && <strong> {t("Address changed. The old key will not be used.")}</strong>}
+                  </p>
                   {name === "embedding" && <div className="embedding-dimensions">
                     <label>{t("Expected vector dimensions")}
                       <input type="number" required min={1} max={settings.embedding.max_dimensions}
@@ -316,7 +335,8 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             </fieldset>
           </div>
           <div role="tabpanel" id={id + "-panel-sources"} aria-labelledby={id + "sources"} hidden={tab !== "sources"}>
-            {tab === "sources" && <AgentSourceReport revision={sourceRevision} />}
+            {tab === "sources" && <AgentSourceReport revision={sourceRevision}
+              installCommand={settings || error ? settings?.mcp_install_command || null : undefined} />}
             <details className="source-directory-editor"><summary>{t("Edit log paths")}</summary>
             {settings && (
             <form onSubmit={(event) => save(event, "/v1/collector/sources", "PUT", settings.sources)}>
@@ -335,6 +355,9 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             </form>
             )}
             </details>
+          </div>
+          <div role="tabpanel" id={id + "-panel-projects"} aria-labelledby={id + "projects"} hidden={tab !== "projects"}>
+            {settings && tab === "projects" && <ProjectBoundaries settings={settings} busy={busy} save={save}/>}
           </div>
           <div role="tabpanel" id={id + "-panel-storage"} aria-labelledby={id + "storage"} hidden={tab !== "storage"}>
             {settings && (

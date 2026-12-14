@@ -147,7 +147,11 @@ fn queue_path(personal: bool) -> PathBuf {
 }
 
 pub(crate) fn queue_depth(personal: bool) -> anyhow::Result<usize> {
-    super::queue::depth(&queue_path(personal))
+    let current = super::queue::depth(&queue_path(personal))?;
+    if personal && data_dir().join("machine.key").is_file() {
+        return Ok(current + super::queue::depth(&queue_path(false))?);
+    }
+    Ok(current)
 }
 
 fn personal_live_change(
@@ -157,6 +161,13 @@ fn personal_live_change(
     newly_created: bool,
 ) -> bool {
     !baseline && !reset && (cursor > 0 || newly_created)
+}
+
+fn legacy_windows(path: &std::path::Path) -> anyhow::Result<Vec<PathBuf>> {
+    let queue = Queue::open(path)?;
+    let mut paths = queue.ready_files()?;
+    paths.extend(queue.pending_files()?);
+    Ok(paths)
 }
 
 async fn process_ready(
@@ -182,6 +193,20 @@ async fn process_ready(
         info!("Passive extraction is waiting for a configured extraction model");
         return;
     }
+    // Old Edge left sealed and unsealed windows in collector-queue. Only a
+    // paired workspace with the original extraction capability may drain them.
+    // Snapshot paths once. Never adopt new files written by a legacy daemon.
+    let mut legacy = Vec::new();
+    if offline_fallback && allowed.is_some() && queue_path(false).is_dir() {
+        if llm.can_extract_sessions() {
+            match legacy_windows(&queue_path(false)) {
+                Ok(paths) => legacy = paths,
+                Err(error) => warn!(%error, "old Edge windows retained for retry on restart"),
+            }
+        } else {
+            info!("Old Edge windows retained until session extraction is available");
+        }
+    }
     info!("Passive extraction worker started");
     let mut retry: HashMap<PathBuf, (u32, Instant)> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -201,6 +226,8 @@ async fn process_ready(
                 continue;
             }
         };
+        legacy.retain(|path| path.exists());
+        let files = legacy.iter().cloned().chain(files);
         let mut blocked_sources = HashSet::new();
         for path in files {
             let origin = path
@@ -604,7 +631,7 @@ pub fn spawn_passive_collector(
                             Some("active")
                         },
                         delta.times,
-                        (snapshot || indexed_jsonl(adapter) || adapter == "workbuddy")
+                        (snapshot || indexed_jsonl(adapter) || adapter == "workbuddy" || dialogue_clock(adapter))
                             && full_reindex,
                     ) {
                         warn!(session = %delta.session_id, %error, "collector failed to register session");
@@ -762,6 +789,12 @@ struct NativeIndexDelta {
     turns: Vec<super::adapters::TranscriptTurn>,
 }
 
+// These sources previously recorded the time of import. Rebuild once on
+// the next personal baseline, including logs with unchanged cursors.
+fn dialogue_clock(adapter: &str) -> bool {
+    matches!(adapter, "dsh" | "codex" | "grok-build" | "claude-code")
+}
+
 async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &std::path::Path, session: &str, update: Option<NativeIndexDelta>) {
     let store = store.clone();
     let adapter = adapter.to_owned();
@@ -791,7 +824,8 @@ async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &st
         }
         let metadata = path.metadata()?;
         let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        let revision = format!("1:{}:{modified}", metadata.len());
+        let version = if dialogue_clock(&adapter) { "dialogue-v2" } else { "1" };
+        let revision = format!("{version}:{}:{modified}", metadata.len());
         if store.transcript_index_current(&session, &path_str, &revision)? { return Ok(()); }
         if matches!(adapter.as_str(), "gemini-cli" | project_logs::KIMI | project_logs::KIMI_WORK | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER) {
             if let Some(delta) = update {
@@ -838,6 +872,20 @@ fn select_claude_source(selected: &mut HashMap<std::ffi::OsString, (PathBuf, boo
 #[cfg(test)]
 mod source_tests {
     use super::*;
+
+    #[test]
+    fn old_edge_backlog_keeps_ready_before_pending_and_ignores_partial_writes() {
+        let dir = std::env::temp_dir().join(format!("amem-edge-{}", ulid::Ulid::new()));
+        let queue = super::Queue::open(&dir).unwrap();
+        let pending = dir.join("pending").join("a.json");
+        let ready = dir.join("ready").join("b.json");
+        let tmp = dir.join("pending").join("a.tmp");
+        for file in [&pending, &ready, &tmp] { std::fs::write(file, b"{}").unwrap(); }
+        assert_eq!(super::legacy_windows(&dir).unwrap(), vec![ready.clone(), pending.clone()]);
+        assert_eq!(queue.pending_files().unwrap().len(), 1);
+        for file in [pending, ready, tmp] { std::fs::remove_file(file).unwrap(); }
+        for path in [dir.join("ready"), dir.join("pending"), dir] { std::fs::remove_dir(path).unwrap(); }
+    }
 
     #[test]
     fn claude_scan_prefers_live_then_fullest_backup_and_ignores_sidecars() {

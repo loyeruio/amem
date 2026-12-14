@@ -133,6 +133,7 @@ struct SessionEvidence {
     machine_id: Option<String>,
     last_active_at: i64,
     memory_count: i64,
+    memory_count_is_lower_bound: bool,
     activity: &'static str,
 }
 
@@ -552,9 +553,10 @@ async fn answer_chat(state: AppState, input: ChatRequest) -> DeskResult<Answer> 
 
     let mut text = if let Some(chain) = selected {
         format!(
-            "### 会话脉络\n\n**{}** · {} [S1]\n\n已关联 {} 条记忆。",
+            "### 会话脉络\n\n**{}** · {} [S1]\n\n已关联{} {} 条记忆。",
             chain.session.session.agent_product,
             session_progress(&sources[0]),
+            if chain.session.memory_count_is_lower_bound { "至少" } else { "" },
             chain.session.memory_count,
         )
     } else if coverage.agents.is_empty() && sources.is_empty() {
@@ -1179,6 +1181,7 @@ fn session_evidence(item: &IndexedSession) -> SessionEvidence {
         machine_id: item.origin_machine_id.clone(),
         last_active_at: session.last_active_at,
         memory_count: item.memory_count,
+        memory_count_is_lower_bound: item.memory_count_is_lower_bound,
         activity: match (session.agent_product.as_str(), session.status.as_str()) {
             ("codex" | "dsh", "active") if now_ts().saturating_sub(session.last_active_at) <= 600 => "最近观测到活动",
             ("codex" | "dsh", "idle") => "最近一轮已结束",

@@ -518,7 +518,7 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .personal-settings-heading { display: flex; flex-shrink: 0; justify-content: space-between; align-items: center; gap: 12px; padding: 17px 20px; }
 .personal-settings-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .personal-settings-title h2 { margin: 0; }
-.settings-version { padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font: 500 11px/1.35 ui-monospace, Consolas, monospace; white-space: nowrap; }
+.settings-version { display: inline-flex; align-self: center; align-items: center; justify-content: center; box-sizing: border-box; min-height: 21px; padding: 1px 6px 0; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font: 500 11px/1 ui-monospace, Consolas, monospace; white-space: nowrap; }
 .personal-settings-heading .icon-button { flex-shrink: 0; background: var(--control); border: 1px solid var(--line); }
 .personal-settings-heading .icon-button:hover { background: var(--accent-pale); }
 .personal-settings-controls { display: flex; align-items: center; gap: 7px; }

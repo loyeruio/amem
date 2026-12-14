@@ -13,6 +13,7 @@ pub struct IndexedSession {
     pub origin_machine_id: Option<String>,
     pub project_label: Option<String>,
     pub memory_count: i64,
+    pub memory_count_is_lower_bound: bool,
     pub latest_memory: Option<String>,
 }
 
@@ -32,6 +33,8 @@ pub struct ChainOverview {
 
 #[derive(Serialize)]
 pub struct ChainMemory {
+    pub valid_from: i64,
+    pub valid_to: Option<i64>,
     pub id: String,
     pub line: String,
     pub status: String,
@@ -109,11 +112,41 @@ pub(crate) fn project_sessions(
         return Ok(None);
     };
 
+    read_project_sessions(db, agents, version, &workspace, name, false)
+}
+
+pub(crate) fn linked_sessions(
+    db: &Connection,
+    query: &str,
+    agents: &[&str],
+    version: Option<&str>,
+    group: &super::project_identity::Project,
+    scope: &super::project_identity::ProjectScope,
+) -> Result<Option<ProjectSessions>> {
+    let q = query.to_ascii_lowercase();
+    if !crate::engine::preferences::implicit_workspace_activity(&q)
+        && !project_mentioned(&q, &group.name.to_ascii_lowercase())
+        && !scope.paths.iter().any(|p| p.rsplit(['/', '\\']).next()
+            .is_some_and(|leaf| leaf.chars().count() >= 3 && project_mentioned(&q, &leaf.to_ascii_lowercase())))
+    {
+        return Ok(None);
+    }
+    let hashes = serde_json::to_string(&scope.hashes)?;
+    read_project_sessions(db, agents, version, &hashes, group.name.clone(), true)
+}
+
+fn read_project_sessions(
+    db: &Connection, agents: &[&str], version: Option<&str>, workspace: &str, name: String, linked: bool,
+) -> Result<Option<ProjectSessions>> {
+    let predicate = if linked {
+        "s.workspace_hash IN (SELECT value FROM json_each(?1))"
+    } else {
+        "lower(replace(rtrim(s.workspace_path, '/\\'), char(92), '/'))=?1"
+    };
     let columns = session_columns(db)?;
-    let mut available = db.prepare(
-        "SELECT DISTINCT agent_product FROM sessions
-         WHERE lower(replace(rtrim(workspace_path, '/\\'), char(92), '/'))=?1 ORDER BY agent_product",
-    )?;
+    let mut available = db.prepare(&format!(
+        "SELECT DISTINCT agent_product FROM sessions s WHERE {predicate} ORDER BY agent_product",
+    ))?;
     let discovered = if agents.is_empty() {
         available.query_map([&workspace], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -125,7 +158,7 @@ pub(crate) fn project_sessions(
              AND m.status IN ('active','consolidated') AND m.raw_content IS NOT NULL
              ORDER BY m.created_at DESC,m.id LIMIT 1)
          FROM sessions s
-         WHERE lower(replace(rtrim(s.workspace_path, '/\\'), char(92), '/'))=?1 AND s.agent_product=?2
+         WHERE {predicate} AND s.agent_product=?2
            AND (length(trim(s.rolling_digest))>0 OR EXISTS (
                 SELECT 1 FROM memories WHERE source_session_id=s.session_id AND status!='archived'))
            AND (?3 IS NULL OR instr(s.mission, ?3)>0 OR instr(s.rolling_digest, ?3)>0)
@@ -146,6 +179,9 @@ pub(crate) fn project_sessions(
     }
     if !discovered.is_empty() {
         sessions.sort_by_key(|item| (std::cmp::Reverse(item.session.last_active_at), item.session.session_id.clone()));
+    }
+    if linked {
+        return Ok((!sessions.is_empty()).then_some(ProjectSessions { name, sessions }));
     }
     let name = sessions.first().and_then(|item| item.session.workspace_path.as_deref())
         .and_then(|path| path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
@@ -558,7 +594,8 @@ pub(crate) fn session_chain(
                 r.new_memory_id,replacement.source_session_id,
                 CASE WHEN instr(m.raw_content, ?4)=1 THEN m.raw_content END, m.scope,
                 CASE WHEN m.ingest_mode='passive' AND m.scope IN ('global','project') AND m.id NOT GLOB 'history-*'
-                          AND instr(m.raw_content, ?5)>0 THEN substr(m.raw_content,1,900) END
+                          AND instr(m.raw_content, ?5)>0 THEN substr(m.raw_content,1,900) END,
+                COALESCE(m.valid_from,m.created_at),m.valid_to
          FROM memories m LEFT JOIN wiki_pages w ON w.id=m.consolidated_wiki_id AND w.rel_path NOT GLOB '.amem-trash/*'
          LEFT JOIN wiki_pages sw ON sw.slug=?6 AND sw.rel_path NOT GLOB '.amem-trash/*' AND EXISTS (
              SELECT 1 FROM synapses e WHERE e.src_type='memory' AND e.src_id=m.id
@@ -579,6 +616,7 @@ pub(crate) fn session_chain(
                 mark_session_scope(&mut line);
             }
             Ok(ChainMemory {
+                valid_from: r.get(11)?, valid_to: r.get(12)?,
                 id: r.get(0)?,
                 line,
                 status: r.get(2)?,
@@ -602,6 +640,8 @@ pub(crate) fn session_chain(
     }))
 }
 
+const SESSION_COUNT_LIMIT: i64 = 1000;
+
 fn session_columns(db: &Connection) -> rusqlite::Result<String> {
     let synced: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_origins')",
@@ -614,15 +654,25 @@ fn session_columns(db: &Connection) -> rusqlite::Result<String> {
     } else {
         "NULL, NULL AS project_label"
     };
+    // A single session can contain millions of rows. Keep exact counts for
+    // small collections and expose a lower bound instead of a false total.
+    let count = if super::sqlite::bounded::oversized(db)? {
+        format!("(SELECT NULLIF(COUNT(*),{SESSION_COUNT_LIMIT}) FROM
+            (SELECT 1 FROM memories WHERE source_session_id=s.session_id AND status!='archived'
+             LIMIT {SESSION_COUNT_LIMIT}))")
+    } else {
+        "(SELECT COUNT(*) FROM memories WHERE source_session_id=s.session_id AND status!='archived')".into()
+    };
     Ok(format!(
         "s.session_id,s.agent_product,s.workspace_path,s.mission,s.rolling_digest,s.status,s.last_active_at,
-         {origin}, (SELECT COUNT(*) FROM memories WHERE source_session_id=s.session_id AND status!='archived'),
+         {origin}, {count},
          (SELECT substr(compact_line,1,400) FROM memories WHERE source_session_id=s.session_id AND status!='archived'
           ORDER BY created_at DESC,id LIMIT 1)"
     ))
 }
 
 fn indexed_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedSession> {
+    let count = row.get::<_, Option<i64>>(9)?;
     Ok(IndexedSession {
         session: SessionSummary {
             session_id: row.get(0)?,
@@ -635,7 +685,8 @@ fn indexed_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedSession> 
         },
         origin_machine_id: row.get(7)?,
         project_label: row.get(8)?,
-        memory_count: row.get(9)?,
+        memory_count: count.unwrap_or(SESSION_COUNT_LIMIT),
+        memory_count_is_lower_bound: count.is_none(),
         latest_memory: row.get(10)?,
     })
 }

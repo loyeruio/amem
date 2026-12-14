@@ -1,0 +1,33 @@
+/* Between phone and three-column layouts, only the annotation panel floats. */
+.transcript-desk[data-notes-drawer="true"] .workspace-panel-slot[data-side="right"] {
+  position: absolute;
+  grid-area: auto;
+  inset: 10px 11px 11px auto;
+  width: clamp(320px, var(--tools-width), min(45%, 460px));
+  z-index: 12;
+  pointer-events: none;
+}
+.transcript-desk[data-notes-drawer="true"] .workspace-panel-slot[data-side="right"][data-expanded="true"] {
+  pointer-events: auto;
+  overflow: visible;
+}
+.transcript-desk[data-notes-drawer="true"] .workspace-panel-slot[data-side="right"] > .workspace-panel {
+  width: 100%;
+  box-shadow: var(--shadow);
+}
+.transcript-desk[data-notes-drawer="true"] .sidebar-scrim {
+  display: block;
+  position: absolute;
+  inset: 10px 11px 11px 0;
+  z-index: 10;
+  border: 0;
+  border-radius: 18px;
+  background: var(--scrim);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-content) var(--ease-out);
+}
+.transcript-desk[data-notes-drawer="true"] .sidebar-scrim[data-visible="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}

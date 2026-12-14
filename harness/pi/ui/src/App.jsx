@@ -1,7 +1,7 @@
 import { tr, useT } from "./i18n/index.js";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { BookOpen, History, Laptop, LogOut, MessageSquare, Moon, Network, Settings2, Sparkles, Sun, Terminal } from "./icons.js";
+import { BookOpen, Folder, History, Laptop, LogOut, MessageSquare, Moon, Network, Settings2, Sparkles, Sun, Terminal } from "./icons.js";
 import amemMark from "./assets/amem-mark.svg?url";
 import amemLightMark from "./assets/amem-mark-light.svg?url";
 import { daemonRequest } from "./api";
@@ -16,6 +16,7 @@ const HubChat = lazy(() => import("./components/HubChat"));
 const AssistantChat = lazy(() => import("./components/AssistantChat"));
 const Login = lazy(() => import("./components/Login"));
 const PersonalSettings = lazy(() => import("./components/PersonalSettings"));
+const ProjectReview = lazy(() => import("./components/ProjectReview"));
 const ProfileStudio = lazy(() => import("./components/ProfileStudio"));
 const UserGuide = lazy(() => import("./components/UserGuide"));
 const introKey = "amem-personal-intro-v1";
@@ -26,12 +27,15 @@ export default function App() {
   const [firstVisit, setFirstVisit] = useState(() => !localStorage.getItem(introKey));
   const [theme, setTheme] = useState(() => localStorage.getItem("amem-theme") === "dark" ? "dark" : "light");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsTrigger = useRef(null);
+  const settingsButton = useRef(null);
   const [settingsTab, setSettingsTab] = useState("prompts");
   const [modelSettingsOpen, setModelSettingsOpen] = useState(false);
   const [tokenRevision, setTokenRevision] = useState(0);
   const [view, setView] = useState("workbench");
   const [guideOpen, setGuideOpen] = useState(() => window.location.hash === guideHref);
   const [visitedGraph, setVisitedGraph] = useState(false);
+  const [visitedReview, setVisitedReview] = useState(false);
   const [visitedProfile, setVisitedProfile] = useState(false);
   const [visitedPi, setVisitedPi] = useState(false);
   const [visitedAssistant, setVisitedAssistant] = useState(false);
@@ -127,6 +131,7 @@ export default function App() {
   }
 
   const openSettings = (tab) => {
+    settingsTrigger.current = tab?.currentTarget ?? document.activeElement;
     setSettingsTab(typeof tab === "string" ? tab : "prompts");
     setSettingsOpen(true);
   };
@@ -164,6 +169,7 @@ export default function App() {
         </button>
         <nav aria-label={tr("主导航")}>
           <button aria-label={tr("Conversations")} title={tr("Conversations")} aria-current={activeView === "workbench" ? "page" : undefined} onClick={() => navigate("workbench")}><History size={19} /><span>{tr("Conversations")}</span></button>
+          {personal && <button aria-label={tr("Project memory")} title={tr("Project memory")} aria-current={activeView === "review" ? "page" : undefined} onClick={() => { setVisitedReview(true); navigate("review"); }}><Folder size={19}/><span>{tr("Project memory")}</span></button>}
           {personal && <button aria-label={tr("AI Impressions")} title={tr("AI Impressions")} aria-current={activeView === "profile" ? "page" : undefined} onClick={openProfile}><Sparkles size={19} /><span>{tr("AI Impressions")}</span></button>}
           {!personal && <button aria-label={tr("Conversation")} title={tr("Conversation")} aria-current={activeView === "assistant" ? "page" : undefined} onClick={openAssistant}><MessageSquare size={19} weight={activeView === "assistant" ? "duotone" : "regular"} /><span>{tr("Conversation")}</span></button>}
           <button aria-label={tr("记忆观测台")} title={tr("记忆观测台")} aria-current={activeView === "observatory" ? "page" : undefined} onClick={() => openGraph()}><Network size={20} /><span>{tr("记忆观测台")}</span></button>
@@ -182,7 +188,7 @@ export default function App() {
           </button>}
           {hub && <button className="header-utility" onClick={() => setModelSettingsOpen(true)} aria-label={tr("模型配置")} title={tr("个人模型配置")}><Settings2 size={18} /><span>{tr("模型配置")}</span></button>}
           {hub ? <button className="header-utility" onClick={signOut} title={tr("退出 {0}", [account.username])} aria-label={tr("退出登录")}><LogOut size={18} /><span>{tr("退出登录")}</span></button> :
-            <button className="header-utility" onClick={openSettings} aria-label={tr(personal ? "Personal settings" : "连接设置")} title={tr(personal ? "Personal settings" : "连接设置")}><Settings2 size={19} /><span>{tr(personal ? "Personal settings" : "连接设置")}</span></button>}
+            <button ref={settingsButton} className="header-utility" onClick={openSettings} aria-label={tr(personal ? "Personal settings" : "连接设置")} title={tr(personal ? "Personal settings" : "连接设置")}><Settings2 size={19} /><span>{tr(personal ? "Personal settings" : "连接设置")}</span></button>}
         </div>
       </header>
       <div className="workspace-main" inert={showingIntro}>
@@ -197,10 +203,13 @@ export default function App() {
         </div>}
         {visitedPi && !hub && <div hidden={activeView !== "tools"} className="view-container desk-mode-view"><PiWorkbench tokenRevision={tokenRevision} onOpenSettings={openSettings} onOpenGraph={() => openGraph()} /></div>}
         {visitedGraph && <div hidden={activeView !== "observatory"} className="view-container"><MemoryObservatory tokenRevision={tokenRevision} active={activeView === "observatory"} onOpenSettings={hub ? undefined : openSettings} hub={hub} personal={personal} focus={graphFocus} onOpenSource={revealAssistantSource} /></div>}
+        {personal && visitedReview && <div hidden={activeView !== "review"} className="view-container desk-mode-view"><ProjectReview active={activeView === "review"} onOpenSource={revealAssistantSource} /></div>}
         {personal && visitedProfile && <div hidden={activeView !== "profile"} className="view-container desk-mode-view"><ProfileStudio active={activeView === "profile"} onOpenSource={revealAssistantSource} onOpenSettings={openSettings} /></div>}
         {activeView === "machines" && <div className="view-container"><Machines account={account} /></div>}
         {activeView === "guide" && <div className="view-container user-guide-view">
-          <UserGuide onOpenSessions={() => navigate("workbench")} onOpenGraph={openGraph} onOpenProfile={openProfile} onOpenSettings={openSettings} />
+          <UserGuide onOpenSessions={() => navigate("workbench")} onOpenGraph={openGraph}
+            onOpenReview={() => { setVisitedReview(true); navigate("review"); }}
+            onOpenProfile={openProfile} onOpenSettings={openSettings} />
         </div>}
       </Suspense>
       </div>
@@ -208,6 +217,11 @@ export default function App() {
       {hub && <ModelSettingsModal open={modelSettingsOpen} onClose={() => setModelSettingsOpen(false)} />}
       {!hub && !personal && <DaemonSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} onSaved={() => setTokenRevision((revision) => revision + 1)} />}
       {personal && settingsOpen && <Suspense fallback={null}><PersonalSettings initialTab={settingsTab} onClose={() => setSettingsOpen(false)}
+        onRestoreFocus={() => {
+          const trigger = settingsTrigger.current;
+          if (trigger?.isConnected && trigger !== document.body) trigger.focus({ preventScroll: true });
+          if (document.activeElement !== trigger || trigger === document.body) settingsButton.current?.focus({ preventScroll: true });
+        }}
         onSaved={() => setTokenRevision((revision) => revision + 1)} /></Suspense>}
       {showingIntro && <PersonalIntro onClose={dismissIntro} />}
     </div>

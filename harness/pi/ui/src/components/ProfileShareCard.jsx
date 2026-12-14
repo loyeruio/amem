@@ -32,7 +32,7 @@ function pngBlob(theme, mode, data, pose, finish) {
   });
 }
 
-export default function ProfileShareCard({ data, initialMode, onClose, triggerRef }) {
+export default function ProfileShareCard({ data, initialMode, initialReviewKey, onClose, triggerRef }) {
   const { t, language } = useT();
   const [selection, setSelection] = useState(() => {
     try {
@@ -48,9 +48,10 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
   const drawInFlight = useRef(false);
   const supplyRevision = useRef(0);
   const [poses, setPoses] = useState({});
-  const [reviewKey, setReviewKey] = useState(null);
+  const [reviewKey, setReviewKey] = useState(initialReviewKey);
   const [images, setImages] = useState(null);
   const [mode, setMode] = useState(initialMode);
+  const [includeType, setIncludeType] = useState(true);
   const [feedback, setFeedback] = useState("");
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -61,10 +62,11 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
   const artwork = useMemo(() => {
     const card = (review) => {
       const key = review?.agent ?? (mode === "guidelines" ? "guidelines" : "empty");
-      return { key, finish, data: { ...data, review, images, language, t } };
+      const visible = review && !includeType ? { ...review, archetype: null } : review;
+      return { key, finish, data: { ...data, review: visible, images, language, t } };
     };
     return mode === "impressions" && data.reviews.length ? data.reviews.map(card) : [card(null)];
-  }, [data, images, language, mode, finish, t]);
+  }, [data, images, language, mode, finish, t, includeType]);
   const active = artwork.find(({ key }) => key === reviewKey) ?? artwork[0];
   const pose = poses[active.key] ?? FRONT_POSE;
   const ready = Boolean(images && (mode === "guidelines" || active.data.review));
@@ -157,7 +159,6 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
 
   const chooseMode = (next) => {
     updateOption(setMode, next);
-    setReviewKey(null);
   };
 
   const download = async () => {
@@ -212,12 +213,18 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
       <Dialog.Portal>
         <Dialog.Overlay className="persona-share-backdrop" />
         <Dialog.Content className="persona-share-dialog"
-          onCloseAutoFocus={(event) => { event.preventDefault(); triggerRef.current?.focus(); }}>
+          onCloseAutoFocus={(event) => { event.preventDefault(); triggerRef.current?.focus({ preventScroll: true }); }}>
           <header className="persona-share-top">
             <div>
               <Dialog.Title>{t("Share cards")}</Dialog.Title>
               <Dialog.Description>{t("Portrait PNG · 4:5 · 1440 × 1800")}</Dialog.Description>
             </div>
+            {mode === "impressions" && data.reviews.some(review => review.archetype) &&
+              <button type="button" className="share-type-switch" role="switch" aria-checked={includeType}
+                aria-label={language === "zh-CN" ? "分享卡显示 MBTI" : "Show MBTI on share cards"}
+                disabled={busy} onClick={() => updateOption(setIncludeType, !includeType)}>
+                MBTI <span aria-hidden="true" />
+              </button>}
             <Dialog.Close asChild>
               <button type="button" className="persona-icon-button" aria-label={t("Close")}><X size={19} /></button>
             </Dialog.Close>
@@ -225,7 +232,7 @@ export default function ProfileShareCard({ data, initialMode, onClose, triggerRe
           <div className="persona-share-body">
             <div className="persona-preview-stage" data-skin={theme} data-foil-dark={active.finish?.dark || undefined}
               style={active.finish ? { "--foil-stage": active.finish.base } : undefined}>
-              {mode === "impressions" ? <ProfileCardDeck wheel label={t("Agent impressions")}
+              {mode === "impressions" ? <ProfileCardDeck wheel label={t("Agent impressions")} selectedId={active.key}
                 onSelect={(key) => updateOption(setReviewKey, key)}>
                 {artwork.map(renderPreview)}
               </ProfileCardDeck> : renderPreview(active)}

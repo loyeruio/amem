@@ -34,6 +34,8 @@ mod editorial_prompts;
 mod workspace;
 #[path = "agent_comment.rs"]
 mod agent_comment;
+#[path = "observations.rs"]
+mod observations;
 
 pub(crate) const INSIGHTS_FILE: &str = "personal-insights.json";
 
@@ -204,6 +206,11 @@ fn default_origin() -> String {
 #[derive(Deserialize)]
 struct GenerateRequest {
     agent: Option<String>,
+    observations_for: Option<String>,
+    #[serde(default)]
+    observation_revision: Option<String>,
+    #[serde(default)]
+    reference_model: Option<String>,
     #[serde(default)]
     confirm: bool,
     #[serde(default)]
@@ -228,6 +235,8 @@ struct UpdateInsightsRequest {
 struct InsightsSnapshot {
     corpus: ProfileCorpus,
     insights: PersonalInsightsStore,
+    observations: Option<observations::Report>,
+    observation_model: Option<String>,
     personal_context: PersonalContext,
     personal_context_limit: usize,
     progress: InsightsProgress,
@@ -238,6 +247,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/personal/insights", get(read_insights).put(update_insights))
         .route(crate::protocol::types::AGENT_COMMENT_PATH, post(agent_comment::submit))
+        .route("/v1/personal/insights/observation-feedback", axum::routing::put(observations::history::feedback))
         .route("/v1/personal/insights/progress", get(read_progress))
         .route("/v1/personal/insights/generate", post(start_generate))
         .route("/v1/personal/insights/stop", post(stop_generate))
@@ -367,6 +377,8 @@ async fn read_insights(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(InsightsSnapshot {
+            observations: observations::load(&state),
+            observation_model: model_ready.then(|| observations::destination(&state)),
             corpus,
             insights,
             personal_context,
@@ -412,6 +424,15 @@ async fn start_generate(
         model.prompt_source().read().language == crate::prompts::PromptLanguage::Chinese,
         |language| language == "zh-CN",
     );
+    if let Some(destination) = req.observations_for {
+        if target.is_some() || req.reuse_evidence || req.observation_revision.is_some() || destination != observations::destination(&state) {
+            return Err((StatusCode::CONFLICT, "Check the selected model and refresh the preview."));
+        }
+        return observations::start(state, jobs, corpus, model, zh, req.dry_run, req.max_input_tokens_budget);
+    }
+    let plan = observations::guidance::Plan::prepare(
+        &state, req.observation_revision.as_deref(), req.reference_model.as_deref(), req.agent.as_deref(),
+    )?;
     let reuse = target.is_none() && (req.reuse_evidence
         || workspace::Workspace::uses_existing_evidence(zh, &model.configuration().model));
     let prior = reuse.then(|| load_insights_store().agent_impressions.into_iter()
@@ -429,7 +450,10 @@ async fn start_generate(
     })?;
     if req.dry_run {
         if let Some(agent) = &target {
-            let preview = agent_generation::estimate(agent, budget).preview(&model, budget);
+            let mut estimate = agent_generation::estimate(agent, budget);
+            estimate.estimated_input_tokens_min = (estimate.estimated_input_tokens_min + plan.estimated_input()).min(budget);
+            estimate.estimated_input_tokens_max = (estimate.estimated_input_tokens_max + plan.estimated_input() * 2).min(budget);
+            let preview = estimate.preview(&model, budget);
             return Ok((StatusCode::OK, Json(serde_json::to_value(preview).map_err(|_| unavailable())?)));
         }
         let minimum = if prior.is_some() { 6_000 } else { corpus.agents.iter().map(|agent| {
@@ -437,6 +461,7 @@ async fn start_generate(
                 .map(|session| (session.mission.len() + session.rolling_digest.len()) as u64)
                 .sum::<u64>()
         }).sum::<u64>() + 6_000 };
+        let minimum = minimum + plan.estimated_input() * if prior.is_some() { 2 } else { 3 };
         let turns = (pi::TOOL_BUDGET as u64 + 2).saturating_mul(agent_count as u64)
             .saturating_add((pi::SYNTHESIS_TOOL_BUDGET as u64 + 2)
                 .saturating_mul(2 * workspace::FINAL_SECTIONS.len() as u64));
@@ -482,10 +507,10 @@ async fn start_generate(
         let research = research.for_agent(state.store.clone(), &agent.agent);
         let privacy = editorial::SharePrivacy::new(&corpus);
         tokio::spawn(with_llm_budget(Some(budget), agent_generation::run(
-            state, model, research, agent, privacy, jobs, keep_running, zh,
+            state, model, research, agent, privacy, jobs, keep_running, zh, plan,
         )));
     } else {
-        tokio::spawn(with_llm_budget(Some(budget), run_generation(state, model, research, corpus, jobs, keep_running, zh, prior)));
+        tokio::spawn(with_llm_budget(Some(budget), run_generation(state, model, research, corpus, jobs, keep_running, zh, prior, plan)));
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
@@ -854,7 +879,7 @@ fn build_agent_impression(
     }
 }
 
-fn agent_research_input(agent: &AgentCorpus) -> Value {
+fn agent_research_input(agent: &AgentCorpus, readings: Vec<Value>) -> Value {
     let sessions: Vec<_> = agent.sample_sessions.iter().take(4).map(|session| json!({
         "session_id": session.session_id,
         "project": session.project,
@@ -867,6 +892,7 @@ fn agent_research_input(agent: &AgentCorpus) -> Value {
         "memory_count": agent.memory_count,
         "top_projects": agent.top_projects,
         "starting_sessions": sessions,
+        "perspectives": readings,
     })
 }
 
@@ -887,10 +913,14 @@ async fn run_generation(
     keep_running: Arc<AtomicBool>,
     zh: bool,
     prior: Option<Vec<AgentImpression>>,
+    plan: observations::guidance::Plan,
 ) {
     let reusing = prior.is_some();
     let card_instructions = editorial_prompts::card_instructions(&model.prompt_source(), zh);
-    let mut workspace = workspace::Workspace::load(zh, &model.configuration().model, reusing, &card_instructions);
+    let share_privacy = editorial::SharePrivacy::new(&corpus);
+    let perspectives = plan.verify(&research, &share_privacy, &keep_running).await;
+    let mut workspace = workspace::Workspace::load(zh, &model.configuration().model, reusing,
+        &card_instructions, perspectives.fingerprint(&card_instructions));
     let mut impressions = prior.unwrap_or_else(|| workspace.impressions().to_vec());
     let resumed_agents = workspace.impressions().iter().map(|item| item.agent.clone()).collect::<HashSet<_>>();
     if !reusing {
@@ -900,7 +930,6 @@ async fn run_generation(
     let mut failed_reason: Option<String> = None;
     let mut explored_sessions = HashSet::new();
     let mut read_quotes = workspace.evidence().to_vec();
-    let share_privacy = editorial::SharePrivacy::new(&corpus);
     let archetype_instructions = if zh {
         r#"在同一个 JSON 对象里显式填写 "mbti_archetype": {"code":"INTJ","title":"建筑师型协作者","reason":"先厘清架构与边界，再把方案拆成可验证的步骤。"}。示例仅说明格式。code 使用标准的四个字母，title 和 reason 用简体中文。以可核对的对话里反映出的工作方式为依据，用一小句说明具体协作行为。各助手的原型可随所见场景而不同。综合结果归纳多来源共同的工作方式，若样本不足或习惯无法归纳，返回 null。"#
     } else {
@@ -917,7 +946,7 @@ async fn run_generation(
         }
         let sys_prompt = if zh { editorial_prompts::AGENT_ZH } else { editorial_prompts::AGENT_EN };
 
-        let payload = agent_research_input(agent);
+        let payload = agent_research_input(agent, perspectives.readings(&agent.agent));
 
         let system = format!("{sys_prompt}\n{archetype_instructions}");
         match research.run(&model, &system, &payload.to_string(), &keep_running, pi::TOOL_BUDGET, None, |activity| set_activity(&jobs, activity)).await {
@@ -1061,6 +1090,22 @@ async fn run_generation(
             .collect();
         valid_session_ids.extend(explored_sessions);
 
+        // Keep the independently sampled turns for rule extraction. Only portrait and cards
+        // receive the extra checked moments, before truncating each Agent's evidence window.
+        let mut distinct_turns = HashSet::new();
+        let original_turns = read_quotes.iter()
+            .filter(|quote| quote.is_user && distinct_turns.insert((quote.session_id.as_str(), quote.turn_index)))
+            .take(24).map(|quote| json!({
+                "session_id": quote.session_id, "turn_index": quote.turn_index,
+                "text": clean_display_snippet(&truncate_clean(&quote.text, 140)),
+            })).collect::<Vec<_>>();
+        let mut anchors = Vec::new();
+        for (owner, turn) in perspectives.turns() {
+            owned_sessions.entry(owner.to_owned()).or_default().entry(turn.session_id.clone())
+                .or_insert_with(|| clean_display_snippet(&truncate_clean(&turn.text, 44)));
+            anchors.push(turn.clone());
+        }
+        read_quotes.splice(..0, anchors);
         let synthesis_impressions = impressions.iter().map(|item| {
             let evidence: Vec<_> = item.evidence_sessions.iter().take(3).map(|source| {
                 json!({"session_id": source.session_id, "quote": truncate_clean(&source.quote, 100)})
@@ -1082,7 +1127,9 @@ async fn run_generation(
                     "text": clean_display_snippet(&truncate_clean(&quote.text, 140))})
             }).collect::<Vec<_>>();
             json!({
-                "agent": item.agent, "summary": item.summary, "traits": item.traits,
+                "agent": item.agent,
+                "summary": (!reusing).then_some(&item.summary),
+                "traits": (!reusing).then_some(&item.traits),
                 "verified_user_turns": user_turns,
                 "voice_hint": editorial_prompts::harness_voice(&item.agent, zh),
                 "session_count": stats.map(|agent| agent.session_count),
@@ -1091,17 +1138,16 @@ async fn run_generation(
                 "evidence": evidence,
                 "highlight_memories": highlight_memories,
                 "highlight_missions": highlight_missions,
-                "mbti_archetype": item.mbti_archetype,
+                "mbti_archetype": (!reusing).then_some(&item.mbti_archetype),
             })
         }).collect::<Vec<_>>();
-        let mut distinct_turns = HashSet::new();
-        let original_turns = read_quotes.iter()
-            .filter(|quote| quote.is_user && distinct_turns.insert((quote.session_id.as_str(), quote.turn_index)))
-            .take(24).map(|quote| json!({
-                "session_id": quote.session_id, "turn_index": quote.turn_index,
-                "text": clean_display_snippet(&truncate_clean(&quote.text, 140)),
-            })).collect::<Vec<_>>();
+        // Reusing previous cards must not hide a perspective from an Agent with no card yet.
+        let all_perspectives = perspectives.turns().map(|(owner, turn)| json!({
+            "agent": owner, "session_id": turn.session_id, "turn_index": turn.turn_index,
+            "text": turn.text, "reading": perspectives.interpretation(turn),
+        })).collect::<Vec<_>>();
         let syn_payload = serde_json::json!({
+            "perspectives": all_perspectives,
             "companionship": corpus.companionship,
             "agent_impressions": synthesis_impressions,
             "verified_user_turns": original_turns,
@@ -1145,6 +1191,8 @@ async fn run_generation(
                         let candidates = synthesis_impressions.iter().map(|item| json!({
                             "agent": item["agent"],
                             "voice_hint": item["voice_hint"],
+                            "perspectives": perspectives.readings(item["agent"].as_str().unwrap_or_default()),
+                            "first_reading": item["summary"],
                             "session_count": item["session_count"],
                             "verified_user_turns": item["verified_user_turns"],
                             "evidence": item["evidence"],
@@ -1167,7 +1215,10 @@ async fn run_generation(
                         });
                         format!("{brief}\n{instruction}")
                     }
-                    _ => format!("{system}\n{instruction}"),
+                    _ => {
+                        payload["agent_comments"] = json!(workspace.grounded_comments(&synthesis_impressions));
+                        format!("{system}\n{instruction}")
+                    }
                 };
                 for _ in 0..2 {
                     payload["saved_sections"] = json!(workspace.section_names());

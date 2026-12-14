@@ -307,7 +307,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Up { port: None });
     if let Commands::Up { port } = command {
-        return personal::start(cli.config, port).await;
+        return personal::start(cli.config, port, false).await;
+    }
+    if let Commands::Edge { action: DaemonAction::Start } = command {
+        return personal::start(cli.config, None, true).await;
     }
     if let Commands::Open { port } = command {
         return cli::workspace::open(cli.config, port).await;
@@ -315,7 +318,6 @@ async fn main() -> Result<()> {
     if let Commands::InstallMcp { agent, dry_run, data_dir, port } = &command {
         return cli::mcp_install::install(*agent, *dry_run, cli.config.as_deref(), data_dir.as_deref(), *port);
     }
-    let resolved_config_path = cli.config.clone().unwrap_or_else(config::config_path);
     let cfg = match (&command, cli.config) {
         (Commands::Machine { .. } | Commands::Install { .. } | Commands::Data { .. } | Commands::MergeArchive { .. }, _) => config::AppConfig::default(),
         (Commands::Hub { .. }, path) => config::load_config_from(&path.unwrap_or_else(config::config_path))?,
@@ -328,7 +330,7 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Up { .. } | Commands::Open { .. } => unreachable!("handled before legacy entry points"),
+        Commands::Up { .. } | Commands::Edge { .. } | Commands::Open { .. } => unreachable!("handled before legacy entry points"),
         Commands::MergeArchive { archive, target, apply } => cli::archive::merge(&archive, &target, apply),
         Commands::Hub { bind, data, ui } => hub::run(
             cfg,
@@ -336,7 +338,6 @@ async fn main() -> Result<()> {
             data.unwrap_or_else(|| config::data_dir().join("hub")),
             ui.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("harness/pi/ui/dist")),
         ).await,
-        Commands::Edge { action: DaemonAction::Start } => hub::edge::start(cfg, &resolved_config_path).await,
         Commands::Machine { action } => match action {
             MachineAction::Enroll {
                 hub,

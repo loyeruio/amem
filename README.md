@@ -78,6 +78,16 @@ Open the local workspace, try a session search, and show me how to find the orig
 
 The signed line appears on the Agent’s card in **AI Impressions**. If the Agent attached a session, you can also open that conversation.
 
+### Correct an observation
+
+In **AI Impressions**, open an entry under **Six perspectives** to check the words behind it. For example, if a choice came from a one-off client request, choose **Add my take → Just that situation** and optionally explain why. You can also mark a misreading, a lasting preference or a change of mind. Your take appears first. You can still check the original reading, edit your note or undo it. Reload if another window saved a newer version.
+
+Generating observations requires a language model. Editing an existing observation works offline. Each perspective keeps up to six distinct moments in conversation order. The current sample and the most recent other moments stay. Older entries and their feedback can age out. Repeating a turn does not increase the count. Missing evidence stays visible as a gap.
+
+When reviewing usage, you can turn off **Start with six perspectives**. If enabled, Amem checks the current readings against their original turns. Matching short interpretations and conversation excerpts go to the selected model. One-off, misread or superseded interpretations, history and your private feedback stay local. The original conversations may still be sampled independently. You can generate impressions without prior readings.
+
+Each card uses readings and evidence from its own agent. The portrait compares this round’s comments with verified perspectives, including sources that have no card yet. Single-card refreshes use the public title and headline to avoid repetition. Updating perspectives does not rewrite your portrait or signed comments. Turn off **MBTI** before sharing to hide it in the preview, download and clipboard image.
+
 ### Hand off a task to another agent
 
 You started a database migration in Claude Code and want Codex to finish it. Ask the new agent to find the earlier session, check what was verified, and identify the next unfinished step.
@@ -92,9 +102,25 @@ To keep this lookup behavior across new chats, add the lookup instruction to the
 
 ### Recover the reasoning behind a decision
 
-Before removing an old config option, look up the discussion that led to keeping it. The agent can use `session_search` to find the conversation and `session_read` to read the matching turns and surrounding messages, where the original transcript is available.
+Open the project in your new agent and ask a specific question. You don’t need a session ID.
 
-> Find why we kept the old config option. Show me the original messages and the conditions under which we agreed to remove it.
+> Why do we show the parent folder next to projects with the same name? Find the original explanation and tell me which checks actually ran. Flag anything still unverified.
+
+In **Project memory**, open **Project notes** to check a current decision, **Project Wiki** to read the background and follow the linked records, or **Work review** to inspect what an Agent actually checked. Adding a project note to a topic preserves its original validity period. Check historical sources from earlier versions before reusing them.
+
+Open **Decision history** in **Project notes** for recorded changes and disagreements. The page shows selected recent changes and changes related to this page. Ask an Agent to use `project_context` for a decision and `memory_evidence` for its sources. Check conflicting accounts before reusing them.
+
+Use **Project Wiki → Import Markdown** to preview a UTF-8 document up to 512 KiB and confirm the destination. Amem stores a local copy as background. It does not track the original file or infer decisions from the document.
+
+Open **Check cited passages** to locate a changed source by section and line. Keep the citation markers, review the edit, then confirm. Personal mode keeps the last eight pre-edit Markdown versions from manual edits after this upgrade. The check covers explicit markers only, up to 48 sources and 96 locations per page. Reviewing a page leaves the underlying records unchanged.
+
+In Personal, `project_context` searches the current workspace and folders you explicitly linked. It lists current notes, cautions, related Wiki topics and conversation excerpts separately. Use `memory_read_wiki` with a topic slug and `memory_evidence` with a source ID to check the record. Use `project_review` on a cited turn to inspect that task. A claim in a reply alone cannot confirm a test result.
+
+Keep the same absolute `workspace_path` for follow-ups. Use `memory_evidence` to check revisions and `session_read` to read the cited turn. These local queries work without a model configured in Amem. The search is bounded. If a source changed or you found no supporting evidence, say what’s missing.
+
+Include the page, action and constraints in the question. For example, “How did we handle simultaneous requests on the mobile returns page? Show me the original discussion.” Keep the full ticket number if you know it. Check the cited conversation before relying on a match. When paging through a large Codex log, Amem briefly reuses decoded dialogue and checks local file access on each read.
+
+The sidebar lists projects by their latest activity. Allow the initial scan to finish. For Codex, DeepSeek Harness and Grok Build, Amem uses the last dated dialogue turn when available. WorkBuddy build folders appear under their parent project. Hover over a conversation to see its original path. Display grouping does not link projects or change agent access.
 
 ### Keep a fix or working agreement for next time
 

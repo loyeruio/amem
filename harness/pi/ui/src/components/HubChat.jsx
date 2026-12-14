@@ -1,7 +1,9 @@
+import { displayPath, sidebarGroups } from "./sessionGroups.js";
+import Evidence from "./Evidence.jsx";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { ArrowDown, ArrowUpRight, BookOpen, ChevronDown, Crosshair, Folder, History, ListFilter, MoreHorizontal, Network, PanelRight, Plus, Search, Settings2, Sparkles, X } from "../icons.js";
+import { ArrowDown, ArrowUpRight, BookOpen, ChevronDown, Copy, Crosshair, Folder, History, ListFilter, MoreHorizontal, Network, PanelRight, Plus, Search, Settings2, Sparkles, X } from "../icons.js";
 import { daemonRequest, streamDaemonEvents } from "../api.js";
 import { useT } from "../i18n/index.js";
 import { ConversationText, CopyButton } from "./ChatContent.jsx";
@@ -11,11 +13,12 @@ import AnnotationActions from "./AnnotationActions.jsx";
 import SessionWikiActions from "./SessionWikiActions.jsx";
 import TurnNote from "./TurnNote.jsx";
 import { WikiDocument, WikiPages, useWikiLibrary } from "./WikiBrowser.jsx";
-import { cleanText, memoryLabel } from "./memoryText.js";
+import { cleanText, displayUserQuery, memoryLabel } from "./memoryText.js";
 import HarnessIcon from "./HarnessIcon.jsx";
 import { harnessBrand } from "./harnessBrands.js";
 import HarnessRotaryTuner from "./HarnessRotaryTuner.jsx";
 import "./workbench.css";
+import "./transcriptLayout.css";
 import SegmentedControl from "./SegmentedControl.jsx";
 import WorkspacePanel, { SidebarToggle, useResizableWidth, useWorkspaceSidebar, WorkspaceScrim } from "./WorkspacePanel.jsx";
 
@@ -31,6 +34,12 @@ const sessionPath = (id) => "/v1/memory/chain/" + encodeURIComponent(id);
 const projectName = (session) => session.project_label || session.workspace_path?.split(/[\\/]/).filter(Boolean).at(-1);
 const evidenceTarget = (id) => "memory-source-" + id;
 const turnTarget = (turn) => "session-turn-" + turn;
+function outsideValidity(memory) {
+  const now = Date.now() / 1000;
+  if (memory.valid_from > now) return "Not in effect yet";
+  if (memory.valid_to != null && memory.valid_to <= now) return "Expired";
+  return null;
+}
 const originalTurn = (turn) => turn.source_turn_index ?? turn.turn_index;
 const originalSession = (turn, sessionId) => turn.source_session_id ?? sessionId;
 
@@ -97,6 +106,7 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
   </div>;
 
   const turns = transcript ?? [];
+  const mission = !turns.length && cleanText(displayUserQuery(session.agent_product, session.mission));
   const remaining = memories.filter((entry) => references.get(entry.id) === evidenceTarget(entry.id));
   const referenced = new Set(references.values());
   const roles = { user: "User", assistant: "Assistant", agent_handoff: "Agent handoff", tool: "Tool output", system: "System" };
@@ -106,7 +116,8 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
       {from > 0 && <button type="button" className="secondary-button transcript-earlier" onClick={onEarlier}>{t("Show earlier turns")} · {from}</button>}
       {turns.slice(from).map((turn) => {
       const id = turnTarget(turn.turn_index);
-      const entry = <ConversationText text={turn.text} attachments={turn.role === "user" || turn.role === "assistant"} />;
+      const text = displayUserQuery(session.agent_product, turn.text, turn.role);
+      const entry = <ConversationText text={text} attachments={turn.role === "user" || turn.role === "assistant"} />;
       const date = new Date((turn.timestamp ?? NaN) * 1000);
       const hasTime = Number.isFinite(date.getTime());
       const hasActions = onAddNote && ["user", "assistant", "agent_handoff"].includes(turn.role);
@@ -129,7 +140,7 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
           {(hasTime || hasActions) && <footer className="turn-actions">
             {hasTime && <time dateTime={date.toISOString()}>{formatTurnTime(turn.timestamp)}</time>}
             {hasActions && <span className="turn-controls">
-              <CopyButton text={turn.text} label={t("Copy message")} />
+              <CopyButton text={text} label={t("Copy message")} />
               <span className="action-tooltip turn-note-tooltip">
                 <button type="button" className="icon-button" aria-label={t("Add memory note")} aria-describedby={id + "-note-tip"}
                   aria-haspopup="dialog" onClick={(event) => onAddNote(turn, event.currentTarget)}><Plus size={15} /></button>
@@ -145,9 +156,9 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
         ? "TRAE stores summaries here. Open TRAE to look for the original conversation."
         : "This view shows the indexed task and any saved notes. Check the source if you expected the original messages.")}</p>}
       {unavailable && onCheckSources && <button className="text-button" onClick={onCheckSources}>{t("Check local Agent sources")}</button>}
-      {cleanText(session.mission) && <article className="transcript-entry">
+      {mission && <article className="transcript-entry">
         <header className="transcript-role"><span>{t(session.agent_product === "trae" ? "Task summary" : "Original task")}</span></header>
-        <ConversationText text={cleanText(session.mission)} />
+        <ConversationText text={mission} />
       </article>}
       {cleanText(session.rolling_digest) && <article className="transcript-entry">
         <header className="transcript-role"><span>{t("Recorded progress")}</span></header>
@@ -172,13 +183,62 @@ function SessionTranscript({ session, transcript, traeSummaries, from, onEarlier
   </div>;
 }
 
+const readingWidth = 520 + 2; // Keep 520 px inside the two transcript borders.
+const defaultListWidth = 256;
+const defaultNotesWidth = 348;
+
+// The transcript manages earlier-page insertion itself (overflow-anchor: none).
+// Remember a turn between width changes so text reflow doesn't move the reader.
+function trackReadingPosition(scroll) {
+  const turns = scroll.querySelectorAll(".transcript-entry");
+  const inset = 64;
+  let width = scroll.clientWidth;
+  let applied = null;
+  let anchor = null;
+  let atEnd = false;
+  function remember() {
+    if (width !== scroll.clientWidth || scroll.scrollTop === applied) return;
+    applied = null;
+    atEnd = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+    anchor = null;
+    if (atEnd || scroll.scrollTop <= 0) return;
+    const y = scroll.getBoundingClientRect().top + inset;
+    let low = 0, high = turns.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (turns[mid].getBoundingClientRect().bottom < y) low = mid + 1;
+      else high = mid;
+    }
+    const turn = turns[low];
+    if (!turn) return;
+    const rect = turn.getBoundingClientRect();
+    anchor = { turn, fraction: (y - rect.top) / Math.max(1, rect.height) };
+  }
+  remember();
+  const observer = new ResizeObserver(() => {
+    if (!scroll.clientWidth || scroll.clientWidth === width) return;
+    width = scroll.clientWidth;
+    if (atEnd) scroll.scrollTop = scroll.scrollHeight;
+    else if (anchor?.turn.isConnected) {
+      const rect = anchor.turn.getBoundingClientRect();
+      scroll.scrollTop += rect.top + rect.height * anchor.fraction - scroll.getBoundingClientRect().top - inset;
+    }
+    applied = scroll.scrollTop;
+  });
+  observer.observe(scroll);
+  scroll.addEventListener("scroll", remember, { passive: true });
+  return () => {
+    observer.disconnect();
+    scroll.removeEventListener("scroll", remember);
+  };
+}
+
 function fitSidePanels(availableWidth, left, right, leftOpen, rightOpen) {
   const leftMinimum = leftOpen ? left.minWidth : 0;
   const rightMinimum = rightOpen ? right.minWidth : 0;
   const leftWanted = leftOpen ? left.width : 0;
   const rightWanted = rightOpen ? right.width : 0;
-  const transcriptWidth = Math.max(340, Math.min(490, Math.round(availableWidth * .44)));
-  const budget = Math.max(leftMinimum + rightMinimum, availableWidth - transcriptWidth);
+  const budget = Math.max(leftMinimum + rightMinimum, availableWidth - readingWidth);
   const spare = leftWanted + rightWanted - leftMinimum - rightMinimum;
   const ratio = spare ? Math.min(1, (budget - leftMinimum - rightMinimum) / spare) : 1;
   const leftWidth = Math.floor(leftMinimum + (leftWanted - leftMinimum) * ratio);
@@ -196,9 +256,10 @@ function fitSidePanels(availableWidth, left, right, leftOpen, rightOpen) {
 export default function HubChat({ active, hub, personal, tokenRevision, onOpenGraph, onOpenSettings, onAskAboutSession, sourceFocus }) {
   const { t, language, setLanguage } = useT();
   const sidebar = useWorkspaceSidebar();
-  const savedLeft = useResizableWidth("amem-left-pane-w", 256, 190, 400);
-  const savedRight = useResizableWidth("amem-right-pane-w", 348, 235, 520);
-  const [rightOpen, setRightOpen] = useState(!sidebar.narrow);
+  const savedLeft = useResizableWidth("amem-left-pane-w", defaultListWidth, 190, 400);
+  const savedRight = useResizableWidth("amem-right-pane-w", defaultNotesWidth, 235, 520);
+  const [notesDocked, setNotesDocked] = useState(true);
+  const [notesDrawerOpen, setNotesDrawerOpen] = useState(false);
   const workbench = useRef(null);
   const [workbenchWidth, setWorkbenchWidth] = useState(() => window.innerWidth - 74);
   useLayoutEffect(() => {
@@ -209,7 +270,12 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     observer.observe(root);
     return () => observer.disconnect();
   }, [active]);
-  const { left, right } = fitSidePanels(workbenchWidth, savedLeft, savedRight, sidebar.open, rightOpen);
+  // A drawer has its own open state. Moving across a breakpoint must not override a manual collapse.
+  const notesModal = sidebar.narrow || workbenchWidth < defaultListWidth + readingWidth + defaultNotesWidth;
+  const rightOpen = notesModal ? notesDrawerOpen : notesDocked;
+  const setRightOpen = notesModal ? setNotesDrawerOpen : setNotesDocked;
+  const { left, right } = fitSidePanels(workbenchWidth, savedLeft, savedRight,
+    sidebar.open && !sidebar.narrow, rightOpen && !notesModal);
   const [filter, setFilter] = useState("active");
   const [harness, setHarness] = useState("");
   const [query, setQuery] = useState("");
@@ -250,7 +316,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const positionedTranscript = useRef(null);
   const earlierAnchor = useRef(null);
   const requestedSource = useRef(null);
-  const previousNarrow = useRef(sidebar.narrow);
+  const [handoffNotice, setHandoffNotice] = useState(null);
   const timeFormat = useMemo(() => new Intl.DateTimeFormat(language, {
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
   }), [language]);
@@ -336,7 +402,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const selectedSession = currentChain?.session ?? (selected?.session_id === sessionId ? selected : null);
   const memories = currentChain?.memories ?? emptyMemories;
   const annotations = useMemo(() => memories.filter((memory) => filter === "all" ||
-    (!memory.replaced_by && !["compacted", "archived"].includes(memory.status))),
+    (!memory.replaced_by && !["compacted", "archived"].includes(memory.status)
+      && !outsideValidity(memory))),
   [memories, filter]);
   const transcript = raw && raw.id === sessionId ? raw.turns : null;
   const loadedSegments = raw && raw.id === sessionId ? raw.segmentIds : null;
@@ -348,11 +415,16 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     if (!selectedId && sessionId) setSelectedId(sessionId);
   }, [selectedId, sessionId]);
 
+  useLayoutEffect(() => {
+    if (!notesModal || !active) setNotesDrawerOpen(false);
+    if (!sidebar.narrow || !active) sidebar.closeOverlay();
+  }, [active, notesModal, sidebar.narrow]);
+
   useEffect(() => {
-    if (previousNarrow.current === sidebar.narrow) return;
-    previousNarrow.current = sidebar.narrow;
-    setRightOpen(!sidebar.narrow);
-  }, [sidebar.narrow]);
+    if (!handoffNotice) return;
+    const timeout = setTimeout(() => setHandoffNotice(null), 2600);
+    return () => clearTimeout(timeout);
+  }, [handoffNotice]);
 
   useEffect(() => {
     if (!active || !sessionId) return;
@@ -472,6 +544,12 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     }
   }, [active, transcript, sessionId, from, wikiReader]);
 
+  useLayoutEffect(() => {
+    if (active && !wikiReader && transcript?.length && transcriptView.current) {
+      return trackReadingPosition(transcriptView.current);
+    }
+  }, [active, transcript, sessionId, from, wikiReader]);
+
   function revealSource(target, smooth = false) {
     if (!target) return;
     const element = document.getElementById(target);
@@ -492,9 +570,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     setHighlighted(target);
     setPulse((previous) => previous + 1);
     requestAnimationFrame(() => element.focus({ preventScroll: true }));
-    if (sidebar.narrow) {
-      setRightOpen(false);
-    }
+    if (notesModal) setNotesDrawerOpen(false);
   }
   useLayoutEffect(() => {
     if (pendingJump && document.getElementById(pendingJump.target)) {
@@ -511,15 +587,31 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     scrollTranscript(scroll, scroll.scrollHeight);
   }
 
-  const titleFor = (session) => cleanText(session.native_title) || memoryLabel(cleanText(session.mission) || cleanText(session.rolling_digest) ||
-    cleanText(session.latest_memory) || projectName(session) || t("{0} conversation", [harnessLabel(session.agent_product) || "AMEM"]));
+  const titleFor = (session) => cleanText(displayUserQuery(session.agent_product, session.native_title)) ||
+    memoryLabel(cleanText(displayUserQuery(session.agent_product, session.mission)) || cleanText(session.rolling_digest) ||
+      cleanText(session.latest_memory) || projectName(session) || t("{0} conversation", [harnessLabel(session.agent_product) || "AMEM"]));
   const fmt = (timestamp) => timestamp ? timeFormat.format(timestamp * 1000) : "";
   const machineName = (session) => session.origin_machine_id
     ? machines[session.origin_machine_id] ?? session.origin_machine_id.slice(0, 12)
     : hub ? "Hub" : t("Local");
-  const sessionGroups = Map.groupBy(listed, (session) => session.native_thread_id
-    ? `codex:${session.native_thread_id}` : session.session_id);
-  const projects = Map.groupBy(sessionGroups.values(), ([latest]) => projectName(latest) || t("Unassigned"));
+  const projects = useMemo(() => sidebarGroups(listed, personal), [listed, personal]);
+  const folderFor = (session) => personal ? displayPath(session) : session.workspace_path;
+  const labels = new Map();
+  const duplicates = new Set();
+  const names = new Set();
+  for (const [key, [[latest]]] of projects) {
+    const label = latest.project_label || folderFor(latest)?.split(/[\\/]/).filter(Boolean).at(-1) || t("Unassigned");
+    if (names.has(label)) duplicates.add(label);
+    names.add(label);
+    labels.set(key, label);
+  }
+  function projectCaption(key, latest) {
+    const name = labels.get(key);
+    if (!duplicates.has(name)) return name;
+    const parents = folderFor(latest)?.split(/[\\/]/).filter(Boolean).slice(0, -1);
+    const detail = parents?.slice(-2).join("/") || latest.origin_machine_id || key.slice(-6);
+    return [name, detail].join(" · ");
+  }
   const harnesses = (overview.agents ?? []).filter(({ agent }) => !personal || agent.trim().toLowerCase() !== "mcp");
   const harnessOptions = [{ value: "", label: t("All Harnesses") }, ...harnesses.map(({ agent, session_count }) => ({
     value: agent, label: harnessLabel(agent), meta: session_count,
@@ -532,13 +624,14 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     setWikiReader(null);
     setFilter("active");
     sidebar.closeOverlay();
+    setNotesDrawerOpen(false);
   };
   const openWiki = (slug, scope = "session") => {
     requestedSource.current = null;
     setWikiReader({ scope, anchor: scope === "project" ? slug : sessionId, slug });
     if (scope === "session") setFilter("wiki");
     sidebar.closeOverlay();
-    setRightOpen(!sidebar.narrow);
+    setNotesDrawerOpen(false);
   };
   const openWikiSource = (source) => {
     selectSession(source.session_id, true);
@@ -578,7 +671,22 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   }, [active, references, transcript, sessionId, sourceFocus, pendingTranscript, wikiReader, loadedSegments]);
 
   const status = { compacted: "Compacted", consolidated: "In Wiki", archived: "Archived" };
-  const overlay = sidebar.narrow && (sidebar.open || rightOpen);
+  const listOverlay = sidebar.narrow && sidebar.open;
+  const overlay = listOverlay || (notesModal && rightOpen);
+
+  async function copyHandoff() {
+    // Copy a locator, never conversation text, project paths, or inferred summaries.
+    const id = JSON.stringify(sessionId);
+    const prompt = language === "en"
+      ? `Use Amem MCP to read session_id ${id} with session_read. Check relevant notes and Wiki pages against the original messages. Tell me what we decided, what we tested and what remains, citing the turns. Flag missing evidence. Wait for my confirmation before making changes.`
+      : `请用 Amem MCP 的 session_read 读取会话（session_id 为 ${id}），对照原话核实相关批注和 Wiki。上次定了什么，哪些已经验证，还有什么没做？请标出对应轮次，查不到的地方直接告诉我。等我确认后再动手。`;
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setHandoffNotice({ text: language === "en" ? "Handoff prompt copied. Paste it into your next Agent." : "接手指令已复制，粘贴给下一个 Agent 即可" });
+    } catch {
+      setHandoffNotice({ text: t("Could not copy") });
+    }
+  }
 
   async function loadMoreSessions() {
     const params = new URLSearchParams(indexKey);
@@ -591,15 +699,22 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
 
   const conversationTitle = wikiReader ? wikiLibrary?.data?.project || t("In Wiki")
     : selectedSession ? titleFor(selectedSession) : t("Conversations");
+  const projectTrail = (session) => {
+    const project = projectName(session);
+    if (!personal || !session.workspace_path || session.project_label) return project;
+    const parent = displayPath(session).split("/").at(-1);
+    return parent && parent !== project ? [parent, project].join(" / ") : project;
+  };
   const conversationMeta = selectedSession
-    ? [harnessLabel(selectedSession.agent_product), projectName(selectedSession), fmt(selectedSession.last_active_at)].filter(Boolean)
+    ? [harnessLabel(selectedSession.agent_product), projectTrail(selectedSession), fmt(selectedSession.last_active_at)].filter(Boolean)
     : [];
   return <section ref={workbench} className="pi-workbench memory-desk transcript-desk" data-sidebar={sidebar.open} data-personal={personal}
-    data-tools={rightOpen} data-resizing={left.resizing === true || right.resizing === true ? "true" : undefined}
+    data-tools={rightOpen && !notesModal} data-notes-drawer={notesModal && !sidebar.narrow}
+    data-resizing={left.resizing === true || right.resizing === true ? "true" : undefined}
     data-snap={left.resizing === "snap" || right.resizing === "snap" ? "true" : undefined}
     style={{ "--sidebar-width": left.width + "px", "--tools-width": right.width + "px" }}>
     <WorkspacePanel id="memory-sessions" side="left" open={sidebar.open} modal={sidebar.narrow} resize={left}
-      singleToggle={personal} onOpenChange={personal ? sidebar.setOpen : undefined}
+      singleToggle={personal} onOpenChange={personal ? sidebar.setOpen : undefined} inert={notesModal && rightOpen}
       label={t("Conversation sidebar")} className="pi-sidebar" triggerRef={sidebar.triggerRef} onClose={sidebar.close}
       title={<div className="sidebar-brand"><strong>Amem</strong><small>{t(hub ? "Hub workspace" : "Local workspace")}</small></div>}>
       <div className="session-search">
@@ -626,18 +741,21 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       <div className="session-list desk-sessions" ref={sessionList}>
         <div className="desk-session-entries">
           {[...projects].map(([project, entries]) => <details className="project-group" key={project} open>
-            <summary><Folder size={15} /><span>{project}</span><ChevronDown size={13} /></summary>
+            <summary><Folder size={15} /><span title={folderFor(entries[0][0]) || projectCaption(project, entries[0][0])}>{projectCaption(project, entries[0][0])}</span><ChevronDown size={13} /></summary>
             <div>{entries.map((segments) => {
               const latest = segments[0];
               const session = segments.find((entry) => entry.session_id === sessionId) ?? latest;
+              const nested = personal && session.workspace_path && displayPath(session) !== session.workspace_path.replaceAll("\\", "/").replace(/\/+$/, "");
               const grouped = segments.length > 1 &&
                 !segments.every((entry) => loadedSegments?.includes(entry.session_id));
               return <div key={latest.native_thread_id ?? latest.session_id} className={grouped ? "session-group-row" : undefined}>
-                <button className="session-item" title={titleFor(session)}
+                <button className="session-item" title={[titleFor(session), session.workspace_path].filter(Boolean).join("\n")}
                   aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
                   <span className="session-item-title">{titleFor(session)}</span>
                   <small className="session-item-meta"><span className="session-harness"><HarnessIcon agent={session.agent_product} size={16} />{harnessLabel(session.agent_product)}</span>
-                    <span className="session-machine">{machineName(session)}</span><time>{fmt(session.last_active_at)}</time></small>
+                    <span className="session-machine">{nested
+                      ? <Folder size={13} role="img" aria-label={language === "en" ? "Subfolder" : "子目录"} />
+                      : machineName(session)}</span><time>{fmt(latest.last_active_at)}</time></small>
                 </button>
                 {grouped && <Menu.Root modal={false}>
                   <Menu.Trigger asChild>
@@ -676,8 +794,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       </div>}
     </WorkspacePanel>
     <WorkspaceScrim visible={overlay} onClick={() => {
-      if (sidebar.open) sidebar.close(); else setRightOpen(false);
-      requestAnimationFrame(() => (sidebar.open ? sidebar.triggerRef : detailToggle).current?.focus());
+      if (listOverlay) sidebar.close(); else setNotesDrawerOpen(false);
+      requestAnimationFrame(() => (listOverlay ? sidebar.triggerRef : detailToggle).current?.focus());
     }} />
     <div className="pi-conversation transcript-main" inert={overlay}>
       <header className="conversation-header transcript-top">
@@ -699,6 +817,9 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
             <Menu.Portal>
               <Menu.Content className="option-list conversation-actions-menu" align="end" sideOffset={6}
                 onCloseAutoFocus={(event) => { if (annotationOpen) event.preventDefault(); }}>
+                <Menu.Item className="option-item" onSelect={copyHandoff}>
+                  <Copy size={15} />{language === "en" ? "Copy handoff prompt" : "复制接手指令"}
+                </Menu.Item>
                 <Menu.Item className="option-item" onSelect={() => { annotationToSettings.current = false; setAnnotationOpen("annotations"); }}>
                   <Sparkles size={15} />{t("Annotate this conversation")}
                 </Menu.Item>
@@ -714,7 +835,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       </header>
       {!wikiReader && !!transcript?.length && <MemoryTimeline transcript={transcript}
         annotations={annotations} references={references} highlighted={highlighted} onReveal={revealSource} />}
-      {wikiReader && <WikiDocument key={wikiReader.slug} slug={wikiReader.slug} revision={revision} tokenRevision={tokenRevision}
+      {wikiReader && <WikiDocument personal={personal} key={wikiReader.slug} slug={wikiReader.slug} revision={revision} tokenRevision={tokenRevision}
         onOpenSource={openWikiSource} onContentChange={onContentChange} harnessLabel={harnessLabel} />}
       {!wikiReader && currentChain?.transcript_partial && <div className="transcript-location">
         <span role="status">{t("Only the saved user messages are available for this conversation.")}</span>
@@ -750,7 +871,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       </div>
       {!wikiReader && awayFromLatest && !highlighted && !!transcript?.length && <button type="button" className="transcript-latest secondary-button" onClick={backToLatest}><ArrowDown size={14} />{t("Back to latest")}</button>}
     </div>
-    <WorkspacePanel id="desk-detail" side="right" open={rightOpen} modal={sidebar.narrow} resize={right}
+    {handoffNotice && <div className="toast-stack" role="status">{handoffNotice.text}</div>}
+    <WorkspacePanel id="desk-detail" side="right" open={rightOpen} modal={notesModal} resize={right}
       singleToggle={personal} onOpenChange={personal ? setRightOpen : undefined}
       label={t(wikiReader ? "In Wiki" : "Conversation details")} className="transcript-panel" triggerRef={detailToggle} onClose={() => setRightOpen(false)}
       title={<h2 className="memory-notes-title"><BookOpen size={15} />{t(wikiReader ? "In Wiki" : "Memory notes")}</h2>}>
@@ -766,7 +888,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
         {wikiReader || filter === "wiki" ? <WikiPages library={wikiLibrary} selected={wikiReader?.slug} onSelect={(slug) => {
           if (wikiReader) {
             setWikiReader({ ...wikiReader, slug });
-            if (sidebar.narrow) setRightOpen(false);
+            if (notesModal) setNotesDrawerOpen(false);
           } else openWiki(slug);
         }} /> : <>
           <div className="annotation-list" ref={annotationList}>
@@ -775,15 +897,19 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
               const turn = target?.startsWith("session-turn-") ? target.slice("session-turn-".length) : null;
               return <article className="annotation-item" key={memory.id} data-highlighted={!!target && highlighted === target}>
                 <header><time>{fmt(memory.created_at)}</time>
-                  {memory.replaced_by ? <small>{t("Superseded")}</small> : status[memory.status] && <small>{t(status[memory.status])}</small>}
+                  {memory.replaced_by ? <small>{t("Superseded")}</small> : (status[memory.status] || outsideValidity(memory)) && <small>{t(status[memory.status] || outsideValidity(memory))}</small>}
                   {target && <button className="origin-link" type="button" aria-current={highlighted === target ? "location" : undefined}
                     title={t(turn !== null ? "Jump to the original message" : "Open the saved evidence excerpt")}
                     onClick={() => revealSource(target)}>{turn !== null ? t("Go to turn #{0}", [turn]) : t("View excerpt")}<ArrowUpRight size={13} /></button>}
-                  <ContentActions kind="memory" id={memory.id} title={memoryLabel(memory.line)} onChange={onContentChange} />
+                  <ContentActions personal={personal} kind="memory" id={memory.id} title={memoryLabel(memory.line)} onChange={onContentChange} />
                 </header>
                 <MemoryCard id={memory.id} value={memory.line} compact noteText={memory.note_text}
                   sourceText={cleanText(quotes[memory.id] ?? memory.source_evidence)} />
                 <footer>
+                  {personal && <Evidence memoryId={memory.id} onOpenSource={source => {
+                    if (source.session_id === sessionId) revealSource(turnTarget(source.turn_index));
+                    else openWikiSource(source);
+                  }}/>}
                   {memory.wiki_slug && <button type="button" className="text-button" onClick={() => openWiki(memory.wiki_slug)}><BookOpen size={14} />{t("Open Wiki")}</button>}
                   {memory.replacement_session && <button type="button" className="text-button" onClick={() => {
                     requestedSource.current = { sessionId: memory.replacement_session, memoryId: memory.replaced_by };

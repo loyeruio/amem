@@ -409,6 +409,10 @@ pub struct WikiReadResponse {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct MemoryEdit {
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) verification: Option<String>,
     pub(crate) text: String,
     pub(crate) context: Option<String>,
     pub(crate) gotcha: Option<String>,

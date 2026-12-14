@@ -1,3 +1,8 @@
+#[cfg(test)]
+#[path = "capacity.rs"]
+mod capacity;
+use crate::storage::sqlite::bounded::View;
+use std::collections::HashSet;
 use crate::daemon::desk;
 use crate::collector::extractor::{process, Window};
 use crate::collector::watcher::{queue_depth, spawn_passive_collector};
@@ -50,11 +55,7 @@ pub struct AppState {
 }
 
 pub async fn run_daemon(cfg: AppConfig) -> Result<()> {
-    run_local(cfg, None, None).await
-}
-
-pub async fn run_edge_daemon(cfg: AppConfig, link: EdgeLink) -> Result<()> {
-    run_local(cfg, Some(link), None).await
+    run_local(cfg, None, None, false).await
 }
 
 async fn maintain_personal_search_index(state: AppState) {
@@ -75,9 +76,16 @@ async fn maintain_personal_search_index(state: AppState) {
     }
 }
 
-pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: Option<crate::personal::Runtime>) -> Result<()> {
+pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: Option<crate::personal::Runtime>, enable_ota: bool) -> Result<()> {
+    // Reject a duplicate start before spawning collectors or starting replication.
+    let addr = format!("{}:{}", cfg.daemon.host, cfg.daemon.port);
+    let listener = tokio::net::TcpListener::bind((cfg.daemon.host.as_str(), cfg.daemon.port)).await?;
     let token = load_or_create_token()?;
-    let store = SqliteStore::open(&db_path())?;
+    let mut store = SqliteStore::open(&db_path())?;
+    if let Some(runtime) = &personal {
+        store.projects = runtime.project_index();
+        store.evidence_dir = Some(db_path().with_extension("evidence"));
+    }
     let sync = link.map(|link| edge::setup(&link).map(|(replication, allowed)| (link, replication, allowed))).transpose()?;
     let embedder = Arc::new(EmbeddingClient::new(cfg.embedding.clone()));
     let reranker = Arc::new(RerankerClient::new(cfg.reranker.clone()));
@@ -114,7 +122,7 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
         prompts,
     );
     if let Some((link, replication, allowed)) = sync {
-        tokio::spawn(edge::sync(link, replication, allowed, state.clone(), personal.is_none()));
+        tokio::spawn(edge::sync(link, replication, allowed, state.clone(), enable_ota));
     }
 
     // Personal search keeps its vector index up to date independently of Wiki organization.
@@ -182,12 +190,17 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
         .route("/v1/consolidate", post(handle_consolidate))
         .route("/v1/ingest/hook", post(handle_hook_ingest));
 
-    let addr = format!("{}:{}", cfg.daemon.host, cfg.daemon.port);
-    let listener = tokio::net::TcpListener::bind((cfg.daemon.host.as_str(), cfg.daemon.port)).await?;
     info!("amem daemon listening on http://{}", addr);
     if let Some(runtime) = personal {
         let socket = listener.local_addr()?;
         let app = app
+            .route("/v1/personal/project-context", post(super::project_context::context))
+            .route("/v1/personal/project-context/review", post(super::project_context::review))
+            .route("/v1/personal/project-review", get(super::project_review::overview))
+            .route("/v1/personal/project-review/import", post(crate::wiki::editor::import_topic))
+            .route("/v1/personal/project-review/tasks", get(super::project_review::tasks))
+            .route("/v1/personal/evidence/:id", get(super::evidence::owner))
+            .route("/v1/personal/evidence", post(super::evidence::agent))
             .route("/v1/personal/source-report", get(crate::personal::source_report::read))
             .route("/v1/memory/chain", get(crate::personal::overview))
             .route("/v1/memory/chain/:id", get(crate::personal::session))
@@ -359,10 +372,16 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
         {
             let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
             let exact_session = req.session_id.as_deref().filter(|_| workspace.is_none());
-            outcome.response.session_excerpts = state.store.raw_session_matches(&req.query, workspace, exact_session)?
-                .into_iter()
-                .filter(|entry| super::transcript::local_source(state, &entry.session_id).is_some())
-                .take(4).collect();
+            let scope = state.store.projects.scope(workspace);
+            for path in scope.paths.iter().map(|s| Some(s.as_str())).chain(workspace.is_none().then_some(None)) {
+                let remaining = 4 - outcome.response.session_excerpts.len();
+                if remaining == 0 { break; }
+                outcome.response.session_excerpts.extend(state.store.raw_session_matches(&req.query, path, exact_session)?
+                    .into_iter()
+                    .filter(|entry| scope.allows_path(entry.workspace_path.as_deref()))
+                    .filter(|entry| super::transcript::local_source(state, &entry.session_id).is_some())
+                    .take(remaining));
+            }
         }
     }
     if super::continuation::seeks_later_evidence(&req.query) {
@@ -381,7 +400,7 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
 }
 
 fn recall_session_excerpts(state: &AppState, req: &RecallRequest, hits: &[MemoryHit]) -> Result<Vec<SessionSummary>> {
-    let scoped_workspace = crate::config::workspace_hash(req.workspace_path.as_deref());
+    let scoped_workspace = state.store.projects.scope(req.workspace_path.as_deref());
     let hits = hits.iter()
         .filter(|hit| !hit.triggered_by.iter().any(|reason| reason == "user_preference"))
         .filter(|hit| hit.source_session_id.is_some())
@@ -389,16 +408,14 @@ fn recall_session_excerpts(state: &AppState, req: &RecallRequest, hits: &[Memory
     if hits.is_empty() {
         return Ok(Vec::new());
     }
-    let mut origins = state.store.recall_origins(hits.iter().map(|hit| hit.memory_id.as_str()))?;
     let mut seen = std::collections::HashSet::new();
     let mut excerpts = Vec::new();
     for hit in hits {
-        let Some(mut session) = origins.remove(&hit.memory_id).and_then(|origin| origin.session).map(|item| item.session) else {
+        let Some(mut session) = state.store.cited_session(&hit.memory_id)? else {
             continue;
         };
-        if scoped_workspace.as_ref().is_some_and(|scope| {
-            crate::config::workspace_hash(session.workspace_path.as_deref()).as_ref() != Some(scope)
-        }) || (scoped_workspace.is_none() && session.workspace_path.is_some() && hit.scope != "project")
+        if !scoped_workspace.allows_path(session.workspace_path.as_deref())
+            || (scoped_workspace.hashes.is_empty() && session.workspace_path.is_some() && hit.scope != "project")
             || req.session_id.as_deref() == Some(session.session_id.as_str())
             || !seen.insert(session.session_id.clone())
         {
@@ -420,21 +437,34 @@ async fn handle_recall_traces(State(state): State<AppState>) -> Json<Vec<RecallT
     Json(state.telemetry.latest_traces())
 }
 
-#[derive(Deserialize)]
-struct GraphQuery {
+#[derive(Deserialize, Default)]
+pub(crate) struct GraphQuery {
     #[serde(default = "default_graph_scope")]
-    scope: String,
+    pub scope: String,
     #[serde(default, alias = "workspace_path")]
-    workspace: Option<String>,
+    pub workspace: Option<String>,
     #[serde(default = "default_graph_limit")]
-    limit: usize,
-    focus: Option<String>,
+    pub limit: usize,
+    pub focus: Option<String>,
+    pub machine: Option<String>,
+    pub q: Option<String>,
+}
+
+impl GraphQuery {
+    pub(crate) fn valid(&self) -> bool {
+        matches!(
+            self.scope.as_str(),
+            "all" | "hippocampus" | "neocortex" | "wiki"
+        ) && self.q.as_ref().is_none_or(|s| s.len() <= 1024)
+            && self.focus.as_ref().is_none_or(|s| s.len() <= 512)
+            && self.workspace.as_ref().is_none_or(|s| !s.trim().is_empty() && s.len() <= 4096)
+            && self.machine.as_ref().is_none_or(|s| !s.trim().is_empty() && s.len() <= 256)
+    }
 }
 
 fn default_graph_scope() -> String {
     "all".to_string()
 }
-
 fn default_graph_limit() -> usize {
     400
 }
@@ -443,43 +473,187 @@ async fn handle_latest_trace(State(state): State<AppState>) -> Json<Option<Recal
     Json(state.telemetry.latest_traces().into_iter().next())
 }
 
+pub(crate) fn graph_response(
+    state: &AppState,
+    query: &GraphQuery,
+    user_keywords: Option<&std::collections::HashMap<String, u32>>,
+) -> Result<(GraphSnapshotResponse, bool)> {
+    let search = query.q.as_deref().unwrap_or("").trim();
+    let paged = state.store.paged()?;
+    let bounded =
+        paged || query.machine.is_some() || !search.is_empty() || query.workspace.is_some();
+    let mut snapshot = if bounded {
+        let limit = if query.limit == 0 {
+            1200
+        } else {
+            query.limit.min(1200)
+        };
+        let page = state.store.graph_page(&View {
+            scope: &query.scope,
+            workspace: query.workspace.as_deref(),
+            machine: query.machine.as_deref(),
+            focus: query.focus.as_deref(),
+            search,
+            limit,
+        })?;
+        let edges = page.synapses.clone();
+        let graph = NeuronGraph::from_snapshot(page);
+        let mut result = graph_snapshot(&graph, &query.scope, None, limit, query.focus.as_deref(), None);
+        let visible: HashSet<_> = result.nodes.iter().map(|n| n.id.as_str()).collect();
+        result.links = edges
+            .into_iter()
+            .filter_map(|edge| {
+                let source = format!("{}:{}", edge.src_type, edge.src_id);
+                let target = format!("{}:{}", edge.dst_type, edge.dst_id);
+                (visible.contains(source.as_str()) && visible.contains(target.as_str())).then_some(
+                    GraphLink {
+                        source,
+                        target,
+                        edge_type: edge.edge_type,
+                        weight: edge.weight,
+                    },
+                )
+            })
+            .take(limit * 4)
+            .collect();
+        result
+    } else {
+        let mut result = {
+            let graph = state.graph.read().expect("graph read lock poisoned");
+            graph_snapshot(
+                &graph,
+                &query.scope,
+                None,
+                query.limit,
+                query.focus.as_deref(),
+                user_keywords,
+            )
+        };
+        result.links = state.store.snapshot_links(&result.nodes)?;
+        result
+    };
+    if bounded {
+        for node in &mut snapshot.nodes {
+            node.label = node.label.chars().take(180).collect();
+        }
+    }
+    Ok((snapshot, bounded))
+}
+
+pub(crate) fn graph_json(
+    state: &AppState,
+    query: &GraphQuery,
+    hub: bool,
+    user_keywords: Option<&std::collections::HashMap<String, u32>>,
+) -> Result<serde_json::Value> {
+    let (snapshot, bounded) = graph_response(state, query, user_keywords)?;
+    let origins = if hub {
+        let ids = snapshot
+            .nodes
+            .iter()
+            .filter_map(|n| n.id.strip_prefix("memory:").map(str::to_owned))
+            .collect::<Vec<_>>();
+        Some(state.store.visible_origins(&ids)?)
+    } else {
+        None
+    };
+    let mut value = serde_json::to_value(snapshot)?;
+    value["bounded"] = serde_json::json!(bounded);
+    if let (Some(origins), Some(nodes)) = (origins, value["nodes"].as_array_mut()) {
+        for node in nodes {
+            if let Some(machine) = node["id"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("memory:"))
+                .and_then(|id| origins.get(id))
+            {
+                node["origin_machine_id"] = serde_json::json!(machine);
+            }
+        }
+    }
+    if bounded {
+        trim_graph_response(&mut value)?;
+    }
+    Ok(value)
+}
+
+// Account for escaped text, multibyte strings and Hub origin metadata on the wire.
+fn trim_graph_response(value: &mut serde_json::Value) -> Result<()> {
+    let mut remaining = 2 * 1024 * 1024 - 128; // object keys, arrays and bounded flag
+    let mut buf = Vec::new();
+    let mut visible = HashSet::new();
+    for field in ["nodes", "links"] {
+        let Some(items) = value[field].as_array_mut() else { continue };
+        let mut keep = 0;
+        for i in 0..items.len() {
+            let item = &items[i];
+            if field == "links" && ["source", "target"].iter().any(|key| {
+                !item[*key].as_str().is_some_and(|id| visible.contains(id))
+            }) { continue; }
+            buf.clear();
+            serde_json::to_writer(&mut buf, item)?;
+            if buf.len()+1 > remaining { break; }
+            remaining -= buf.len()+1;
+            if field == "nodes" {
+                if let Some(id) = item["id"].as_str() { visible.insert(id.to_owned()); }
+            }
+            items.swap(i,keep);
+            keep+=1;
+        }
+        items.truncate(keep);
+    }
+    Ok(())
+}
+
 async fn handle_graph_snapshot(
     State(state): State<AppState>,
     personal: Option<Extension<crate::personal::Runtime>>,
     Query(query): Query<GraphQuery>,
-) -> std::result::Result<Json<GraphSnapshotResponse>, (StatusCode, String)> {
-    if !matches!(query.scope.as_str(), "all" | "hippocampus" | "neocortex" | "wiki") {
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !query.valid() || query.machine.is_some() {
         return Err((StatusCode::BAD_REQUEST, "invalid graph scope".to_string()));
     }
+    let plain = query.workspace.is_none() && query.q.as_deref().unwrap_or("").trim().is_empty()
+        && !state.store.paged().map_err(internal_err)?;
     let user_keywords = match personal.as_ref() {
-        Some(runtime) if matches!(query.scope.as_str(), "all" | "hippocampus") => {
+        Some(runtime) if plain && matches!(query.scope.as_str(), "all" | "hippocampus") => {
             Some(runtime.keyword_origins.counts(&state).await)
         }
         _ => None,
     };
-    let mut snapshot = {
-        let graph = state.graph.read().expect("graph read lock poisoned");
-        graph_snapshot(&graph, &query.scope, query.workspace.as_deref(), query.limit, query.focus.as_deref(), user_keywords.as_deref())
-    };
-    if personal.is_some() && snapshot.nodes.is_empty() && query.scope == "all" {
-        let limit = if query.limit == 0 { 500 } else { query.limit.min(500) };
-        let sessions = state.store.list_sessions(query.workspace.as_deref(), None, limit)
-            .map_err(internal_err)?;
-        return Ok(Json(super::local_skeleton::from_sessions(&sessions, limit)));
-    }
-    snapshot.links = state.store.snapshot_links(&snapshot.nodes).map_err(internal_err)?;
-    Ok(Json(snapshot))
+    tokio::task::spawn_blocking(move || {
+        let value = graph_json(&state, &query, false, user_keywords.as_deref())?;
+        if personal.is_some() && plain && query.scope == "all" && query.focus.is_none()
+            && value["nodes"].as_array().is_some_and(Vec::is_empty) {
+            let limit = if query.limit == 0 { 500 } else { query.limit.min(500) };
+            let sessions = state.store.list_sessions(None, None, limit)?;
+            return Ok(serde_json::to_value(super::local_skeleton::from_sessions(&sessions, limit))?);
+        }
+        Ok::<_, anyhow::Error>(value)
+    })
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map(Json)
+        .map_err(internal_err)
 }
 
 async fn handle_wiki_graph(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<GraphSnapshotResponse>, (StatusCode, String)> {
-    let mut snapshot = {
-        let graph = state.graph.read().expect("graph read lock poisoned");
-        graph_snapshot(&graph, "all", None, 500, None, None)
-    };
-    snapshot.links = state.store.snapshot_links(&snapshot.nodes).map_err(internal_err)?;
-    Ok(Json(wiki_graph(snapshot)))
+    tokio::task::spawn_blocking(move || {
+        graph_response(
+            &state,
+            &GraphQuery {
+                scope: "all".into(),
+                limit: 500,
+                ..Default::default()
+            },
+            None,
+        )
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map(|(s, _)| Json(wiki_graph(s)))
+    .map_err(internal_err)
 }
 
 async fn handle_event_stream(
@@ -760,7 +934,7 @@ async fn handle_update_memory(
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let updated = if let Some(edit) = req.edit {
         if edit.text.trim().is_empty() || edit.text.chars().count() > 4000
-            || [&edit.context, &edit.gotcha].into_iter().flatten().any(|text| text.chars().count() > 400) {
+            || [&edit.context, &edit.gotcha, &edit.reason, &edit.verification].into_iter().flatten().any(|text| text.chars().count() > 400) {
             return Err((StatusCode::BAD_REQUEST, "Invalid memory text length".into()));
         }
         if !state.store.edit_memory_content(&id, edit).map_err(internal_err)? {

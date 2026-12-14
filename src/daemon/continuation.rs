@@ -1,6 +1,7 @@
 use super::server::AppState;
 use crate::collector::memory_gate::fact_text;
-use crate::config::{now_ts, workspace_hash};
+use crate::config::now_ts;
+use crate::storage::project_identity::ProjectScope;
 use crate::protocol::types::{
     ContinuationChoice, ContinuationContext, DuplexRecallOutcome, DuplexRecallResponse, MemoryHit,
     RecallRequest, RecallTrace, SessionSummary,
@@ -116,7 +117,7 @@ pub(super) fn recall(
     let now = now_ts();
     let bare = bare_reference(&req.query);
     let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
-    let scope = workspace_hash(workspace);
+    let scope = state.store.projects.scope(workspace);
     let pending = req
         .session_id
         .as_deref()
@@ -133,9 +134,9 @@ pub(super) fn recall(
             .map(|detail| detail.session);
         match session.filter(|session| {
             eligible(session, now, req.session_id.as_deref())
-                && matches_workspace(scope.as_deref(), session.workspace_path.as_deref())
+                && matches_workspace(&scope, session.workspace_path.as_deref())
         }) {
-            Some(session) => resume(state, session, now, req.top_k, scope.as_deref())?,
+            Some(session) => resume(state, session, now, req.top_k, &scope)?,
             None => (missing(&req.query), Vec::new()),
         }
     } else if bare {
@@ -148,7 +149,7 @@ pub(super) fn recall(
         );
         match candidates.as_slice() {
             [] => (missing(&req.query), Vec::new()),
-            [session] => resume(state, session.clone(), now, req.top_k, scope.as_deref())?,
+            [session] => resume(state, session.clone(), now, req.top_k, &scope)?,
             many => {
                 let choices: Vec<_> = many.iter().map(choice).collect();
                 let question = question(&req.query, &choices);
@@ -196,8 +197,8 @@ pub(super) fn recall(
     }))
 }
 
-fn matches_workspace(scope: Option<&str>, path: Option<&str>) -> bool {
-    scope.is_none_or(|scope| workspace_hash(path).as_deref() == Some(scope))
+fn matches_workspace(scope: &ProjectScope, path: Option<&str>) -> bool {
+    scope.allows_path(path)
 }
 
 fn resume(
@@ -205,7 +206,7 @@ fn resume(
     mut session: SessionSummary,
     now: i64,
     top_k: usize,
-    scope: Option<&str>,
+    scope: &ProjectScope,
 ) -> Result<(ContinuationContext, Vec<MemoryHit>)> {
     let mut evidence = Vec::new();
     let limit = top_k.min(3);

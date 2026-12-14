@@ -129,9 +129,18 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const [zoomHost, setZoomHost] = useState(null);
   const starLayout = useRef(null);
   const [resetKey, setResetKey] = useState(0);
-    const eventCounter = useRef(0);
-  const wantsFull = nodeLimit === "0" || Boolean(machineFilter) || scope !== "all" || (panel === "nodes" && Boolean(search.trim()));
-  const fullCacheKey = hub + ":" + tokenRevision + ":" + fullEpoch;
+  const eventCounter = useRef(0);
+  const bounded = Boolean(preview.bounded);
+  const nodeQuery = panel === "nodes" ? search.trim() : "";
+  const wantsFull = nodeLimit === "0" || nodeLimit === "1200" || Boolean(machineFilter) || scope !== "all" || Boolean(nodeQuery);
+  // Small libraries still filter a single cached graph. Large ones ask the store
+  // for matching nodes, including those outside the initial preview.
+  const pageParams = new URLSearchParams({ scope: bounded ? scope : "all", limit: bounded ? (nodeLimit === "0" ? "1200" : nodeLimit) : "0" });
+  if (bounded && machineFilter) pageParams.set("machine", machineFilter);
+  if (bounded && nodeQuery) pageParams.set("q", nodeQuery);
+  if (bounded && !nodeQuery && focus?.nodeId) pageParams.set("focus", focus.nodeId);
+  const pageKey = pageParams.toString();
+  const fullCacheKey = [hub, tokenRevision, fullEpoch, pageKey].join(":");
   const full = fullSnapshot?.key === fullCacheKey ? fullSnapshot.graph : null;
   const snapshot = wantsFull && full ? full : preview;
 
@@ -179,17 +188,20 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   }, [active, wantsFull, invalidateFullGraph]);
 
   useEffect(() => {
-    if (!active || !wantsFull || (full && !fullDirty.current)) return;
+    if (!active || !wantsFull || (full && !fullDirty.current)) {
+      setLoadingFull(false);
+      return;
+    }
     fullDirty.current = false;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(new DOMException("Full graph timeout", "TimeoutError")), 30_000);
     setLoadingFull(true);
-    daemonRequest("/v1/graph/snapshot?scope=all&limit=0", { signal: controller.signal })
+    const timer = setTimeout(() => daemonRequest("/v1/graph/snapshot?" + pageKey, { signal: controller.signal })
       .then((graph) => { if (!controller.signal.aborted) setFullSnapshot({ key: fullCacheKey, graph }); })
-      .catch((cause) => { if (cause?.name !== "AbortError") setError(cause?.message ?? tr("全量图谱加载失败")); })
-      .finally(() => { if (!controller.signal.aborted || controller.signal.reason?.name === "TimeoutError") setLoadingFull(false); });
-    return () => { clearTimeout(timeout); controller.abort(); };
-  }, [active, wantsFull, full, fullCacheKey]);
+      .catch((cause) => { if (cause?.name !== "AbortError") setError(cause?.message ?? tr("图谱加载失败")); })
+      .finally(() => { if (!controller.signal.aborted || controller.signal.reason?.name === "TimeoutError") setLoadingFull(false); }), pageKey.includes("&q=") ? 220 : 0);
+    return () => { clearTimeout(timer); clearTimeout(timeout); controller.abort(); };
+  }, [active, wantsFull, full, fullCacheKey, pageKey]);
 
   useEffect(() => {
     if (!selectedNode || snapshot.nodes.some((node) => node.id === selectedNode) || !active) return;
@@ -406,11 +418,35 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const inspectedNode = displayedGraph.nodes.find((node) => node.id === selectedNode);
   const showingContext = panel === "context";
   const showingDetails = panel !== "scenes" && !showingContext;
-  const closeDrawer = (restoreFocus = false) => {
+  const closeDrawer = useCallback((restoreFocus = false) => {
     setDrawerOpen(false);
     setSelectedNode(null);
     if (restoreFocus) searchInput.current?.focus({ preventScroll: true });
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!active) setLegendPreview(null);
+    if (legend?.kind === "machine" && !colorByMachine) setLegend(null);
+    if (legend?.kind === "harness" && !loading && !loadingFull && !harnesses.some(({ id }) => id === legend.value)) setLegend(null);
+  }, [active, colorByMachine, harnesses, legend, loading, loadingFull]);
+
+  useEffect(() => {
+    if (!active || (!drawerOpen && !legend)) return;
+    const escape = (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
+      // A menu or modal owns Escape until it closes, even if rendered through a portal.
+      if (event.target.closest?.('[role="dialog"], [role="alertdialog"], [role="menu"]') ||
+        document.querySelector('[aria-modal="true"], [role="menu"][data-state="open"]')) return;
+      if (event.target.matches?.('input[type="search"]') && event.target.value) return;
+      if (drawerOpen) closeDrawer(true);
+      else {
+        setLegend(null);
+        setLegendPreview(null);
+      }
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [active, drawerOpen, legend, closeDrawer]);
   const chooseNode = (node) => {
     if (!node) {
       if (drawerOpen) closeDrawer();
@@ -619,14 +655,9 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const resetView = () => setResetKey((value) => value + 1);
 
   return (
-    <section className="observatory observatory-immersive" aria-label={tr("记忆观测台")}
-      onKeyDown={(event) => {
-        if (event.key !== "Escape" || event.defaultPrevented || !drawerOpen) return;
-        event.stopPropagation();
-        closeDrawer(true);
-      }}>
+    <section className="observatory observatory-immersive" aria-label={tr("记忆观测台")}>
       <div className="graph-stage obs-sky" data-dimension={dimension} data-legend={activeLegend?.key}>
-        {nodeLimit === "0" && loadingFull && <div className="obs-graph-progress" role="status">
+        {!bounded && nodeLimit === "0" && loadingFull && <div className="obs-graph-progress" role="status">
           <span className="obs-loading-spinner" aria-hidden="true" />
           <span>{tr("正在读取全量图谱…")}</span>
         </div>}
@@ -662,7 +693,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
                 setScope(value); if (showingContext) closeDrawer(); else setSelectedNode(null); resetView();
               }} />
               <SegmentedControl label={tr("图谱维度")} value={dimension} items={dimensions} onChange={setDimension} />
-              <OptionMenu menuClassName="obs-menu" label={tr("节点规模")} value={nodeLimit} options={limitOptions} onChange={(value) => {
+              <OptionMenu menuClassName="obs-menu" label={tr("节点规模")} value={bounded && nodeLimit === "0" ? "1200" : nodeLimit} options={bounded ? limitOptions.slice(0, 3) : limitOptions} onChange={(value) => {
                 setNodeLimit(value); if (showingContext) closeDrawer(); else setSelectedNode(null); resetView();
               }} />
               {hub && <>
@@ -747,9 +778,11 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
               {panel === "nodes" && inspectedNode && !inspectedNode.live_only && <NodeInspector key={inspectedNode.id} node={inspectedNode}
                 onClose={() => setSelectedNode(null)} onMutated={refreshAfterMutation} onContentChange={onContentChange}
                 onOpenSource={onOpenSource} machineName={machineNames.get(inspectedNode.origin_machine_id)} />}
-              {panel === "nodes" && <><label className="session-search"><Search size={16} /><input aria-label={tr("查找图谱节点")} placeholder={tr("查找节点")} value={search} onChange={(event) => setSearch(event.target.value)} /></label>
+              {panel === "nodes" && <>
+                {bounded && <small role="status">{tr("当前只显示部分节点，输入关键词可查找图中未显示的节点。")}</small>}
+                <label className="session-search"><Search size={16} /><input aria-label={tr("查找图谱节点")} placeholder={tr("查找节点")} value={search} onChange={(event) => setSearch(event.target.value)} /></label>
                   <div className="node-list">{visibleNodes.map((node) => <button aria-current={inspectedNode?.id === node.id ? "true" : undefined} key={node.id} onClick={() => chooseNode(node)}><i className={`legend-dot ${node.node_type}`} /><span>{node.node_type === "memory" ? memoryLabel(node.label) : node.label}</span><small>{labels[node.node_type]}</small></button>)}</div>
-                  {wantsFull && !full && loadingFull && <div className="panel-empty">{tr("正在加载全量图谱以查找节点…")}</div>}
+                  {wantsFull && !full && loadingFull && <div className="panel-empty">{tr("正在查找节点…")}</div>}
                   {!visibleNodes.length && (!wantsFull || full || !loadingFull) && <div className="panel-empty">{tr("没有匹配的节点。")}</div>}</>}
                 {panel === "traces" && <div className="trace-view">
                   {!!liveRuns.size && <div className="live-runs" aria-label={tr("实时召回")}>
@@ -779,6 +812,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         </div>
         <ObservatoryDock status={status} statusDetail={statusDetail} live={streamStatus === "live"} active={pendingCount > 0 || Boolean(retainedTrace)}
           onOpenActivity={showActivity} legend={legend} onPin={setLegend} onPreview={setLegendPreview} harnesses={harnesses}
+          activeLegend={activeLegend} visibleCount={lens?.ids.size}
           machines={colorByMachine ? machines.map((machine) => ({ key: "machine:" + machine.machine_id, kind: "machine",
             value: machine.machine_id, label: machine.name, color: machineColors.get(machine.machine_id) })) : []}
           hint={tr(dimension === "3d" ? "拖动节点牵引 · 空白环绕 · 滚轮缩放 · 双击复位" : "拖动节点移动 · 空白平移 · 滚轮缩放 · 双击复位")}

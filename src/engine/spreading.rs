@@ -1,5 +1,5 @@
 use crate::collector::memory_gate::{fact_text, safely_equivalent};
-use crate::config::{now_ts, sha256_hex, workspace_hash, SpreadingConfig};
+use crate::config::{now_ts, SpreadingConfig};
 use crate::embedding::openai_compat::EmbeddingClient;
 use crate::embedding::reranker::RerankerClient;
 use crate::engine::compressor::extract_fallback_keywords;
@@ -9,7 +9,9 @@ use crate::engine::preferences::{continuity_request, profile_topics, PreferenceT
 use crate::engine::semantic;
 use crate::protocol::types::*;
 use crate::storage::sqlite::{SqliteStore, StoredMemoryRow, StoredWikiRow};
-use crate::storage::project_identity::recall_repo_fingerprint;
+use crate::storage::project_identity::ProjectScope;
+#[cfg(test)]
+use crate::config::workspace_hash;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -331,18 +333,13 @@ fn handoff_subject(query: &str) -> Option<&str> {
         })
 }
 
-fn wiki_matches_context(wiki: &StoredWikiRow, workspace: Option<&str>, repo: Option<&str>, history_prefix: Option<&str>) -> bool {
-    // Older historical Wiki pages use a workspace digest in the slug and have no workspace_hash.
-    if wiki.slug.starts_with("history/") {
-        return history_prefix.is_some_and(|prefix| wiki.slug.starts_with(prefix));
-    }
-    wiki.scope != "project" || wiki.workspace_hash.as_deref().is_some_and(|identity| {
-            workspace == Some(identity) || repo == Some(identity)
-        })
+fn wiki_matches_context(wiki: &StoredWikiRow, scope: &ProjectScope) -> bool {
+    scope.wiki(&wiki.slug, &wiki.scope, wiki.workspace_hash.as_deref())
 }
 
-fn memory_matches_context(memory: &StoredMemoryRow, workspace: Option<&str>, repo: Option<&str>, session: Option<&str>) -> bool {
-    let same_workspace = memory.workspace_hash.as_deref().is_some_and(|id| workspace == Some(id) || repo == Some(id));
+fn memory_matches_context(memory: &StoredMemoryRow, scope: &ProjectScope, session: Option<&str>) -> bool {
+    let same_workspace = scope.contains(memory.workspace_hash.as_deref());
+    let workspace = scope.hashes.first();
     match memory.scope.as_str() {
         "global" => !(memory.compact_code.starts_with("[GP") && memory.compact_code.ends_with("R]")),
         "project" => workspace.is_none() || same_workspace,
@@ -415,29 +412,37 @@ pub async fn duplex_recall(
     });
     let recording_lookup = keyword_search.as_ref().is_some_and(|terms| terms.iter().any(|term| term == "录屏"));
     let model_deadline = tokio::time::Instant::from_std(start + DEEP_SEARCH_BUDGET);
-    let req_ws_hash = workspace_hash(req.workspace_path.as_deref());
-    let history_prefix = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty()).map(|path| {
-        let digest = sha256_hex(&path.replace('\\', "/").to_lowercase());
-        format!("history/{}-", &digest[..14])
-    });
-    let handoff_memories = match (req_ws_hash.as_deref(), handoff_subject(&req.query)) {
-        (Some(workspace), Some(subject)) => store
-            .recent_project_handoff(workspace, &req.source_agent, subject)
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    let has_remote_projects = req.workspace_path.is_some() && graph.read().expect("graph lock poisoned")
+    let scope = store.projects.scope(req.workspace_path.as_deref());
+    let mut handoff_memories = Vec::new();
+    if let Some(subject) = handoff_subject(&req.query) {
+        for hash in &scope.hashes {
+            handoff_memories.extend(store.recent_project_handoff(hash, &req.source_agent, subject).unwrap_or_default());
+        }
+    }
+    let paged = store.paged()?;
+    let has_remote_projects = paged || req.workspace_path.is_some() && graph.read().expect("graph lock poisoned")
         .mem_meta.iter().any(|memory| memory.workspace_hash.as_ref().is_some_and(|hash| hash.starts_with("repo:")));
     let has_remote_projects = has_remote_projects || (req.workspace_path.is_some() && graph.read().expect("graph read lock poisoned")
         .wiki_meta.iter().any(|wiki| wiki.workspace_hash.as_ref().is_some_and(|hash| hash.starts_with("repo:"))));
-    let req_repo = if has_remote_projects {
-        let workspace = req.workspace_path.clone().unwrap_or_default();
-        tokio::task::spawn_blocking(move || recall_repo_fingerprint(&workspace).map(|value| format!("repo:{value}")))
-            .await.unwrap_or_default()
+    let scope = if has_remote_projects && !scope.paths.is_empty() {
+        tokio::task::spawn_blocking(move || scope.with_remotes()).await?
     } else {
-        None
+        scope
     };
+    let req_ws_hash = scope.hashes.first().map(String::as_str);
 
+    let working_set = if paged {
+        let db = store.clone();
+        let request = req.clone();
+        let model = embedder.index().clone();
+        let project = scope.clone();
+        let handoff = handoff_memories.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            db.recall_page(&request, &model, &project, &handoff)
+                .map(|s| Arc::new(RwLock::new(NeuronGraph::from_snapshot(s))))
+        }).await??)
+    } else { None };
+    let graph = working_set.as_ref().unwrap_or(graph);
     let mut keywords = req.keywords.clone();
     if keywords.is_empty() {
         keywords = extract_fallback_keywords(&req.query, 6);
@@ -445,11 +450,11 @@ pub async fn duplex_recall(
 
     let mut lexical_matches = Vec::new();
     let mut local_confident = !handoff_memories.is_empty();
-    if chinese_query || is_keyword {
+    if chinese_query || is_keyword || paged || req.local_only {
         let g = graph.read().expect("graph read lock poisoned");
         let now = now_ts();
         let same_project = |workspace: Option<&str>| {
-            workspace.is_some() && (workspace == req_ws_hash.as_deref() || workspace == req_repo.as_deref())
+            scope.contains(workspace)
         };
         let matches = |terms: Option<&[String]>, fields: &[&str]| {
             terms.is_none_or(|terms| terms.iter().all(|term| matches_keyword(fields, term)))
@@ -458,7 +463,7 @@ pub async fn duplex_recall(
         let candidates = g.lexical.search(&req.query, keyword_search.as_deref(), |node, terms| match node {
             NodeRef::Memory(idx) => {
                 let memory = &g.mem_meta[idx as usize];
-                let valid = memory_matches_context(memory, req_ws_hash.as_deref(), req_repo.as_deref(), req.session_id.as_deref())
+                let valid = memory_matches_context(memory, &scope, req.session_id.as_deref())
                     && matches!(memory.status.as_str(), "active" | "consolidated")
                     && memory.valid_from <= now
                     && memory.valid_to.is_none_or(|end| end > now);
@@ -473,7 +478,7 @@ pub async fn duplex_recall(
             }
             NodeRef::Wiki(idx) => {
                 let wiki = &g.wiki_meta[idx as usize];
-                (wiki_matches_context(wiki, req_ws_hash.as_deref(), req_repo.as_deref(), history_prefix.as_deref())
+                (wiki_matches_context(wiki, &scope)
                     && matches(terms, &[&wiki.title, &wiki.compact_summary])).then(|| same_project(wiki.workspace_hash.as_deref()))
             }
             NodeRef::Cue(_) => None,
@@ -506,12 +511,14 @@ pub async fn duplex_recall(
         }).collect();
     }
     let raw_identifier = match keyword_search.as_deref() {
-        Some([term]) if lexical_matches.is_empty() && is_file_identifier(term) => Some(term),
+        Some([term]) if !paged && lexical_matches.is_empty() && is_file_identifier(term) => Some(term),
         _ => None,
     };
     if let Some(identifier) = raw_identifier {
-        lexical_matches.extend(store.exact_raw_identifier(identifier, req_ws_hash.as_deref(),
-            req_repo.as_deref(), req.session_id.as_deref())?.into_iter().map(|id| ("memory", id, 0.80)));
+        for hash in scope.hashes.iter().map(|s| Some(s.as_str())).chain(scope.hashes.is_empty().then_some(None)) {
+            lexical_matches.extend(store.exact_raw_identifier(identifier, hash, None, req.session_id.as_deref())?
+                .into_iter().map(|id| ("memory", id, 0.80)));
+        }
     }
 
     // Exact identifiers and confident local matches stay on the local path.
@@ -524,10 +531,10 @@ pub async fn duplex_recall(
     } else {
         None
     };
-    let mut degraded_mode = deep && embedder.is_configured() && query_vec.is_none();
+    let mut degraded_mode = deep && embedder.is_configured() && (query_vec.is_none() || paged);
 
     // 2. Keep the FTS5 fallback for non-Chinese requests.
-    let fts_hits = if !is_keyword && !chinese_query && query_vec.is_none() {
+    let fts_hits = if !paged && !is_keyword && !chinese_query && query_vec.is_none() && lexical_matches.is_empty() {
         store.fts5_search(&req.query, 10).unwrap_or_default()
     } else {
         Vec::new()
@@ -538,13 +545,11 @@ pub async fn duplex_recall(
         let g = graph.read().expect("graph read lock poisoned");
         let visible = |node| match node {
             NodeRef::Memory(idx) => memory_matches_context(
-                &g.mem_meta[idx as usize], req_ws_hash.as_deref(), req_repo.as_deref(), req.session_id.as_deref(),
+                &g.mem_meta[idx as usize], &scope, req.session_id.as_deref(),
             ),
             NodeRef::Wiki(idx) => wiki_matches_context(
                 &g.wiki_meta[idx as usize],
-                req_ws_hash.as_deref(),
-                req_repo.as_deref(),
-                history_prefix.as_deref(),
+                &scope,
             ),
             _ => true,
         };
@@ -572,6 +577,21 @@ pub async fn duplex_recall(
             }
         }
 
+        // A curated cue can legitimately name a fact without occurring in its wording.
+        // Keep literal matches first, and never relax a multi-term intersection.
+        if paged && lexical_matches.is_empty() {
+            if let Some([term]) = keyword_search.as_deref() {
+                if let Some(&id) = g.norm_term_to_idx.get(term) {
+                    for edge in g.neighbors(NodeRef::Cue(id)).iter().take(48) {
+                        if !matches!(edge.target, NodeRef::Cue(_)) && visible(edge.target) {
+                            eligible.entry(edge.target).or_insert(0.80);
+                            energy.entry(edge.target).or_insert(0.80);
+                            trace.entry(edge.target).or_default().push("exact_cue".into());
+                        }
+                    }
+                }
+            }
+        }
         for cue_idx in g.match_exact_cues(&keywords) {
             let nref = NodeRef::Cue(cue_idx);
             energy.insert(nref, 1.0);
@@ -709,13 +729,13 @@ pub async fn duplex_recall(
                         continue;
                     }
                     let status_factor = if meta.status == "consolidated" { 0.60 } else { 1.0 };
-                    let bias = if meta.scope == "project" && req_repo.is_some() && req_repo == meta.workspace_hash {
+                    let bias = if meta.scope == "project" && scope.contains(meta.workspace_hash.as_deref()) {
                         1.25
                     } else { compute_scope_bias(
                         &meta.scope,
                         meta.workspace_hash.as_deref(),
                         meta.source_session_id.as_deref(),
-                        req_ws_hash.as_deref(),
+                        req_ws_hash,
                         req.session_id.as_deref(),
                     ) };
                     let graph_score = spread_score * bias * status_factor + cfg.actr_beta * meta.base_activation;
@@ -734,13 +754,13 @@ pub async fn duplex_recall(
                         continue;
                     }
                     let meta = &g.wiki_meta[idx as usize];
-                    let bias = if meta.scope == "project" && req_repo.is_some() && req_repo == meta.workspace_hash {
+                    let bias = if meta.scope == "project" && scope.contains(meta.workspace_hash.as_deref()) {
                         1.25
                     } else { compute_scope_bias(
                         &meta.scope,
                         meta.workspace_hash.as_deref(),
                         None,
-                        req_ws_hash.as_deref(),
+                        req_ws_hash,
                         None,
                     ) };
                     let graph_score = spread_score * bias + cfg.actr_beta * meta.base_activation;
