@@ -265,18 +265,18 @@ mod tests {
     ) -> serde_json::Value {
         let raw = format!("{line}{EXTRACTED_EVIDENCE_MARKER}{passage}");
         let m = store
-            .insert_memory_with_cues(
-                "PC5D",
-                line,
-                &raw,
-                "project",
-                Some(root),
-                agent,
-                Some(sid),
-                "explicit",
-                0.7,
-                &[],
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "PC5D",
+                compact_line: line,
+                raw_content: &raw,
+                scope: "project",
+                workspace_path: Some(root),
+                source_agent: agent,
+                source_session_id: Some(sid),
+                ingest_mode: "explicit",
+                importance: 0.7,
+                keywords: &[],
+            })
             .unwrap();
         json!({"memory_id":m.memory_id,"text":line})
     }
@@ -311,8 +311,17 @@ mod tests {
         );
         let seeds = [b.clone(), a.clone(), c.clone()];
         let search = |hops| {
-            db.project_hops(&scope, &seeds, "扣款重试", hops, 3, |_| false)
-                .unwrap()
+            db.project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "扣款重试",
+                    hops,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &seeds,
+            )
+            .unwrap()
         };
         assert!(search(1).related.is_empty());
         let r = search(8);
@@ -330,7 +339,16 @@ mod tests {
         assert!(r.checks <= 96);
         assert!(!r.related.iter().any(|v| v.to_string().contains(COMMON)));
         let circular = db
-            .project_hops(&scope, &seeds, "账单查询入口", 8, 3, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "账单查询入口",
+                    hops: 8,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &seeds,
+            )
             .unwrap();
         assert_eq!(circular.depth, 1);
         db.conn
@@ -353,7 +371,16 @@ mod tests {
         let c = add(&db, "app", "codex", "s", "更新文档", COMMON);
         let pair = [a.clone(), b.clone()];
         let r = db
-            .project_hops(&scope, &pair, "晚间通知", 3, 3, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "晚间通知",
+                    hops: 3,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &pair,
+            )
             .unwrap();
         assert_eq!(r.related.len(), 2);
         assert!(r
@@ -442,7 +469,16 @@ mod tests {
             ("要补打发票，怎么找邮寄账单？", &b, &a),
         ] {
             let r = db
-                .project_hops(&scope, &seeds, question, 2, 2, |_| false)
+                .project_hops(
+                    crate::storage::sqlite::project_context::project_hops::Traversal {
+                        scope: &scope,
+                        query: question,
+                        hops: 2,
+                        limit: 2,
+                        open_question: |_| false,
+                    },
+                    &seeds,
+                )
                 .unwrap();
             let result = r
                 .related

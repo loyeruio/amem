@@ -650,18 +650,18 @@ mod tests {
         let add = |label: &str, workspace: &str| {
             let line = format!("保留筛选条件 {label}");
             store
-                .insert_memory_with_cues(
-                    "[PCDF]",
-                    &line,
-                    &line,
-                    "project",
-                    Some(workspace),
-                    "agent",
-                    None,
-                    "explicit",
-                    0.6,
-                    &["工单导出".into()],
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "[PCDF]",
+                    compact_line: &line,
+                    raw_content: &line,
+                    scope: "project",
+                    workspace_path: Some(workspace),
+                    source_agent: "agent",
+                    source_session_id: None,
+                    ingest_mode: "explicit",
+                    importance: 0.6,
+                    keywords: &["工单导出".into()],
+                })
                 .unwrap()
                 .memory_id
         };

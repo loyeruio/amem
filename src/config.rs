@@ -85,7 +85,7 @@ pub fn resolve_credentials(api_key: Option<&ApiKey>, api_key_env: &str) -> Crede
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     #[serde(default)]
@@ -104,21 +104,6 @@ pub struct AppConfig {
     pub wiki: WikiConfig,
     #[serde(default)]
     pub spreading: SpreadingConfig,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            daemon: DaemonConfig::default(),
-            collector: CollectorConfig::default(),
-            embedding: EmbeddingConfig::default(),
-            reranker: RerankerConfig::default(),
-            llm: LlmConfig::default(),
-            storage: StorageConfig::default(),
-            wiki: WikiConfig::default(),
-            spreading: SpreadingConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

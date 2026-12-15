@@ -217,19 +217,7 @@ impl SqliteStore {
                 confirmed = Some(final_scan.fingerprint);
             }
         }
-        let (_, changed, _) = Self::upsert_wiki_index(
-            &tx,
-            &page.slug,
-            &page.rel_path,
-            &page.title,
-            &page.compact_summary,
-            &page.scope,
-            Some(&key),
-            &page.headings,
-            &page.content_sha256,
-            &page.tags,
-            &page.wikilinks,
-        )?;
+        let (_, changed) = Self::upsert_wiki_index(&tx, page, Some(&key))?;
         if changed {
             tx.execute("INSERT INTO local_wiki_edits(wiki_id,workspace_hash,before_markdown,after_revision,review_hash,created_at)
             VALUES(?1,?2,?3,?4,?5,?6)",params![row.id,key,previous,page.content_sha256,confirmed,now_ts()])?;
@@ -241,8 +229,7 @@ impl SqliteStore {
                 None,
                 (&old, &row.compact_summary),
                 (&page.content_sha256, &page.compact_summary),
-                None,
-                None,
+                Default::default(),
             )?;
         }
         tx.commit()?;

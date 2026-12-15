@@ -94,6 +94,12 @@ pub(crate) fn memory_hash(line: &str, note: Option<&str>) -> String {
     ))
 }
 
+#[derive(Default)]
+pub(crate) struct ChangeNotes<'a> {
+    pub reason: Option<&'a str>,
+    pub verification: Option<&'a str>,
+}
+
 impl SqliteStore {
     pub(crate) fn record_change(
         &self,
@@ -102,9 +108,12 @@ impl SqliteStore {
         boundary: Option<(&str, Option<&str>)>,
         before: (&str, &str),
         after: (&str, &str),
-        reason: Option<&str>,
-        verification: Option<&str>,
+        notes: ChangeNotes<'_>,
     ) -> Result<()> {
+        let ChangeNotes {
+            reason,
+            verification,
+        } = notes;
         let Some(root) = &self.evidence_dir else {
             return Ok(());
         };
@@ -672,7 +681,20 @@ mod tests {
         for i in 0..=KEEP + 1 {
             let v = i.to_string();
             id = store
-                .upsert_wiki_page("a", "a.md", "A", &v, "global", None, &[], &v, &[], &[])
+                .upsert_wiki_page(
+                    &crate::wiki::parser::ParsedWikiPage {
+                        slug: "a".to_owned(),
+                        rel_path: "a.md".to_owned(),
+                        title: "A".to_owned(),
+                        compact_summary: v.to_owned(),
+                        scope: "global".to_owned(),
+                        headings: Vec::new(),
+                        content_sha256: v.to_owned(),
+                        tags: [].to_vec(),
+                        wikilinks: Vec::new(),
+                    },
+                    None,
+                )
                 .unwrap()
                 .0;
         }

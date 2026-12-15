@@ -182,7 +182,7 @@ fn collect_initial_history_files(watch_entries: &[(String, PathBuf)]) -> Vec<Pat
                 .filter(|(_, path)| source_candidate(adapter, root, path)),
         );
     }
-    found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    found.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -213,8 +213,7 @@ fn legacy_windows(path: &std::path::Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-async fn process_ready(
-    queue: Queue,
+struct ExtractionWorker {
     cfg: AppConfig,
     store: SqliteStore,
     graph: Arc<RwLock<NeuronGraph>>,
@@ -222,7 +221,18 @@ async fn process_ready(
     events: TelemetryHub,
     offline_fallback: bool,
     prompts: PromptSource,
-) {
+}
+
+async fn process_ready(queue: Queue, worker: ExtractionWorker) {
+    let ExtractionWorker {
+        cfg,
+        store,
+        graph,
+        allowed,
+        events,
+        offline_fallback,
+        prompts,
+    } = worker;
     let llm = match LlmClient::for_extraction(&cfg) {
         Ok(client) => client.with_prompts(prompts),
         Err(error) => {
@@ -371,13 +381,15 @@ pub fn spawn_passive_collector(
     let idle = Duration::from_secs(cfg.collector.idle_flush_secs.clamp(1, 86400));
     tokio::spawn(process_ready(
         queue.clone(),
-        cfg,
-        store.clone(),
-        graph,
-        allowed.clone(),
-        telemetry.clone(),
-        offline_fallback,
-        prompts,
+        ExtractionWorker {
+            cfg,
+            store: store.clone(),
+            graph,
+            allowed: allowed.clone(),
+            events: telemetry.clone(),
+            offline_fallback,
+            prompts,
+        },
     ));
     tokio::spawn(async move {
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -758,17 +770,19 @@ pub fn spawn_passive_collector(
                         delta.workspace_path.as_deref()
                     };
                     if let Err(error) = store.observe_session_with_times(
-                        &delta.session_id,
-                        &delta.agent_product,
-                        workspace,
-                        mission.as_deref(),
-                        digest.as_deref(),
-                        if codex || dsh {
-                            delta.status
-                        } else if native_index && baseline {
-                            Some("idle")
-                        } else {
-                            Some("active")
+                        crate::storage::sqlite::SessionObservation {
+                            session_id: &delta.session_id,
+                            agent_product: &delta.agent_product,
+                            workspace_path: workspace,
+                            mission: mission.as_deref(),
+                            rolling_digest: digest.as_deref(),
+                            status: if codex || dsh {
+                                delta.status
+                            } else if native_index && baseline {
+                                Some("idle")
+                            } else {
+                                Some("active")
+                            },
                         },
                         delta.times,
                         (snapshot
@@ -906,12 +920,14 @@ pub fn spawn_passive_collector(
                     }
                 }
                 match store.update_cursor(
-                    &path_str,
-                    adapter,
-                    observed.then_some(delta.session_id.as_str()),
-                    cursor,
-                    delta.new_offset,
-                    delta.reset,
+                    crate::storage::sqlite::CursorUpdate {
+                        source_path: &path_str,
+                        adapter_name: adapter,
+                        session_id: observed.then_some(delta.session_id.as_str()),
+                        previous_offset: cursor,
+                        byte_offset: delta.new_offset,
+                        reset: delta.reset,
+                    },
                     &delta.health,
                 ) {
                     Ok(Some((report, active))) => {

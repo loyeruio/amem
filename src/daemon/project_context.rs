@@ -502,8 +502,10 @@ fn records(
             .then_with(|| y.updated.cmp(&x.updated))
             .then_with(|| x.id.cmp(&y.id))
     });
-    let mut out = Records::default();
-    out.capped = hits.len() > limit * 3;
+    let mut out = Records {
+        capped: hits.len() > limit * 3,
+        ..Default::default()
+    };
     for (_, note) in hits.into_iter().take(limit * 3) {
         // Reuse the evidence reader: older auto-extracted notes with a
         // session-local marker are private even if stored as project notes.
@@ -852,24 +854,19 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
             || notes.cautions.iter().any(|r| {
                 r["kind"] != "open" || r["state"] != "current" || r["review_reason"].is_string()
             });
+        let traversal = crate::storage::sqlite::project_context::project_hops::Traversal {
+            scope: &scope,
+            query: &input.query,
+            hops,
+            limit,
+            open_question,
+        };
         let mut expansion = if blocked {
-            state.store.project_hops(
-                &scope,
-                &notes.current,
-                &input.query,
-                hops,
-                limit,
-                open_question,
-            )
+            state.store.project_hops(traversal, &notes.current)
         } else {
-            state.store.anchored_hops(
-                &scope,
-                &notes.current,
-                &input.query,
-                hops,
-                limit,
-                open_question,
-                |trial| {
+            state
+                .store
+                .anchored_hops(traversal, &notes.current, |trial| {
                     // Auto can replace the primary result only if one path explains
                     // all direct hits independently and remains on topic.
                     !auto
@@ -879,8 +876,7 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
                             })
                         }) && project_focus::focus(trial, &notes.current, false, &input.query)
                             == 0)
-                },
-            )
+                })
         }
         .map_err(|_| FAILED)?;
         let boundary = project_focus::focus(&mut expansion, &notes.current, auto, &input.query);

@@ -42,6 +42,23 @@ pub(crate) use memory_quality::{MemoryInput, SemanticAction, SemanticCandidate};
 pub(crate) use turn_annotation::{TurnAnnotation, TURN_ANNOTATION_PREFIX};
 pub(crate) use wiki_browse::{WikiConversation, WikiListing};
 
+pub(crate) struct SessionObservation<'a> {
+    pub session_id: &'a str,
+    pub agent_product: &'a str,
+    pub workspace_path: Option<&'a str>,
+    pub mission: Option<&'a str>,
+    pub rolling_digest: Option<&'a str>,
+    pub status: Option<&'a str>,
+}
+pub(crate) struct CursorUpdate<'a> {
+    pub source_path: &'a str,
+    pub adapter_name: &'a str,
+    pub session_id: Option<&'a str>,
+    pub previous_offset: u64,
+    pub byte_offset: u64,
+    pub reset: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredMemoryRow {
     pub id: String,
@@ -363,12 +380,14 @@ impl SqliteStore {
         status: Option<&str>,
     ) -> Result<()> {
         self.observe_session_with_times(
-            session_id,
-            agent_product,
-            workspace_path,
-            mission,
-            rolling_digest,
-            status,
+            crate::storage::sqlite::SessionObservation {
+                session_id,
+                agent_product,
+                workspace_path,
+                mission,
+                rolling_digest,
+                status,
+            },
             None,
             false,
         )
@@ -376,15 +395,18 @@ impl SqliteStore {
 
     pub(crate) fn observe_session_with_times(
         &self,
-        session_id: &str,
-        agent_product: &str,
-        workspace_path: Option<&str>,
-        mission: Option<&str>,
-        rolling_digest: Option<&str>,
-        status: Option<&str>,
+        observation: SessionObservation<'_>,
         times: Option<(i64, i64)>,
         replace_observed_times: bool,
     ) -> Result<()> {
+        let SessionObservation {
+            session_id,
+            agent_product,
+            workspace_path,
+            mission,
+            rolling_digest,
+            status,
+        } = observation;
         let now = now_ts();
         let (started, last_active) = times.unwrap_or((now, now));
         let ws_hash = workspace_hash(workspace_path);
@@ -552,39 +574,26 @@ impl SqliteStore {
         background: bool,
     ) -> Result<super::chain::ChainOverview> {
         self.filtered_catalog(
-            agent,
-            term,
-            offset,
-            names_only,
-            native_titles,
-            background,
+            crate::storage::chain::CatalogQuery {
+                agent,
+                term,
+                offset,
+                names_only,
+                native_titles,
+                background,
+            },
             &Default::default(),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn filtered_catalog(
         &self,
-        agent: Option<&str>,
-        term: &str,
-        offset: usize,
-        names_only: bool,
-        native_titles: &[String],
-        background: bool,
+        query: super::chain::CatalogQuery<'_>,
         filter: &super::chain::SessionFilter,
     ) -> Result<super::chain::ChainOverview> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let scope = filter.resolve(&conn, &self.projects)?;
-        super::chain::search_overview(
-            &conn,
-            agent,
-            term,
-            offset,
-            names_only,
-            native_titles,
-            background,
-            scope.as_deref(),
-        )
+        super::chain::search_overview(&conn, query, scope.as_deref())
     }
 
     pub(crate) fn cached_extraction(&self, key: &str) -> Result<Option<String>> {
@@ -908,16 +917,19 @@ impl SqliteStore {
             .flatten())
     }
 
-    pub fn update_cursor(
+    pub(crate) fn update_cursor(
         &self,
-        source_path: &str,
-        adapter_name: &str,
-        session_id: Option<&str>,
-        previous_offset: u64,
-        byte_offset: u64,
-        reset: bool,
+        update: CursorUpdate<'_>,
         health: &ParseActivity,
     ) -> Result<Option<(CollectorDrift, bool)>> {
+        let CursorUpdate {
+            source_path,
+            adapter_name,
+            session_id,
+            previous_offset,
+            byte_offset,
+            reset,
+        } = update;
         let now = now_ts();
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let transaction =
@@ -987,39 +999,14 @@ impl SqliteStore {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_memory_with_cues(
+    pub(crate) fn insert_memory_with_cues(
         &self,
-        compact_code: &str,
-        compact_line: &str,
-        raw_content: &str,
-        scope: &str,
-        workspace_path: Option<&str>,
-        source_agent: &str,
-        source_session_id: Option<&str>,
-        ingest_mode: &str,
-        importance: f32,
-        keywords: &[String],
+        input: &MemoryInput<'_>,
     ) -> Result<InsertMemoryOutcome> {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let transaction =
             conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let result = Self::insert_memory(
-            &transaction,
-            &MemoryInput {
-                compact_code,
-                compact_line,
-                raw_content,
-                scope,
-                workspace_path,
-                source_agent,
-                source_session_id,
-                ingest_mode,
-                importance,
-                keywords,
-            },
-            None,
-        )?;
+        let result = Self::insert_memory(&transaction, input, None)?;
         transaction.commit()?;
         Ok(result)
     }
@@ -1593,10 +1580,8 @@ impl SqliteStore {
             Ok((r.get(0)?, r.get(1)?))
         })?;
         let mut out = Vec::new();
-        for row in rows {
-            if let Ok(pair) = row {
-                out.push(pair);
-            }
+        for pair in rows.flatten() {
+            out.push(pair);
         }
         Ok(out)
     }
@@ -1701,8 +1686,7 @@ impl SqliteStore {
                 Some((&old_scope, workspace.as_deref())),
                 (&evidence::memory_hash(&old_line, before), &old_line),
                 (&evidence::memory_hash(&new_line, text), &new_line),
-                None,
-                None,
+                Default::default(),
             )?;
         }
         conn.commit()?;
@@ -1847,20 +1831,17 @@ impl SqliteStore {
         Ok(pruned)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn upsert_wiki_page(
         &self,
-        slug: &str,
-        rel_path: &str,
-        title: &str,
-        compact_summary: &str,
-        scope: &str,
+        page: &crate::wiki::parser::ParsedWikiPage,
         workspace_hash: Option<&str>,
-        headings: &[String],
-        content_sha256: &str,
-        tags: &[String],
-        wikilinks: &[String],
-    ) -> Result<(String, bool, Vec<(String, String)>)> {
+    ) -> Result<(String, bool)> {
+        let crate::wiki::parser::ParsedWikiPage {
+            slug,
+            content_sha256,
+            compact_summary,
+            ..
+        } = page;
         let mut db = self.conn.lock().expect("sqlite lock poisoned");
         let tx = db.transaction()?;
         let previous = if self.evidence_dir.is_some() {
@@ -1879,19 +1860,7 @@ impl SqliteStore {
         } else {
             None
         };
-        let result = Self::upsert_wiki_index(
-            &tx,
-            slug,
-            rel_path,
-            title,
-            compact_summary,
-            scope,
-            workspace_hash,
-            headings,
-            content_sha256,
-            tags,
-            wikilinks,
-        )?;
+        let result = Self::upsert_wiki_index(&tx, page, workspace_hash)?;
         if let Some((id, hash, summary)) = previous.filter(|_| result.1) {
             self.record_change(
                 "wiki",
@@ -1899,28 +1868,29 @@ impl SqliteStore {
                 None,
                 (&hash, &summary),
                 (content_sha256, compact_summary),
-                None,
-                None,
+                Default::default(),
             )?;
         }
         tx.commit()?;
         Ok(result)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn upsert_wiki_index(
         conn: &Connection,
-        slug: &str,
-        rel_path: &str,
-        title: &str,
-        compact_summary: &str,
-        scope: &str,
+        page: &crate::wiki::parser::ParsedWikiPage,
         workspace_hash: Option<&str>,
-        headings: &[String],
-        content_sha256: &str,
-        tags: &[String],
-        wikilinks: &[String],
-    ) -> Result<(String, bool, Vec<(String, String)>)> {
+    ) -> Result<(String, bool)> {
+        let crate::wiki::parser::ParsedWikiPage {
+            slug,
+            rel_path,
+            title,
+            compact_summary,
+            scope,
+            headings,
+            content_sha256,
+            tags,
+            wikilinks,
+        } = page;
         let now = now_ts();
         let existing: Option<(String, String, String)> = conn
             .query_row(
@@ -1932,7 +1902,7 @@ impl SqliteStore {
 
         if let Some((eid, old_hash, old_path)) = &existing {
             if old_hash == content_sha256 || old_path.starts_with(".amem-trash/") {
-                return Ok((eid.clone(), false, Vec::new()));
+                return Ok((eid.clone(), false));
             }
             conn.execute(
                 "UPDATE cues SET degree=MAX(0,degree-1) WHERE id IN (SELECT src_id FROM synapses
@@ -1982,22 +1952,21 @@ impl SqliteStore {
             params![wiki_id, crate::engine::lexical::index_body(&format!("{} {}", title, compact_summary), workspace_hash)],
         )?;
 
-        let mut pending_cues = Vec::new();
         for tag in tags {
             let term = tag.trim();
             if term.is_empty() {
                 continue;
             }
             let norm = term.to_lowercase();
-            let existing_cue: Option<(String, String)> = conn
+            let existing_cue: Option<String> = conn
                 .query_row(
-                    "SELECT id, embed_status FROM cues WHERE norm_term = ?1",
+                    "SELECT id FROM cues WHERE norm_term = ?1",
                     params![norm],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )
                 .optional()?;
-            let (cue_id, is_pending) = match existing_cue {
-                Some((id, st)) => (id, st != "ready"),
+            let cue_id = match existing_cue {
+                Some(id) => id,
                 None => {
                     let cid = Ulid::new().to_string();
                     conn.execute(
@@ -2005,7 +1974,7 @@ impl SqliteStore {
                          VALUES (?1, ?2, ?3, 'tag', 0, 'pending', ?4)",
                         params![cid, term, norm, now],
                     )?;
-                    (cid, true)
+                    cid
                 }
             };
             conn.execute(
@@ -2018,9 +1987,6 @@ impl SqliteStore {
                 "UPDATE cues SET degree = degree + 1 WHERE id = ?1",
                 params![cue_id],
             )?;
-            if is_pending {
-                pending_cues.push((cue_id, term.to_string()));
-            }
         }
 
         // Link [[wikilinks]] to existing wiki pages
@@ -2049,7 +2015,7 @@ impl SqliteStore {
             }
         }
 
-        Ok((wiki_id, true, pending_cues))
+        Ok((wiki_id, true))
     }
 
     pub(crate) fn register_session_wiki(
@@ -2075,19 +2041,7 @@ impl SqliteStore {
             }
         }
         let owner = crate::wiki::parser::project_wiki_workspace(&page.slug);
-        let (id, _, _) = Self::upsert_wiki_index(
-            &tx,
-            &page.slug,
-            &page.rel_path,
-            &page.title,
-            &page.compact_summary,
-            &page.scope,
-            owner.as_deref(),
-            &page.headings,
-            &page.content_sha256,
-            &page.tags,
-            &page.wikilinks,
-        )?;
+        let (id, _) = Self::upsert_wiki_index(&tx, page, owner.as_deref())?;
         Self::link_wiki_sources(&tx, session_id, &id, sources.iter().copied())?;
         tx.commit()?;
         Ok(Some(id))
@@ -2488,18 +2442,18 @@ mod tests {
         }
         .index();
         let inserted = store
-            .insert_memory_with_cues(
-                "test",
-                "alpha beta memory",
-                "alpha beta memory",
-                "global",
-                None,
-                "test-agent",
-                None,
-                "explicit",
-                1.0,
-                &["alpha".to_string(), "beta".to_string()],
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "test",
+                compact_line: "alpha beta memory",
+                raw_content: "alpha beta memory",
+                scope: "global",
+                workspace_path: None,
+                source_agent: "test-agent",
+                source_session_id: None,
+                ingest_mode: "explicit",
+                importance: 1.0,
+                keywords: &["alpha".to_string(), "beta".to_string()],
+            })
             .unwrap();
         assert_eq!(inserted.pending_cues.len(), 2);
         let alpha = inserted.pending_cues[0].0.clone();
@@ -2572,6 +2526,72 @@ mod tests {
         let small = store.load_graph_snapshot(&smaller).unwrap();
         assert!(synonym_edges(&small).is_empty());
         assert!(store.take_pending_cues(10, &current).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replayed_sessions_keep_newer_content_unless_a_snapshot_replaces_the_clock() {
+        let db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let write = |mission: &str, times, replace| {
+            db.observe_session_with_times(
+                super::SessionObservation {
+                    session_id: "snapshot",
+                    agent_product: "codex",
+                    workspace_path: None,
+                    mission: Some(mission),
+                    rolling_digest: None,
+                    status: None,
+                },
+                Some(times),
+                replace,
+            )
+            .unwrap();
+        };
+        let read = || {
+            db.conn.lock().unwrap().query_row(
+            "SELECT mission,started_at,last_active_at FROM sessions WHERE session_id='snapshot'",
+            [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))
+        ).unwrap()
+        };
+        write("new", (10, 40), false);
+        write("stale", (5, 20), false);
+        assert_eq!(read(), ("new".into(), 10, 40));
+        write("later", (30, 50), false);
+        assert_eq!(read(), ("later".into(), 10, 50));
+        write("authoritative", (15, 25), true);
+        assert_eq!(read(), ("authoritative".into(), 15, 25));
+    }
+
+    #[test]
+    fn unchanged_wiki_index_keeps_one_pending_tag_and_one_link() {
+        let db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let page = crate::wiki::parser::ParsedWikiPage {
+            slug: "intro".into(),
+            rel_path: "intro.md".into(),
+            title: "Introduction".into(),
+            compact_summary: "Quick start".into(),
+            scope: "global".into(),
+            headings: vec![],
+            tags: vec!["installation".into()],
+            wikilinks: vec![],
+            content_sha256: "rev-a".into(),
+        };
+        let (id, changed) = db.upsert_wiki_page(&page, None).unwrap();
+        assert!(changed);
+        assert_eq!(
+            db.upsert_wiki_page(&page, None).unwrap(),
+            (id.clone(), false)
+        );
+        assert_eq!(
+            db.take_pending_cues(10, &EmbeddingConfig::default().index())
+                .unwrap()
+                .len(),
+            1
+        );
+        let links:i64=db.conn.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM synapses WHERE dst_type='wiki' AND dst_id=?1 AND edge_type='contains'",
+            [id],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(links, 1);
     }
 
     #[test]
@@ -2674,32 +2694,32 @@ mod tests {
     fn memory_validity_window_closes_when_compacted() {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         let old = store
-            .insert_memory_with_cues(
-                "test",
-                "old memory",
-                "old memory",
-                "global",
-                None,
-                "test-agent",
-                None,
-                "explicit",
-                1.0,
-                &["validity".to_string()],
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "test",
+                compact_line: "old memory",
+                raw_content: "old memory",
+                scope: "global",
+                workspace_path: None,
+                source_agent: "test-agent",
+                source_session_id: None,
+                ingest_mode: "explicit",
+                importance: 1.0,
+                keywords: &["validity".to_string()],
+            })
             .unwrap();
         let parent = store
-            .insert_memory_with_cues(
-                "test",
-                "merged memory",
-                "merged memory",
-                "global",
-                None,
-                "test-agent",
-                None,
-                "explicit",
-                1.0,
-                &["validity".to_string()],
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "test",
+                compact_line: "merged memory",
+                raw_content: "merged memory",
+                scope: "global",
+                workspace_path: None,
+                source_agent: "test-agent",
+                source_session_id: None,
+                ingest_mode: "explicit",
+                importance: 1.0,
+                keywords: &["validity".to_string()],
+            })
             .unwrap();
         let index = EmbeddingConfig::default().index();
         let before = store.load_graph_snapshot(&index).unwrap();
@@ -2712,7 +2732,7 @@ mod tests {
         assert_eq!(old_before.valid_to, None);
 
         store
-            .mark_memories_compacted(&[old.memory_id.clone()], &parent.memory_id)
+            .mark_memories_compacted(std::slice::from_ref(&old.memory_id), &parent.memory_id)
             .unwrap();
         let after = store.load_graph_snapshot(&index).unwrap();
         let old_after = after

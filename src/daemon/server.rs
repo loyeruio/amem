@@ -16,7 +16,7 @@ use crate::engine::consolidator::{
 };
 use crate::engine::graph::NeuronGraph;
 use crate::engine::preferences::PreferenceTopic;
-use crate::engine::spreading::duplex_recall;
+use crate::engine::spreading::{duplex_recall, RecallResources};
 use crate::hub::edge::{self, EdgeLink};
 use crate::protocol::types::*;
 use crate::quality::{omit_context, redact};
@@ -160,15 +160,17 @@ pub(crate) async fn run_local(
         loop {
             tick.tick().await;
             ticks += 1;
-            let do_distill = ticks % 4 == 0;
+            let do_distill = ticks.is_multiple_of(4);
             if let Ok(result) = run_consolidation(
                 &bg_state.cfg,
                 &bg_state.store,
                 &bg_state.graph,
                 &bg_state.embedder,
                 &bg_state.llm,
-                true,
-                do_distill,
+                ConsolidateRequest {
+                    compact: true,
+                    distill: do_distill,
+                },
             )
             .await
             {
@@ -454,11 +456,13 @@ pub(crate) async fn observed_recall(
         ));
     }
     let mut outcome = duplex_recall(
-        &state.store,
-        &state.graph,
-        &state.embedder,
-        &state.reranker,
-        &state.cfg.spreading,
+        RecallResources {
+            store: &state.store,
+            graph: &state.graph,
+            embedder: &state.embedder,
+            reranker: &state.reranker,
+            cfg: &state.cfg.spreading,
+        },
         req,
         trace_id.clone(),
         |stage| observer.report(stage),
@@ -1197,18 +1201,18 @@ pub(crate) fn remember_with_policy(
         };
         state
             .store
-            .insert_memory_with_cues(
-                &code,
-                &line,
-                &raw,
-                &req.scope,
-                req.workspace_path.as_deref(),
-                &req.source_agent,
-                req.source_session_id.as_deref(),
-                &req.ingest_mode,
-                req.importance,
-                &kws,
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: &code,
+                compact_line: &line,
+                raw_content: &raw,
+                scope: &req.scope,
+                workspace_path: req.workspace_path.as_deref(),
+                source_agent: &req.source_agent,
+                source_session_id: req.source_session_id.as_deref(),
+                ingest_mode: &req.ingest_mode,
+                importance: req.importance,
+                keywords: &kws,
+            })
             .map_err(internal_err)?
     };
 
@@ -1557,8 +1561,7 @@ pub(crate) async fn execute_consolidation(
         &state.graph,
         &state.embedder,
         &state.llm,
-        req.compact,
-        req.distill,
+        req,
         progress,
     )
     .await?;

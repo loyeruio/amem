@@ -73,12 +73,14 @@ pub(crate) fn search_overview(
     state
         .store
         .filtered_catalog(
-            query.agent.as_deref(),
-            term,
-            query.offset,
-            query.names_only,
-            native_titles,
-            query.background,
+            crate::storage::chain::CatalogQuery {
+                agent: query.agent.as_deref(),
+                term,
+                offset: query.offset,
+                names_only: query.names_only,
+                native_titles,
+                background: query.background,
+            },
             &filter,
         )
         .map_err(|err| {
@@ -1648,98 +1650,6 @@ fn compose_project_brief(
     result
 }
 
-#[cfg(test)]
-mod brief_tests {
-    use super::{
-        citations_supported, compose_project_brief, current_date_supported, user_message_body,
-        Citation,
-    };
-
-    #[test]
-    fn daily_draft_fallback_uses_only_the_text_given_by_the_user() {
-        let query = "帮我跟同事发条消息，说会议改期，时间定了再通知。";
-        assert!(crate::engine::preferences::message_draft_request(query));
-        assert_eq!(user_message_body(query), Some("会议改期，时间定了再通知。"));
-        assert_eq!(user_message_body("帮我跟同事发条消息改期"), None);
-    }
-
-    #[test]
-    fn dated_summary_accepts_historical_evidence_but_rejects_an_old_current_date() {
-        let actual = Some("2026-12-08T07:00:00Z");
-        assert!(current_date_supported(
-            "2026-12-06 的记录显示复测通过。",
-            actual
-        ));
-        assert!(current_date_supported("今天是 2026年12月8日。", actual));
-        assert!(!current_date_supported("当前日期：2026-12-06。", actual));
-    }
-
-    #[test]
-    fn fast_project_answer_preserves_each_source_and_handoff_condition() {
-        let fact = |reference: &str, agent: &str, excerpt: &str| Citation {
-            reference: reference.into(),
-            kind: "session",
-            title: agent.into(),
-            excerpt: excerpt.into(),
-            agent: Some(agent.into()),
-            session_id: Some(reference.into()),
-            wiki_slug: None,
-            node_id: None,
-            meta: None,
-            observation: None,
-        };
-        let sources = [
-            fact("S1", "codex", "已完成正式候选的隔离回归 19/19。仍缺对照窗口的实测证据。"),
-            fact("S2", "pi", "已完成四份既有报告的只读复核。未找到现场演练报告。建议由现场负责人执行只读预检。"),
-            fact("S3", "dsh", "计划发起任务。\n本轮已中止：模型路由缺少凭据。\n最近索引记忆：[PC5D] F:早前验证成功。"),
-            fact("S4", "grok", "请执行并报告 500 次验证。"),
-        ];
-        let observed = [
-            sources[0].excerpt.as_str(),
-            sources[1].excerpt.as_str(),
-            "本轮已中止：模型路由缺少凭据。",
-            "",
-        ];
-        let answer = compose_project_brief(
-            "示例",
-            Some("1.2.0"),
-            &sources,
-            &observed,
-            &["workbuddy"],
-            &Default::default(),
-        );
-        for expected in [
-            "19/19",
-            "[S1]",
-            "[S2]",
-            "未找到现场演练报告",
-            "现场负责人",
-            "workbuddy",
-            "缺少凭据 [S3]",
-        ] {
-            assert!(answer.contains(expected), "missing {expected}: {answer}");
-        }
-        assert!(!answer.contains("早前验证成功"));
-        assert!(!answer.contains("500 次验证"));
-        assert!(citations_supported(
-            "已核对 [S1] 和 [S2]。",
-            &sources,
-            &["codex", "pi"]
-        ));
-        assert!(!citations_supported(
-            "已核对 [S1]。",
-            &sources,
-            &["codex", "pi"]
-        ));
-        assert!(!citations_supported(
-            "已核对 [S1] 和 [S20]。",
-            &sources,
-            &[]
-        ));
-        assert!(!citations_supported("已核对。", &sources, &[]));
-    }
-}
-
 fn project_version(query: &str) -> Option<&str> {
     static VERSION: OnceLock<Regex> = OnceLock::new();
     let version = VERSION
@@ -2069,4 +1979,96 @@ fn internal(error: anyhow::Error) -> (StatusCode, &'static str) {
         StatusCode::INTERNAL_SERVER_ERROR,
         "Unable to read indexed memory",
     )
+}
+
+#[cfg(test)]
+mod brief_tests {
+    use super::{
+        citations_supported, compose_project_brief, current_date_supported, user_message_body,
+        Citation,
+    };
+
+    #[test]
+    fn daily_draft_fallback_uses_only_the_text_given_by_the_user() {
+        let query = "帮我跟同事发条消息，说会议改期，时间定了再通知。";
+        assert!(crate::engine::preferences::message_draft_request(query));
+        assert_eq!(user_message_body(query), Some("会议改期，时间定了再通知。"));
+        assert_eq!(user_message_body("帮我跟同事发条消息改期"), None);
+    }
+
+    #[test]
+    fn dated_summary_accepts_historical_evidence_but_rejects_an_old_current_date() {
+        let actual = Some("2026-12-08T07:00:00Z");
+        assert!(current_date_supported(
+            "2026-12-06 的记录显示复测通过。",
+            actual
+        ));
+        assert!(current_date_supported("今天是 2026年12月8日。", actual));
+        assert!(!current_date_supported("当前日期：2026-12-06。", actual));
+    }
+
+    #[test]
+    fn fast_project_answer_preserves_each_source_and_handoff_condition() {
+        let fact = |reference: &str, agent: &str, excerpt: &str| Citation {
+            reference: reference.into(),
+            kind: "session",
+            title: agent.into(),
+            excerpt: excerpt.into(),
+            agent: Some(agent.into()),
+            session_id: Some(reference.into()),
+            wiki_slug: None,
+            node_id: None,
+            meta: None,
+            observation: None,
+        };
+        let sources = [
+            fact("S1", "codex", "已完成正式候选的隔离回归 19/19。仍缺对照窗口的实测证据。"),
+            fact("S2", "pi", "已完成四份既有报告的只读复核。未找到现场演练报告。建议由现场负责人执行只读预检。"),
+            fact("S3", "dsh", "计划发起任务。\n本轮已中止：模型路由缺少凭据。\n最近索引记忆：[PC5D] F:早前验证成功。"),
+            fact("S4", "grok", "请执行并报告 500 次验证。"),
+        ];
+        let observed = [
+            sources[0].excerpt.as_str(),
+            sources[1].excerpt.as_str(),
+            "本轮已中止：模型路由缺少凭据。",
+            "",
+        ];
+        let answer = compose_project_brief(
+            "示例",
+            Some("1.2.0"),
+            &sources,
+            &observed,
+            &["workbuddy"],
+            &Default::default(),
+        );
+        for expected in [
+            "19/19",
+            "[S1]",
+            "[S2]",
+            "未找到现场演练报告",
+            "现场负责人",
+            "workbuddy",
+            "缺少凭据 [S3]",
+        ] {
+            assert!(answer.contains(expected), "missing {expected}: {answer}");
+        }
+        assert!(!answer.contains("早前验证成功"));
+        assert!(!answer.contains("500 次验证"));
+        assert!(citations_supported(
+            "已核对 [S1] 和 [S2]。",
+            &sources,
+            &["codex", "pi"]
+        ));
+        assert!(!citations_supported(
+            "已核对 [S1]。",
+            &sources,
+            &["codex", "pi"]
+        ));
+        assert!(!citations_supported(
+            "已核对 [S1] 和 [S20]。",
+            &sources,
+            &[]
+        ));
+        assert!(!citations_supported("已核对。", &sources, &[]));
+    }
 }

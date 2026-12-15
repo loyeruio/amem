@@ -125,12 +125,14 @@ mod tests {
         };
         store
             .update_cursor(
-                "complete.jsonl",
-                "claude-code",
-                Some(&id),
-                0,
-                100,
-                false,
+                crate::storage::sqlite::CursorUpdate {
+                    source_path: "complete.jsonl",
+                    adapter_name: "claude-code",
+                    session_id: Some(&id),
+                    previous_offset: 0,
+                    byte_offset: 100,
+                    reset: false,
+                },
                 &health,
             )
             .unwrap();

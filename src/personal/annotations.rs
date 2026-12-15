@@ -807,10 +807,12 @@ async fn run(
             &model,
             &jobs,
             &keep_running,
-            &session,
-            &turns,
-            &checkpoint,
-            scope.as_ref(),
+            AnnotationSource {
+                session: &session,
+                turns: &turns,
+                checkpoint: &checkpoint,
+                scope: scope.as_ref(),
+            },
         )
         .await
         {
@@ -926,16 +928,26 @@ fn save_checkpoint(path: &Path, turns: usize, prefix: &Sha256) -> Result<()> {
     result
 }
 
+struct AnnotationSource<'a> {
+    session: &'a SessionSummary,
+    turns: &'a [TranscriptTurn],
+    checkpoint: &'a Path,
+    scope: Option<&'a sample::Scope>,
+}
+
 async fn annotate_session(
     state: &AppState,
     model: &LlmClient,
     jobs: &Jobs,
     keep_running: &AtomicBool,
-    session: &SessionSummary,
-    turns: &[TranscriptTurn],
-    checkpoint: &Path,
-    scope: Option<&sample::Scope>,
+    source: AnnotationSource<'_>,
 ) -> Result<()> {
+    let AnnotationSource {
+        session,
+        turns,
+        checkpoint,
+        scope,
+    } = source;
     let (mut processed, mut prefix) = resume_at(checkpoint, turns)?;
     let turns = if let Some(scope) = scope {
         ensure!(

@@ -600,18 +600,18 @@ mod tests {
             let variant = format!("录屏回放排查方式 {i}");
             let line = format_compact_line("[PC7K]", &variant, None, None, None);
             store
-                .insert_memory_with_cues(
-                    "[PC7K]",
-                    &line,
-                    &variant,
-                    "global",
-                    None,
-                    harness,
-                    Some(id),
-                    "passive",
-                    0.75,
-                    &[],
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "[PC7K]",
+                    compact_line: &line,
+                    raw_content: &variant,
+                    scope: "global",
+                    workspace_path: None,
+                    source_agent: harness,
+                    source_session_id: Some(id),
+                    ingest_mode: "passive",
+                    importance: 0.75,
+                    keywords: &[],
+                })
                 .unwrap();
         }
         let corpus = store.collect_profile_corpus().unwrap();
@@ -663,18 +663,18 @@ mod tests {
             None,
         );
         store
-            .insert_memory_with_cues(
-                "[P7R]",
-                &line,
-                "先查证据和日志再改配置",
-                "project",
-                Some("E:\\Projects\\sample-app"),
-                "codex",
-                Some("codex:s1"),
-                "passive",
-                0.85,
-                &["排障规范".into(), "日志".into()],
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "[P7R]",
+                compact_line: &line,
+                raw_content: "先查证据和日志再改配置",
+                scope: "project",
+                workspace_path: Some("E:\\Projects\\sample-app"),
+                source_agent: "codex",
+                source_session_id: Some("codex:s1"),
+                ingest_mode: "passive",
+                importance: 0.85,
+                keywords: &["排障规范".into(), "日志".into()],
+            })
             .unwrap();
 
         let pref_line = format_compact_line(

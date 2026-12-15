@@ -447,7 +447,7 @@ async fn distill(
         }
         if let Some(report) = report {
             report(&progress);
-            if progress.processed % 8 == 0 {
+            if progress.processed.is_multiple_of(8) {
                 tokio::task::yield_now().await;
             }
         }
@@ -604,18 +604,7 @@ fn index_page(
     owner: Option<&str>,
 ) -> Result<String> {
     let parsed = parse_wiki_markdown(root, path, markdown);
-    let (id, _, _) = store.upsert_wiki_page(
-        &parsed.slug,
-        &parsed.rel_path,
-        &parsed.title,
-        &parsed.compact_summary,
-        &parsed.scope,
-        owner,
-        &parsed.headings,
-        &parsed.content_sha256,
-        &parsed.tags,
-        &parsed.wikilinks,
-    )?;
+    let (id, _) = store.upsert_wiki_page(&parsed, owner)?;
     Ok(id)
 }
 
@@ -660,12 +649,9 @@ fn validated_new_citations<'a>(
     sources: &[String],
 ) -> Option<HashSet<&'a str>> {
     static LITERALS: OnceLock<Regex> = OnceLock::new();
-    let Some((_, body)) = updated
+    let (_, body) = updated
         .strip_prefix("---\n")
-        .and_then(|text| text.split_once("\n---\n"))
-    else {
-        return None;
-    };
+        .and_then(|text| text.split_once("\n---\n"))?;
     let literals = LITERALS.get_or_init(|| {
         Regex::new(concat!(
             r#"(?im)```[^\n]*\n([\s\S]*?)^\s*```|`([^`\r\n]+)`"#,
@@ -753,18 +739,18 @@ mod tests {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         let add = |scope: &str, project: Option<&str>, cue: &str, token: &str| {
             store
-                .insert_memory_with_cues(
-                    "test",
-                    token,
-                    token,
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "test",
+                    compact_line: token,
+                    raw_content: token,
                     scope,
-                    project,
-                    "test",
-                    None,
-                    "explicit",
-                    1.0,
-                    &[cue.to_owned()],
-                )
+                    workspace_path: project,
+                    source_agent: "test",
+                    source_session_id: None,
+                    ingest_mode: "explicit",
+                    importance: 1.0,
+                    keywords: &[cue.to_owned()],
+                })
                 .unwrap();
         };
         for i in 0..6 {
@@ -977,18 +963,18 @@ mod tests {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         for i in 0..2 {
             store
-                .insert_memory_with_cues(
-                    "code",
-                    &format!("fact-{i}"),
-                    &format!("fact-{i}"),
-                    "global",
-                    None,
-                    "codex",
-                    None,
-                    "passive",
-                    0.6,
-                    &["passive-topic".to_owned()],
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "code",
+                    compact_line: &format!("fact-{i}"),
+                    raw_content: &format!("fact-{i}"),
+                    scope: "global",
+                    workspace_path: None,
+                    source_agent: "codex",
+                    source_session_id: None,
+                    ingest_mode: "passive",
+                    importance: 0.6,
+                    keywords: &["passive-topic".to_owned()],
+                })
                 .unwrap();
         }
         let clusters = store.find_distill_clusters(2).unwrap();

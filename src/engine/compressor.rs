@@ -77,7 +77,7 @@ pub fn extract_fallback_keywords(text: &str, max_kw: usize) -> Vec<String> {
     }) {
         let t = tok.trim();
         let len = t.chars().count();
-        if len < 2 || len > 24 {
+        if !(2..=24).contains(&len) {
             continue;
         }
         let lower = t.to_lowercase();

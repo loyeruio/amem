@@ -4,7 +4,7 @@ use super::review;
 use super::{
     build_agent_impression, editorial_prompts, extract_json_block, load_insights_store,
     parse_mbti_archetype, pi, save_insights_store, set_activity, AgentCorpus, AgentImpression,
-    AppState, Estimate, EvidenceRef, Jobs, LlmClient, RawAgentImpression, RawEvidence, RawTopic,
+    AppState, Estimate, EvidenceRef, Jobs, RawAgentImpression, RawEvidence, RawTopic,
 };
 use crate::config::now_ts;
 use crate::embedding::openai_compat::{task_llm_usage, INPUT_BUDGET_REACHED};
@@ -14,7 +14,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 pub(super) const DEFAULT_BUDGET: u64 = 80_000;
 const CARD_SEARCH_TOOLS: usize = 5;
@@ -224,15 +223,17 @@ async fn local_card_evidence(
 }
 
 async fn research_card(
-    model: &LlmClient,
+    generation: &super::Generation,
     research: &pi::Research,
     agent: &AgentCorpus,
     privacy: &SharePrivacy,
-    jobs: &Jobs,
-    keep_running: &AtomicBool,
-    zh: bool,
     perspectives: &Perspectives,
 ) -> Result<AgentImpression> {
+    let jobs = &generation.jobs;
+    let zh = generation.zh;
+    let keep_running = generation.keep_running.as_ref();
+    let model = &generation.model;
+
     let mut evidence: Vec<_> = perspectives.turns().map(|(_, turn)| turn.clone()).collect();
     evidence.extend(local_card_evidence(research, agent, jobs, keep_running).await);
     let mut seen = HashSet::new();
@@ -275,13 +276,11 @@ async fn research_card(
         }
         let reply = research
             .run(
-                model,
+                generation,
                 &system,
                 &input.to_string(),
-                keep_running,
                 if attempt == 0 { CARD_SEARCH_TOOLS } else { 0 },
                 None,
-                |activity| set_activity(jobs, activity),
             )
             .await?;
         evidence.extend(reply.quotes);
@@ -301,16 +300,7 @@ async fn research_card(
                     anchor.turn_index.ok_or_else(|| anyhow!("PI_NO_SOURCES"))?,
                 )
                 .ok_or_else(|| anyhow!("PI_NO_SOURCES"))?;
-                let verdict = review::check(
-                    research,
-                    model,
-                    jobs,
-                    keep_running,
-                    zh,
-                    "card-review",
-                    &[case],
-                )
-                .await?;
+                let verdict = review::check(research, generation, "card-review", &[case]).await?;
                 if verdict[0].keep {
                     return Ok(impression);
                 }
@@ -336,27 +326,17 @@ async fn research_card(
 
 pub(super) async fn run(
     state: AppState,
-    model: LlmClient,
+    generation: super::Generation,
     research: pi::Research,
     agent: AgentCorpus,
     privacy: SharePrivacy,
-    jobs: Jobs,
-    keep_running: Arc<AtomicBool>,
-    zh: bool,
     plan: Plan,
 ) {
-    let perspectives = plan.verify(&research, &privacy, &keep_running).await;
-    let result = research_card(
-        &model,
-        &research,
-        &agent,
-        &privacy,
-        &jobs,
-        &keep_running,
-        zh,
-        &perspectives,
-    )
-    .await;
+    let jobs = &generation.jobs;
+    let keep_running = generation.keep_running.as_ref();
+
+    let perspectives = plan.verify(&research, &privacy, keep_running).await;
+    let result = research_card(&generation, &research, &agent, &privacy, &perspectives).await;
     let mut job = jobs.0.lock().expect("insights job lock");
     let mut error = None;
     let outcome = match result {

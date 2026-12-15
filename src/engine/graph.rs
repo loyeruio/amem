@@ -59,11 +59,9 @@ impl QuantizedVec {
             return 0.0;
         }
         let (mut a0, mut a1, mut a2, mut a3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-        let q_chunks = self.values.chunks_exact(4);
-        let v_chunks = query.chunks_exact(4);
-        let q_rem = q_chunks.remainder();
-        let v_rem = v_chunks.remainder();
-        for (qc, vc) in q_chunks.zip(v_chunks) {
+        let (q_chunks, q_rem) = self.values.as_chunks::<4>();
+        let (v_chunks, v_rem) = query.as_chunks::<4>();
+        for (qc, vc) in q_chunks.iter().zip(v_chunks) {
             a0 += (qc[0] as f32) * vc[0];
             a1 += (qc[1] as f32) * vc[1];
             a2 += (qc[2] as f32) * vc[2];
@@ -329,6 +327,19 @@ mod quality_tests {
         assert!(neighbors
             .iter()
             .all(|edge| matches!(edge.target, NodeRef::Cue(4..=8))));
+    }
+
+    #[test]
+    fn dot_includes_every_partial_chunk_and_rejects_mismatched_lengths() {
+        for n in 0..12 {
+            let v = super::QuantizedVec {
+                scale: 0.5,
+                values: vec![-2; n],
+            };
+            let q: Vec<f32> = (1..=n).map(|x| x as f32).collect();
+            assert_eq!(v.dot(&q), -q.iter().sum::<f32>());
+            assert_eq!(v.dot(&vec![1.0; n + 1]), 0.0);
+        }
     }
 
     #[test]

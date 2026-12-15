@@ -45,13 +45,15 @@ fn excerpt(raw: Option<String>) -> Option<String> {
 fn cosine(a: &Row, b: &Row) -> Option<f64> {
     let (left, x) = a.embedding.as_ref()?;
     let (right, y) = b.embedding.as_ref()?;
-    if left != right || x.is_empty() || x.len() != y.len() || x.len() % 4 != 0 {
+    if left != right || x.is_empty() || x.len() != y.len() || !x.len().is_multiple_of(4) {
         return None;
     }
     let (mut xy, mut xx, mut yy) = (0., 0., 0.);
-    for (a, b) in x.chunks_exact(4).zip(y.chunks_exact(4)) {
-        let a = f32::from_le_bytes(a.try_into().ok()?) as f64;
-        let b = f32::from_le_bytes(b.try_into().ok()?) as f64;
+    let (left_values, _) = x.as_chunks::<4>();
+    let (right_values, _) = y.as_chunks::<4>();
+    for (&a, &b) in left_values.iter().zip(right_values) {
+        let a = f32::from_le_bytes(a) as f64;
+        let b = f32::from_le_bytes(b) as f64;
         xy += a * b;
         xx += a * a;
         yy += b * b;
@@ -291,14 +293,18 @@ impl SqliteStore {
 
     pub(super) fn bridges(
         &self,
-        scope: &ProjectScope,
+        traversal: super::Traversal<'_>,
         id: &str,
         parent: &str,
         seen: &HashSet<String>,
         remaining: usize,
         capped: &mut bool,
-        open: fn(&str) -> bool,
     ) -> Result<(Vec<Bridge>, usize)> {
+        let super::Traversal {
+            scope,
+            open_question: open,
+            ..
+        } = traversal;
         let target = semantics::target(parent);
         if remaining == 0
             || review_hints::review_reason(parent).is_some()
@@ -424,18 +430,18 @@ mod tests {
         let add = |text: &str, project: &str, sid: &str, key: &str| {
             let raw = format!("{text}{EXTRACTED_EVIDENCE_MARKER}Both observations originated in the very same turn of this project.");
             store
-                .insert_memory_with_cues(
-                    "PC5D",
-                    text,
-                    &raw,
-                    "project",
-                    Some(project),
-                    "codex",
-                    Some(sid),
-                    "explicit",
-                    0.7,
-                    &[key.to_owned()],
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "PC5D",
+                    compact_line: text,
+                    raw_content: &raw,
+                    scope: "project",
+                    workspace_path: Some(project),
+                    source_agent: "codex",
+                    source_session_id: Some(sid),
+                    ingest_mode: "explicit",
+                    importance: 0.7,
+                    keywords: &[key.to_owned()],
+                })
                 .unwrap()
                 .memory_id
         };
@@ -447,12 +453,14 @@ mod tests {
         let search = |hops| {
             store
                 .project_hops(
-                    &scope,
+                    crate::storage::sqlite::project_context::project_hops::Traversal {
+                        scope: &scope,
+                        query: "OrangeGate",
+                        hops,
+                        limit: 4,
+                        open_question: |_| false,
+                    },
                     &[json!({"memory_id":a,"text":"OrangeGate"})],
-                    "OrangeGate",
-                    hops,
-                    4,
-                    |_| false,
                 )
                 .unwrap()
         };
@@ -513,18 +521,18 @@ mod tests {
         let add = |line: &str, key: &str, source: &str| {
             let raw=format!("{line}{EXTRACTED_EVIDENCE_MARKER}This is a detailed record of a single observation in the project {source}");
             store
-                .insert_memory_with_cues(
-                    "PC5K",
-                    line,
-                    &raw,
-                    "project",
-                    Some("app"),
-                    "agent",
-                    Some("one"),
-                    "explicit",
-                    0.7,
-                    &[key.to_owned()],
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "PC5K",
+                    compact_line: line,
+                    raw_content: &raw,
+                    scope: "project",
+                    workspace_path: Some("app"),
+                    source_agent: "agent",
+                    source_session_id: Some("one"),
+                    ingest_mode: "explicit",
+                    importance: 0.7,
+                    keywords: &[key.to_owned()],
+                })
                 .unwrap()
                 .memory_id
         };
@@ -535,12 +543,14 @@ mod tests {
         let query = |limit| {
             store
                 .project_hops(
-                    &scope,
+                    crate::storage::sqlite::project_context::project_hops::Traversal {
+                        scope: &scope,
+                        query: "PalmGate",
+                        hops: 3,
+                        limit,
+                        open_question: |_| false,
+                    },
                     &[json!({"memory_id":start,"text":"PalmGate receipt"})],
-                    "PalmGate",
-                    3,
-                    limit,
-                    |_| false,
                 )
                 .unwrap()
         };

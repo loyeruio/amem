@@ -323,18 +323,18 @@ mod cue_tests {
         let scope = store.projects.scope(Some("app"));
         let add = |root: &str, text: &str, keyword: &str| {
             store
-                .insert_memory_with_cues(
-                    "PC5D",
-                    text,
-                    text,
-                    "project",
-                    Some(root),
-                    "codex",
-                    None,
-                    "explicit",
-                    0.7,
-                    &[keyword.to_owned()],
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "PC5D",
+                    compact_line: text,
+                    raw_content: text,
+                    scope: "project",
+                    workspace_path: Some(root),
+                    source_agent: "codex",
+                    source_session_id: None,
+                    ingest_mode: "explicit",
+                    importance: 0.7,
+                    keywords: &[keyword.to_owned()],
+                })
                 .unwrap()
                 .memory_id
         };

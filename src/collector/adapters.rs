@@ -1688,8 +1688,7 @@ mod tests {
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(
             file,
-            "{}",
-            r#"{"kind":2,"k":["requests"],"v":[{"message":{"text":"What comes next?"}}]}"#
+            "{{\"kind\":2,\"k\":[\"requests\"],\"v\":[{{\"message\":{{\"text\":\"What comes next?\"}}}}]}}"
         )
         .unwrap();
         drop(file);

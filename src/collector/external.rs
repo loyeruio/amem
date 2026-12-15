@@ -586,12 +586,14 @@ fn index_session(
         .find(|turn| turn.role == "assistant")
         .map(|turn| turn.text.chars().take(360).collect::<String>());
     store.observe_session_with_times(
-        &id,
-        adapter,
-        session.workspace.as_deref(),
-        title.as_deref(),
-        progress.as_deref(),
-        Some("idle"),
+        crate::storage::sqlite::SessionObservation {
+            session_id: &id,
+            agent_product: adapter,
+            workspace_path: session.workspace.as_deref(),
+            mission: title.as_deref(),
+            rolling_digest: progress.as_deref(),
+            status: Some("idle"),
+        },
         session.times,
         true,
     )?;

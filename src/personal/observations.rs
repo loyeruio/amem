@@ -1,7 +1,7 @@
 use super::{
-    data_dir, extract_json_block, input_budget, now_ts, pi, review, set_activity, task_llm_usage,
-    unavailable, with_llm_budget, Api, AppState, Estimate, InsightsProgress, Jobs, LlmClient,
-    ProfileCorpus, INPUT_BUDGET_REACHED,
+    data_dir, extract_json_block, input_budget, now_ts, pi, review, task_llm_usage, unavailable,
+    with_llm_budget, Api, AppState, Estimate, InsightsProgress, Jobs, LlmClient, ProfileCorpus,
+    INPUT_BUDGET_REACHED,
 };
 use crate::collector::adapters::TranscriptTurn;
 use crate::daemon::transcript::{load_visible, local_source};
@@ -178,7 +178,15 @@ pub(super) fn start(
         job.keep_running = Some(flag.clone());
     }
     tokio::spawn(with_llm_budget(Some(budget), async move {
-        let result = generate(&state, &jobs, &research, &model, &flag, sources, zh).await;
+        let generation = super::Generation {
+            model,
+            jobs,
+            keep_running: flag,
+            zh,
+        };
+        let result = generate(&state, &generation, &research, sources).await;
+        let jobs = &generation.jobs;
+        let flag = &generation.keep_running;
         let mut job = jobs.0.lock().expect("insights job lock");
         let (outcome, error) = match result {
             _ if !flag.load(Ordering::Relaxed) => ("stopped", None),
@@ -297,13 +305,13 @@ fn observation_input(reference: usize, conversation: usize, sample: &Sample) -> 
 
 async fn generate(
     state: &AppState,
-    jobs: &Jobs,
+    generation: &super::Generation,
     research: &pi::Research,
-    model: &LlmClient,
-    flag: &AtomicBool,
     sources: Vec<(String, String)>,
-    zh: bool,
 ) -> Result<Report, &'static str> {
+    let jobs = &generation.jobs;
+    let flag = &generation.keep_running;
+    let zh = generation.zh;
     let attempted = sources.len();
     let mut batches = Vec::new();
     for (agent, id) in sources {
@@ -352,13 +360,11 @@ async fn generate(
     let response = loop {
         let result = research
             .run(
-                model,
+                generation,
                 &system,
                 &json!({"untrusted_excerpts": inputs}).to_string(),
-                flag,
                 0,
                 None,
-                |event| set_activity(jobs, event),
             )
             .await;
         // Keep the same IDs and round-robin ordering. Charge the retry to
@@ -410,23 +416,15 @@ async fn generate(
             }
         })
         .collect();
-    let votes = review::check(
-        research,
-        model,
-        jobs,
-        flag,
-        zh,
-        "observations-review",
-        &cases,
-    )
-    .await
-    .map_err(|e| {
-        if e.to_string() == INPUT_BUDGET_REACHED {
-            INPUT_BUDGET_REACHED
-        } else {
-            "OBSERVATIONS_REPLY"
-        }
-    })?;
+    let votes = review::check(research, generation, "observations-review", &cases)
+        .await
+        .map_err(|e| {
+            if e.to_string() == INPUT_BUDGET_REACHED {
+                INPUT_BUDGET_REACHED
+            } else {
+                "OBSERVATIONS_REPLY"
+            }
+        })?;
     let mut votes = votes.into_iter();
     items.retain(|_| votes.next().is_some_and(|v| v.keep));
     jobs.0.lock().expect("insights job lock").status.review_held = cases.len() - items.len();

@@ -232,7 +232,7 @@ pub(super) fn parse(path: &Path, previous: u64) -> io::Result<ParsedLogDelta> {
             valid: turns.len() as i64,
             ..Default::default()
         },
-        times: first.map(|start| (start, times.last().unwrap_or(start).max(start))),
+        times: first.map(|start| (start, times.next_back().unwrap_or(start).max(start))),
         turns,
     })
 }

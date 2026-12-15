@@ -653,24 +653,46 @@ pub(crate) fn overview(
     term: &str,
     offset: usize,
 ) -> Result<ChainOverview> {
-    search_overview(db, agent, term, offset, false, &[], false, None)
+    search_overview(
+        db,
+        CatalogQuery {
+            agent,
+            term,
+            offset,
+            names_only: false,
+            native_titles: &[],
+            background: false,
+        },
+        None,
+    )
 }
 
 #[path = "session_filter.rs"]
 mod session_filter;
 pub(crate) use session_filter::SessionFilter;
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct CatalogQuery<'a> {
+    pub agent: Option<&'a str>,
+    pub term: &'a str,
+    pub offset: usize,
+    pub names_only: bool,
+    pub native_titles: &'a [String],
+    pub background: bool,
+}
+
 pub(crate) fn search_overview(
     db: &Connection,
-    agent: Option<&str>,
-    term: &str,
-    offset: usize,
-    names_only: bool,
-    native_titles: &[String],
-    background: bool,
+    query: CatalogQuery<'_>,
     filter: Option<&str>,
 ) -> Result<ChainOverview> {
+    let CatalogQuery {
+        agent,
+        term,
+        offset,
+        names_only,
+        native_titles,
+        background,
+    } = query;
     let coverage = session_filter::predicate(1, filter.is_some());
     let scoped = session_filter::predicate(11, filter.is_some());
     let visible = if background { "1" } else { PRIMARY_SESSION };

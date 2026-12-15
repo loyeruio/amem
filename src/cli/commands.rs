@@ -143,21 +143,44 @@ pub async fn cmd_recall(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn cmd_remember(
-    cfg: &AppConfig,
+#[derive(clap::Args)]
+pub(crate) struct RememberArgs {
     content: String,
+    #[arg(long)]
     context: Option<String>,
+    #[arg(long)]
     gotcha: Option<String>,
+    #[arg(short, long)]
     keywords: Option<String>,
+    #[arg(long, default_value = "project")]
     scope: String,
+    #[arg(long, default_value = "code")]
     domain: String,
+    #[arg(long, default_value = "knowledge")]
     mem_type: String,
+    #[arg(long, default_value = "cli")]
     agent: String,
+    #[arg(long)]
     session: Option<String>,
+    #[arg(long, default_value_t = 0.7)]
     importance: f32,
+    #[arg(long)]
     json: bool,
-) -> Result<()> {
+}
+pub(crate) async fn cmd_remember(cfg: &AppConfig, args: RememberArgs) -> Result<()> {
+    let RememberArgs {
+        content,
+        context,
+        gotcha,
+        keywords,
+        scope,
+        domain,
+        mem_type,
+        agent,
+        session,
+        importance,
+        json,
+    } = args;
     let client = DaemonClient::from_config(cfg)?;
     let kw_vec: Vec<String> = keywords
         .map(|s| {

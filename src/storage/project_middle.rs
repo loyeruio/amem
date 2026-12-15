@@ -1,7 +1,7 @@
 //! Two existing outward paths may describe one undirected reading trail.
 //! Never reverse the meaning of an edge or pretend a new seed was retrieved.
-use super::super::super::TOTAL_CHECKS;
-use super::{fact, join, json, Hit, ProjectScope, Result, SqliteStore, Value};
+use super::super::super::{Traversal, TOTAL_CHECKS};
+use super::{fact, join, json, Hit, Result, SqliteStore, Value};
 use crate::quality::contains_keyword;
 use std::collections::{HashMap, HashSet};
 
@@ -179,15 +179,12 @@ impl SqliteStore {
     // The far side of an off-centre hit may need more passage links than
     // a normal search. Require the same proof as the final output, using
     // one real neighbour on the opposite side. Never publish the trial.
-    #[allow(clippy::too_many_arguments)]
     pub(in super::super::super) fn confirmed_extension(
         &self,
-        scope: &ProjectScope,
+        traversal: Traversal<'_>,
         seeds: &[Value],
         related: &[Value],
-        query: &str,
         trial: Vec<Value>,
-        open: fn(&str) -> bool,
         checks: &mut usize,
         capped: &mut bool,
     ) -> Result<bool> {
@@ -206,7 +203,15 @@ impl SqliteStore {
         arms.push(json!({"path":trial,"memory_id":last["to"],"activation":0}));
         let max_pairs = arms.len() * (arms.len() - 1) / 2;
         let verified = self.middle_paths(
-            scope, seeds, &arms, query, length, max_pairs, open, checks, capped,
+            Traversal {
+                hops: length,
+                limit: max_pairs,
+                ..traversal
+            },
+            seeds,
+            &arms,
+            checks,
+            capped,
         )?;
         // All other pairs consist of just two single-hop neighbours.
         Ok(verified.iter().any(|r| {
@@ -216,19 +221,21 @@ impl SqliteStore {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in super::super::super) fn middle_paths(
         &self,
-        scope: &ProjectScope,
+        traversal: Traversal<'_>,
         seeds: &[Value],
         rows: &[Value],
-        query: &str,
-        hops: usize,
-        limit: usize,
-        open: fn(&str) -> bool,
         checks: &mut usize,
         capped: &mut bool,
     ) -> Result<Vec<Value>> {
+        let Traversal {
+            scope,
+            query,
+            hops,
+            limit,
+            open_question: open,
+        } = traversal;
         let direct = seeds
             .iter()
             .filter_map(|s| s["memory_id"].as_str())
@@ -328,18 +335,18 @@ mod tests {
     ) -> Value {
         let line = format!("[PC5D] F:{text}");
         let id = db
-            .insert_memory_with_cues(
-                "PC5D",
-                &line,
-                &format!("{line}{EXTRACTED_EVIDENCE_MARKER}{passage}"),
-                "project",
-                Some(project),
-                "codex",
-                Some(sid),
-                "explicit",
-                0.7,
-                &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "PC5D",
+                compact_line: &line,
+                raw_content: &format!("{line}{EXTRACTED_EVIDENCE_MARKER}{passage}"),
+                scope: "project",
+                workspace_path: Some(project),
+                source_agent: "codex",
+                source_session_id: Some(sid),
+                ingest_mode: "explicit",
+                importance: 0.7,
+                keywords: &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+            })
             .unwrap()
             .memory_id;
         json!({"memory_id":id,"text":line})
@@ -354,8 +361,17 @@ mod tests {
         let b = add(&db, "app", "s", "蓝桥队列由山雀接收", B, &["蓝桥队列"]);
         let c = add(&db, "app", "s", "接收端记录发货号", B, &[]);
         let search = |h| {
-            db.project_hops(&scope, std::slice::from_ref(&k), "仓库", h, 3, |_| false)
-                .unwrap()
+            db.project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "仓库",
+                    hops: h,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                std::slice::from_ref(&k),
+            )
+            .unwrap()
         };
         assert!(search(1).middle.is_empty());
         assert!(search(2)
@@ -428,13 +444,15 @@ mod tests {
             let mut checks = start;
             let r = db
                 .middle_paths(
-                    &scope,
+                    Traversal {
+                        scope: &scope,
+                        query: q,
+                        hops: 3,
+                        limit: 3,
+                        open_question: |_| false,
+                    },
                     std::slice::from_ref(&k),
                     &rows,
-                    q,
-                    3,
-                    3,
-                    |_| false,
                     &mut checks,
                     &mut capped,
                 )
@@ -504,13 +522,15 @@ mod tests {
         let rows = [mk(0, false), mk(1, true)];
         let run = |rows: &[Value], hops| {
             db.middle_paths(
-                &scope,
+                Traversal {
+                    scope: &scope,
+                    query: "发货",
+                    hops,
+                    limit: 3,
+                    open_question: |_| false,
+                },
                 std::slice::from_ref(&k),
                 rows,
-                "发货",
-                hops,
-                3,
-                |_| false,
                 &mut 0,
                 &mut false,
             )
@@ -590,10 +610,10 @@ mod tests {
             "标注日期",
         ];
         let mut rows = Vec::new();
-        for i in 0..9 {
+        for i in 0usize..9 {
             let passage = format!(
                 "第{}段单独的记录写了这批货物的处理详情，现场信息可以在工作台重新查看。",
-                (i + 1) / 2
+                i.div_ceil(2)
             );
             rows.push(add(
                 &db,
@@ -605,7 +625,16 @@ mod tests {
             ));
         }
         let result = db
-            .project_hops(&scope, &rows[1..2], "发货时间", 8, 3, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "发货时间",
+                    hops: 8,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &rows[1..2],
+            )
             .unwrap();
         let mut expected: Vec<_> = rows.iter().map(|v| v["memory_id"].clone()).collect();
         let mut matched = result
@@ -620,7 +649,17 @@ mod tests {
         assert!(matched, "{:?}", result.middle);
         assert!(result.checks <= TOTAL_CHECKS);
         let adjacent = db
-            .anchored_hops(&scope, &rows[1..3], "发货时间", 8, 3, |_| false, |_| true)
+            .anchored_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "发货时间",
+                    hops: 8,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &rows[1..3],
+                |_| true,
+            )
             .unwrap();
         assert!(adjacent.checks <= TOTAL_CHECKS);
         assert!(adjacent
@@ -629,14 +668,32 @@ mod tests {
             .any(|m| m["memory_ids"].as_array().unwrap().len() == 9));
         assert!(adjacent.related.iter().any(|r| r["also_current"] == true));
         let short = db
-            .project_hops(&scope, &rows[1..2], "发货时间", 7, 3, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "发货时间",
+                    hops: 7,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &rows[1..2],
+            )
             .unwrap();
         assert!(short
             .middle
             .iter()
             .all(|m| m["memory_ids"].as_array().unwrap().len() <= 8));
         let at_end = db
-            .project_hops(&scope, &rows[..1], "已登记", 8, 3, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "已登记",
+                    hops: 8,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &rows[..1],
+            )
             .unwrap();
         assert!(at_end.middle.is_empty());
         assert!(at_end

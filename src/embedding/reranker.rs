@@ -56,159 +56,6 @@ impl RerankResponse {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restores_document_order() {
-        let response = RerankResponse {
-            results: vec![
-                RerankResult {
-                    index: 2,
-                    relevance_score: 0.25,
-                },
-                RerankResult {
-                    index: 0,
-                    relevance_score: 0.75,
-                },
-                RerankResult {
-                    index: 1,
-                    relevance_score: 0.5,
-                },
-            ],
-        };
-        assert_eq!(response.into_scores(3).unwrap(), vec![0.75, 0.5, 0.25]);
-    }
-
-    #[test]
-    fn rejects_duplicate_document_index() {
-        let response = RerankResponse {
-            results: vec![
-                RerankResult {
-                    index: 0,
-                    relevance_score: 0.5,
-                },
-                RerankResult {
-                    index: 0,
-                    relevance_score: 0.6,
-                },
-            ],
-        };
-        assert!(response.into_scores(2).is_err());
-    }
-
-    #[test]
-    fn rejects_out_of_range_score() {
-        let response = RerankResponse {
-            results: vec![RerankResult {
-                index: 0,
-                relevance_score: 1.1,
-            }],
-        };
-        assert!(response.into_scores(1).is_err());
-    }
-
-    #[test]
-    fn rejects_missing_and_non_finite_results() {
-        let missing = RerankResponse {
-            results: vec![RerankResult {
-                index: 0,
-                relevance_score: 0.5,
-            }],
-        };
-        assert!(missing.into_scores(2).is_err());
-
-        let non_finite = RerankResponse {
-            results: vec![RerankResult {
-                index: 0,
-                relevance_score: f32::NAN,
-            }],
-        };
-        assert!(non_finite.into_scores(1).is_err());
-    }
-
-    #[tokio::test]
-    async fn sends_rerank_contract_and_restores_document_order() {
-        use crate::embedding::test_support::{MockResponse, MockServer};
-        use serde_json::json;
-
-        let server = MockServer::start(vec![MockResponse::json(
-            200,
-            json!({"results": [
-                {"index": 2, "relevance_score": 0.25},
-                {"index": 0, "relevance_score": 0.75},
-                {"index": 1, "relevance_score": 0.5}
-            ]})
-            .to_string(),
-        )])
-        .await;
-        let mut cfg = RerankerConfig::default();
-        cfg.enabled = true;
-        cfg.base_url = server.base_url.clone();
-        cfg.api_key = Some(crate::config::ApiKey::from("rerank-secret"));
-        let client = RerankerClient::new(cfg);
-        let documents = vec![
-            "memory".to_string(),
-            "wiki one".to_string(),
-            "wiki two".to_string(),
-        ];
-
-        assert_eq!(
-            client.rerank("query text", &documents).await.unwrap(),
-            vec![0.75, 0.5, 0.25]
-        );
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "POST");
-        assert_eq!(requests[0].path, "/v1/rerank");
-        assert_eq!(
-            requests[0].authorization.as_deref(),
-            Some("Bearer rerank-secret")
-        );
-        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert_eq!(body["model"], "Qwen/Qwen3-VL-Reranker-8B");
-        assert_eq!(body["query"], "query text");
-        assert_eq!(body["documents"], json!(documents));
-        assert_eq!(body["top_n"], 3);
-        server.finish().await;
-    }
-
-    #[tokio::test]
-    async fn timeout_returns_error_without_retrying() {
-        use crate::embedding::test_support::{MockResponse, MockServer};
-        use std::time::{Duration, Instant};
-
-        let server = MockServer::start(vec![MockResponse::delayed_json(
-            200,
-            "{\"results\":[]}",
-            Duration::from_millis(150),
-        )])
-        .await;
-        let mut cfg = RerankerConfig::default();
-        cfg.enabled = true;
-        cfg.base_url = server.base_url.clone();
-        cfg.api_key = Some(crate::config::ApiKey::from("rerank-secret"));
-        cfg.timeout_ms = 20;
-        let client = RerankerClient::new(cfg);
-        let started = Instant::now();
-        let error = client
-            .rerank("query", &["document".to_string()])
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("RERANK_TIMEOUT"));
-        assert!(started.elapsed() < Duration::from_millis(120));
-        assert_eq!(server.requests().len(), 1);
-        server.finish().await;
-    }
-
-    #[tokio::test]
-    async fn empty_documents_do_not_require_credentials() {
-        let client = RerankerClient::new(RerankerConfig::default());
-        assert!(client.rerank("query", &[]).await.unwrap().is_empty());
-    }
-}
-
 impl RerankerClient {
     pub fn new(cfg: RerankerConfig) -> Self {
         let credential = resolve_credentials(cfg.api_key.as_ref(), &cfg.api_key_env);
@@ -305,5 +152,162 @@ impl RerankerClient {
             .await
             .map_err(|_| anyhow::anyhow!("RERANK_INVALID_RESPONSE: malformed JSON"))?;
         parsed.into_scores(documents.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_document_order() {
+        let response = RerankResponse {
+            results: vec![
+                RerankResult {
+                    index: 2,
+                    relevance_score: 0.25,
+                },
+                RerankResult {
+                    index: 0,
+                    relevance_score: 0.75,
+                },
+                RerankResult {
+                    index: 1,
+                    relevance_score: 0.5,
+                },
+            ],
+        };
+        assert_eq!(response.into_scores(3).unwrap(), vec![0.75, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn rejects_duplicate_document_index() {
+        let response = RerankResponse {
+            results: vec![
+                RerankResult {
+                    index: 0,
+                    relevance_score: 0.5,
+                },
+                RerankResult {
+                    index: 0,
+                    relevance_score: 0.6,
+                },
+            ],
+        };
+        assert!(response.into_scores(2).is_err());
+    }
+
+    #[test]
+    fn rejects_out_of_range_score() {
+        let response = RerankResponse {
+            results: vec![RerankResult {
+                index: 0,
+                relevance_score: 1.1,
+            }],
+        };
+        assert!(response.into_scores(1).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_and_non_finite_results() {
+        let missing = RerankResponse {
+            results: vec![RerankResult {
+                index: 0,
+                relevance_score: 0.5,
+            }],
+        };
+        assert!(missing.into_scores(2).is_err());
+
+        let non_finite = RerankResponse {
+            results: vec![RerankResult {
+                index: 0,
+                relevance_score: f32::NAN,
+            }],
+        };
+        assert!(non_finite.into_scores(1).is_err());
+    }
+
+    #[tokio::test]
+    async fn sends_rerank_contract_and_restores_document_order() {
+        use crate::embedding::test_support::{MockResponse, MockServer};
+        use serde_json::json;
+
+        let server = MockServer::start(vec![MockResponse::json(
+            200,
+            json!({"results": [
+                {"index": 2, "relevance_score": 0.25},
+                {"index": 0, "relevance_score": 0.75},
+                {"index": 1, "relevance_score": 0.5}
+            ]})
+            .to_string(),
+        )])
+        .await;
+        let cfg = RerankerConfig {
+            enabled: true,
+            base_url: server.base_url.clone(),
+            api_key: Some(crate::config::ApiKey::from("rerank-secret")),
+            ..Default::default()
+        };
+        let client = RerankerClient::new(cfg);
+        let documents = vec![
+            "memory".to_string(),
+            "wiki one".to_string(),
+            "wiki two".to_string(),
+        ];
+
+        assert_eq!(
+            client.rerank("query text", &documents).await.unwrap(),
+            vec![0.75, 0.5, 0.25]
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/rerank");
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer rerank-secret")
+        );
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body["model"], "Qwen/Qwen3-VL-Reranker-8B");
+        assert_eq!(body["query"], "query text");
+        assert_eq!(body["documents"], json!(documents));
+        assert_eq!(body["top_n"], 3);
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_error_without_retrying() {
+        use crate::embedding::test_support::{MockResponse, MockServer};
+        use std::time::{Duration, Instant};
+
+        let server = MockServer::start(vec![MockResponse::delayed_json(
+            200,
+            "{\"results\":[]}",
+            Duration::from_millis(150),
+        )])
+        .await;
+        let cfg = RerankerConfig {
+            enabled: true,
+            base_url: server.base_url.clone(),
+            api_key: Some(crate::config::ApiKey::from("rerank-secret")),
+            timeout_ms: 20,
+            ..Default::default()
+        };
+        let client = RerankerClient::new(cfg);
+        let started = Instant::now();
+        let error = client
+            .rerank("query", &["document".to_string()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("RERANK_TIMEOUT"));
+        assert!(started.elapsed() < Duration::from_millis(120));
+        assert_eq!(server.requests().len(), 1);
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn empty_documents_do_not_require_credentials() {
+        let client = RerankerClient::new(RerankerConfig::default());
+        assert!(client.rerank("query", &[]).await.unwrap().is_empty());
     }
 }

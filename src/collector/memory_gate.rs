@@ -457,18 +457,18 @@ mod tests {
             .map(|line| {
                 (
                     store
-                        .insert_memory_with_cues(
-                            "[PC5D]",
-                            line,
-                            line,
-                            "project",
-                            Some(workspace),
-                            "codex",
-                            None,
-                            "explicit",
-                            0.6,
-                            &[],
-                        )
+                        .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                            compact_code: "[PC5D]",
+                            compact_line: line,
+                            raw_content: line,
+                            scope: "project",
+                            workspace_path: Some(workspace),
+                            source_agent: "codex",
+                            source_session_id: None,
+                            ingest_mode: "explicit",
+                            importance: 0.6,
+                            keywords: &[],
+                        })
                         .unwrap()
                         .memory_id,
                     (*line).to_owned(),

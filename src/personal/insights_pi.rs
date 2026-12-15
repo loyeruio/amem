@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -345,22 +345,30 @@ impl Research {
 
     pub(super) async fn run(
         &self,
-        model: &LlmClient,
+        generation: &super::Generation,
         system: &str,
         prompt: &str,
-        keep_running: &AtomicBool,
         tool_limit: usize,
         workspace: Option<(&mut Workspace, &str, &super::editorial::SharePrivacy)>,
-        on_progress: impl FnMut(Activity<'_>),
     ) -> Result<ResearchResult> {
         let mut check = tokio::time::interval(Duration::from_millis(200));
         let stop = async {
-            while keep_running.load(Ordering::Relaxed) {
+            while generation.keep_running.load(Ordering::Relaxed) {
                 check.tick().await;
             }
         };
+        let exchange = self.exchange(
+            &generation.model,
+            system,
+            prompt,
+            tool_limit,
+            workspace,
+            |activity| {
+                super::set_activity(&generation.jobs, activity);
+            },
+        );
         tokio::select! {
-            result = tokio::time::timeout(RESEARCH_TIMEOUT, self.exchange(model, system, prompt, tool_limit, workspace, on_progress)) => {
+            result = tokio::time::timeout(RESEARCH_TIMEOUT, exchange) => {
                 result.map_err(|_| anyhow!("LLM_TIMEOUT: Pi research exceeded its time budget"))?
             }
             _ = stop => Err(anyhow!("PI_STOPPED")),
@@ -648,6 +656,35 @@ fn compact_session_page(text: &str, excerpt_chars: usize) -> Option<String> {
     Some(page.to_string())
 }
 
+async fn send(stdin: &mut tokio::process::ChildStdin, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    Ok(())
+}
+
+fn read_quotes(text: &str) -> Vec<ReadQuote> {
+    let Ok(page) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let Some(session_id) = page["session_id"].as_str() else {
+        return Vec::new();
+    };
+    page["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| {
+            Some(ReadQuote {
+                session_id: session_id.to_owned(),
+                turn_index: turn["turn_index"].as_u64()? as usize,
+                text: turn["text"].as_str()?.to_owned(),
+                is_user: turn["role"].as_str() == Some("user"),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{compact_session_page, read_quotes, CARD_EXCERPT_CHARS};
@@ -695,33 +732,4 @@ mod tests {
         );
         assert!(compact.len() < input.len() / 20);
     }
-}
-
-async fn send(stdin: &mut tokio::process::ChildStdin, value: &Value) -> Result<()> {
-    let mut line = serde_json::to_vec(value)?;
-    line.push(b'\n');
-    stdin.write_all(&line).await?;
-    Ok(())
-}
-
-fn read_quotes(text: &str) -> Vec<ReadQuote> {
-    let Ok(page) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    let Some(session_id) = page["session_id"].as_str() else {
-        return Vec::new();
-    };
-    page["turns"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|turn| {
-            Some(ReadQuote {
-                session_id: session_id.to_owned(),
-                turn_index: turn["turn_index"].as_u64()? as usize,
-                text: turn["text"].as_str()?.to_owned(),
-                is_user: turn["role"].as_str() == Some("user"),
-            })
-        })
-        .collect()
 }

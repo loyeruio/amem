@@ -498,31 +498,33 @@ mod boundary_tests {
                 .upsert_session(folder, "codex", Some(folder), Some(&title), None, "active")
                 .unwrap();
             store
-                .insert_memory_with_cues(
-                    "[PCDF]",
-                    &title,
-                    &title,
-                    "project",
-                    Some(folder),
-                    "codex",
-                    Some(folder),
-                    "explicit",
-                    0.6,
-                    &cue,
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "[PCDF]",
+                    compact_line: &title,
+                    raw_content: &title,
+                    scope: "project",
+                    workspace_path: Some(folder),
+                    source_agent: "codex",
+                    source_session_id: Some(folder),
+                    ingest_mode: "explicit",
+                    importance: 0.6,
+                    keywords: &cue,
+                })
                 .unwrap();
             store
                 .upsert_wiki_page(
-                    folder,
-                    &format!("{folder}.md"),
-                    &title,
-                    "wiki",
-                    "project",
+                    &crate::wiki::parser::ParsedWikiPage {
+                        slug: folder.to_owned(),
+                        rel_path: format!("{folder}.md").to_owned(),
+                        title: title.to_owned(),
+                        compact_summary: "wiki".to_owned(),
+                        scope: "project".to_owned(),
+                        headings: Vec::new(),
+                        content_sha256: folder.to_owned(),
+                        tags: cue.to_vec(),
+                        wikilinks: Vec::new(),
+                    },
                     workspace_hash(Some(folder)).as_deref(),
-                    &[],
-                    folder,
-                    &cue,
-                    &[],
                 )
                 .unwrap();
         }

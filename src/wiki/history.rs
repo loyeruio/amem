@@ -278,7 +278,7 @@ async fn publish_next(
     } else {
         report.failed += 1;
     }
-    if (report.generated + report.failed) % 5 == 0 {
+    if (report.generated + report.failed).is_multiple_of(5) {
         println!("{}", serde_json::to_string(report)?);
     }
     Ok(())
@@ -438,18 +438,7 @@ fn publish_page(
     draft: bool,
 ) -> Result<()> {
     let parsed = parse_wiki_markdown(root, path, markdown);
-    let (wiki, _, _) = store.upsert_wiki_page(
-        &parsed.slug,
-        &parsed.rel_path,
-        &parsed.title,
-        &parsed.compact_summary,
-        &parsed.scope,
-        None,
-        &parsed.headings,
-        &parsed.content_sha256,
-        &parsed.tags,
-        &parsed.wikilinks,
-    )?;
+    let (wiki, _) = store.upsert_wiki_page(&parsed, None)?;
     let ids: Vec<_> = page.rows.iter().map(|row| row.id.clone()).collect();
     store.link_history_wiki(&wiki, &ids, draft)
 }

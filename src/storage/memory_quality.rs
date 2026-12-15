@@ -548,14 +548,34 @@ mod tests {
             let store = SqliteStore::open(&path).unwrap();
             assert_eq!(store.get_cursor(source).unwrap(), 100);
             assert!(store
-                .update_cursor(source, "codex", None, 100, 200, false, &failures)
+                .update_cursor(
+                    crate::storage::sqlite::CursorUpdate {
+                        source_path: source,
+                        adapter_name: "codex",
+                        session_id: None,
+                        previous_offset: 100,
+                        byte_offset: 200,
+                        reset: false
+                    },
+                    &failures
+                )
                 .unwrap()
                 .is_none());
         }
         {
             let store = SqliteStore::open(&path).unwrap();
             let (drift, active) = store
-                .update_cursor(source, "codex", None, 200, 300, false, &failures)
+                .update_cursor(
+                    crate::storage::sqlite::CursorUpdate {
+                        source_path: source,
+                        adapter_name: "codex",
+                        session_id: None,
+                        previous_offset: 200,
+                        byte_offset: 300,
+                        reset: false,
+                    },
+                    &failures,
+                )
                 .unwrap()
                 .unwrap();
             assert!(active);
@@ -567,7 +587,17 @@ mod tests {
                 ..Default::default()
             };
             let (recovered, active) = store
-                .update_cursor(source, "codex", None, 300, 420, false, &recovery)
+                .update_cursor(
+                    crate::storage::sqlite::CursorUpdate {
+                        source_path: source,
+                        adapter_name: "codex",
+                        session_id: None,
+                        previous_offset: 300,
+                        byte_offset: 420,
+                        reset: false,
+                    },
+                    &recovery,
+                )
                 .unwrap()
                 .unwrap();
             assert!(!active);

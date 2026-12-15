@@ -71,18 +71,18 @@ async fn scoped_peek_checks_the_session_and_attached_memories() {
         ("work/two", "separate evidence"),
     ] {
         s.store
-            .insert_memory_with_cues(
-                "[PCDF]",
-                text,
-                text,
-                "project",
-                Some(workspace),
-                "agent",
-                Some("one"),
-                "explicit",
-                0.5,
-                &[],
-            )
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "[PCDF]",
+                compact_line: text,
+                raw_content: text,
+                scope: "project",
+                workspace_path: Some(workspace),
+                source_agent: "agent",
+                source_session_id: Some("one"),
+                ingest_mode: "explicit",
+                importance: 0.5,
+                keywords: &[],
+            })
             .unwrap();
     }
     let app = Router::new()
@@ -320,7 +320,7 @@ async fn capacity_gate() {
                         // c1 intentionally links both projects, use a single-project cue here.
                         "negative" => (format!("case{:08}", i.max(3)), "capacity/B", 0),
                         _ => (
-                            format!("batch{:08} export page filter", (i + 1) / 2),
+                            format!("batch{:08} export page filter", i.div_ceil(2)),
                             if i % 4 == 1 {
                                 "capacity/A"
                             } else {
@@ -532,18 +532,18 @@ async fn language_gate(s: &AppState, app: Router) -> bool {
         .unwrap();
     let put = |text: &str, scope: &str, workspace: &str, session: &str| {
         s.store
-            .insert_memory_with_cues(
-                "[PCDF]",
-                text,
-                text,
+            .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                compact_code: "[PCDF]",
+                compact_line: text,
+                raw_content: text,
                 scope,
-                Some(workspace),
-                "agent",
-                Some(session),
-                "explicit",
-                0.5,
-                &[],
-            )
+                workspace_path: Some(workspace),
+                source_agent: "agent",
+                source_session_id: Some(session),
+                ingest_mode: "explicit",
+                importance: 0.5,
+                keywords: &[],
+            })
             .unwrap()
             .memory_id
     };

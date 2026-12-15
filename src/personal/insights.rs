@@ -45,6 +45,15 @@ mod workspace;
 
 pub(crate) const INSIGHTS_FILE: &str = "personal-insights.json";
 
+/// Shared for one generation, including its review passes. Research stays
+/// separate so that a single-agent pass only sees its own sessions.
+struct Generation {
+    model: LlmClient,
+    jobs: Jobs,
+    keep_running: Arc<AtomicBool>,
+    zh: bool,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Jobs(Arc<Mutex<Job>>);
 
@@ -704,37 +713,24 @@ async fn start_generate(
         job.keep_running = Some(keep_running.clone());
     }
 
+    let generation = Generation {
+        model,
+        jobs,
+        keep_running,
+        zh,
+    };
+
     if let Some(agent) = target {
         let research = research.for_agent(state.store.clone(), &agent.agent);
         let privacy = editorial::SharePrivacy::new(&corpus);
         tokio::spawn(with_llm_budget(
             Some(budget),
-            agent_generation::run(
-                state,
-                model,
-                research,
-                agent,
-                privacy,
-                jobs,
-                keep_running,
-                zh,
-                plan,
-            ),
+            agent_generation::run(state, generation, research, agent, privacy, plan),
         ));
     } else {
         tokio::spawn(with_llm_budget(
             Some(budget),
-            run_generation(
-                state,
-                model,
-                research,
-                corpus,
-                jobs,
-                keep_running,
-                zh,
-                prior,
-                plan,
-            ),
+            run_generation(state, generation, research, corpus, prior, plan),
         ));
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
@@ -1228,19 +1224,21 @@ fn distribute_sources(
 
 async fn run_generation(
     state: AppState,
-    model: LlmClient,
+    generation: Generation,
     research: pi::Research,
     corpus: ProfileCorpus,
-    jobs: Jobs,
-    keep_running: Arc<AtomicBool>,
-    zh: bool,
     prior: Option<Vec<AgentImpression>>,
     plan: observations::guidance::Plan,
 ) {
+    let jobs = &generation.jobs;
+    let zh = generation.zh;
+    let keep_running = generation.keep_running.as_ref();
+    let model = &generation.model;
+
     let reusing = prior.is_some();
     let card_instructions = editorial_prompts::card_instructions(&model.prompt_source(), zh);
     let share_privacy = editorial::SharePrivacy::new(&corpus);
-    let perspectives = plan.verify(&research, &share_privacy, &keep_running).await;
+    let perspectives = plan.verify(&research, &share_privacy, keep_running).await;
     let mut workspace = workspace::Workspace::load(
         zh,
         &model.configuration().model,
@@ -1296,13 +1294,11 @@ async fn run_generation(
             .for_agent(state.store.clone(), &agent.agent);
         match specific
             .run(
-                &model,
+                &generation,
                 &system,
                 &payload.to_string(),
-                &keep_running,
                 pi::TOOL_BUDGET,
                 None,
-                |activity| set_activity(&jobs, activity),
             )
             .await
         {
@@ -1336,7 +1332,7 @@ async fn run_generation(
                     match workspace.save_impression(impression.clone(), quotes) {
                         Ok(()) => {
                             impressions.push(impression);
-                            set_activity(&jobs, pi::Activity::Checkpoint { sections: 0 });
+                            set_activity(jobs, pi::Activity::Checkpoint { sections: 0 });
                         }
                         Err(error) => {
                             tracing::warn!(%error, "Failed to save the researched impression");
@@ -1615,16 +1611,9 @@ async fn run_generation(
                         };
                         let prompt = editorial_prompts::card_prompt(brief, &card_instructions, zh);
                         if candidates.len() > 3 {
-                            let prepared = review::roundtable(
-                                &research,
-                                &model,
-                                &jobs,
-                                &keep_running,
-                                zh,
-                                &prompt,
-                                &candidates,
-                            )
-                            .await;
+                            let prepared =
+                                review::roundtable(&research, &generation, &prompt, &candidates)
+                                    .await;
                             let saved = prepared.and_then(|cards| {
                                 workspace.call(
                                     workspace::SAVE,
@@ -1635,7 +1624,7 @@ async fn run_generation(
                             match saved {
                                 Ok(_) => {
                                     set_activity(
-                                        &jobs,
+                                        jobs,
                                         pi::Activity::Checkpoint {
                                             sections: workspace.completed_sections(),
                                         },
@@ -1677,13 +1666,11 @@ async fn run_generation(
                     payload["saved_sections"] = json!(workspace.section_names());
                     let result = research
                         .run(
-                            &model,
+                            &generation,
                             &stage_prompt,
                             &payload.to_string(),
-                            &keep_running,
                             pi::SYNTHESIS_TOOL_BUDGET,
                             Some((&mut workspace, section, &share_privacy)),
-                            |activity| set_activity(&jobs, activity),
                         )
                         .await;
                     if workspace.has_section(section) {
@@ -1698,7 +1685,7 @@ async fn run_generation(
                             match workspace.call(workspace::SAVE, &draft, &share_privacy) {
                                 Ok(_) => {
                                     set_activity(
-                                        &jobs,
+                                        jobs,
                                         pi::Activity::Checkpoint {
                                             sections: workspace.completed_sections(),
                                         },
@@ -1753,10 +1740,7 @@ async fn run_generation(
                 }
                 let checked = review::profile(
                     &research,
-                    &model,
-                    &jobs,
-                    &keep_running,
-                    zh,
+                    &generation,
                     &mut parsed,
                     &read_quotes,
                     &owned_sessions,

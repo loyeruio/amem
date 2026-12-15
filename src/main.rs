@@ -91,29 +91,7 @@ enum Commands {
         json: bool,
     },
     /// Explicitly store a high-value memory entry
-    Remember {
-        content: String,
-        #[arg(long)]
-        context: Option<String>,
-        #[arg(long)]
-        gotcha: Option<String>,
-        #[arg(short, long)]
-        keywords: Option<String>,
-        #[arg(long, default_value = "project")]
-        scope: String,
-        #[arg(long, default_value = "code")]
-        domain: String,
-        #[arg(long, default_value = "knowledge")]
-        mem_type: String,
-        #[arg(long, default_value = "cli")]
-        agent: String,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long, default_value_t = 0.7)]
-        importance: f32,
-        #[arg(long)]
-        json: bool,
-    },
+    Remember(cli::commands::RememberArgs),
     /// Hebbian positive/negative reinforcement for a memory or wiki node
     Reinforce {
         target_id: String,
@@ -377,25 +355,7 @@ async fn main() -> Result<()> {
             top_k,
             json,
         } => cli::commands::cmd_recall(&cfg, query, keywords, agent, session, top_k, json).await,
-        Commands::Remember {
-            content,
-            context,
-            gotcha,
-            keywords,
-            scope,
-            domain,
-            mem_type,
-            agent,
-            session,
-            importance,
-            json,
-        } => {
-            cli::commands::cmd_remember(
-                &cfg, content, context, gotcha, keywords, scope, domain, mem_type, agent, session,
-                importance, json,
-            )
-            .await
-        }
+        Commands::Remember(args) => cli::commands::cmd_remember(&cfg, args).await,
         Commands::Reinforce {
             target_id,
             target_type,

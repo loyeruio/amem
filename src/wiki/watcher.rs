@@ -31,18 +31,8 @@ pub fn sync_wiki_directory(
         }
         if let Ok(raw) = fs::read_to_string(&path) {
             let parsed = parse_wiki_markdown(&root, &path, &raw);
-            let (_, changed, _) = store.upsert_wiki_page(
-                &parsed.slug,
-                &parsed.rel_path,
-                &parsed.title,
-                &parsed.compact_summary,
-                &parsed.scope,
-                project_wiki_workspace(&parsed.slug).as_deref(),
-                &parsed.headings,
-                &parsed.content_sha256,
-                &parsed.tags,
-                &parsed.wikilinks,
-            )?;
+            let (_, changed) =
+                store.upsert_wiki_page(&parsed, project_wiki_workspace(&parsed.slug).as_deref())?;
             if changed {
                 updated += 1;
             }

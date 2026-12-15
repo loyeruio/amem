@@ -180,18 +180,7 @@ fn edit_page(state: &AppState, slug: &str, input: EditPage) -> Api<Value> {
         } else {
             state
                 .store
-                .upsert_wiki_page(
-                    &page.slug,
-                    &page.rel_path,
-                    &page.title,
-                    &page.compact_summary,
-                    &page.scope,
-                    row.workspace_hash.as_deref(),
-                    &page.headings,
-                    &page.content_sha256,
-                    &page.tags,
-                    &page.wikilinks,
-                )
+                .upsert_wiki_page(&page, row.workspace_hash.as_deref())
                 .map(|_| true)
         };
         if !matches!(result, Ok(true)) {
@@ -451,18 +440,7 @@ fn import_markdown(state: &AppState, input: ImportTopic) -> Api<Value> {
     if let Err(e) = result.map_err(unavailable).and_then(|_| {
         state
             .store
-            .upsert_wiki_page(
-                &page.slug,
-                &page.rel_path,
-                &page.title,
-                &page.compact_summary,
-                &page.scope,
-                Some(&owner),
-                &page.headings,
-                &page.content_sha256,
-                &page.tags,
-                &page.wikilinks,
-            )
+            .upsert_wiki_page(&page, Some(&owner))
             .map_err(unavailable)
     }) {
         let _ = fs::remove_file(&path);

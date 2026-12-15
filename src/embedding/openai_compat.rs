@@ -38,10 +38,8 @@ pub fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 pub fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    let (values, _) = bytes.as_chunks::<4>();
+    values.iter().copied().map(f32::from_le_bytes).collect()
 }
 
 pub struct EmbeddingClient {
@@ -864,6 +862,17 @@ mod tests {
         vector
     }
 
+    #[test]
+    fn stored_vectors_ignore_only_incomplete_trailing_bytes() {
+        let values = [-3.25, 0.0, 1.5, 4.0, 9.75];
+        let mut bytes = f32_slice_to_bytes(&values);
+        let full_length = bytes.len();
+        bytes.extend([0xff, 0, 0x7f]);
+        for end in full_length..=bytes.len() {
+            assert_eq!(bytes_to_f32_vec(&bytes[..end]), values);
+        }
+    }
+
     fn embedding_response(vectors: Vec<Vec<f32>>) -> String {
         let data: Vec<_> = vectors
             .into_iter()
@@ -953,11 +962,13 @@ mod tests {
             ),
         ])
         .await;
-        let mut cfg = EmbeddingConfig::default();
-        cfg.enabled = true;
-        cfg.base_url = server.base_url.clone();
-        cfg.api_key = Some(ApiKey::from("yaml-secret"));
-        cfg.batch_size = 2;
+        let cfg = EmbeddingConfig {
+            enabled: true,
+            base_url: server.base_url.clone(),
+            api_key: Some(ApiKey::from("yaml-secret")),
+            batch_size: 2,
+            ..Default::default()
+        };
         let client = EmbeddingClient::new(cfg);
 
         let texts = vec![
@@ -1112,11 +1123,13 @@ mod tests {
             MockResponse::json(200, json!({"choices": []}).to_string()),
         ])
         .await;
-        let mut cfg = LlmConfig::default();
-        cfg.enabled = true;
-        cfg.model = "mock-chat".into();
-        cfg.base_url = server.base_url.clone();
-        cfg.api_key = Some(ApiKey::from("llm-secret"));
+        let cfg = LlmConfig {
+            enabled: true,
+            model: "mock-chat".into(),
+            base_url: server.base_url.clone(),
+            api_key: Some(ApiKey::from("llm-secret")),
+            ..Default::default()
+        };
         let client = LlmClient::new(cfg);
 
         assert_eq!(

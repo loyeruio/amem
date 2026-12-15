@@ -232,10 +232,8 @@ pub(super) fn uses_assistant_voice(text: &str, zh: bool) -> bool {
 
 fn reads_like_report(text: &str) -> bool {
     static REPORT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)[%％]|百分之|如期交付|\bmet (?:the|all) requirements?\b"
-        ))
-        .expect("valid work-report filter")
+        Regex::new("(?i)[%％]|百分之|如期交付|\\bmet (?:the|all) requirements?\\b")
+            .expect("valid work-report filter")
     });
     REPORT.is_match(text)
 }

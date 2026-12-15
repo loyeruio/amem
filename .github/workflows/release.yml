@@ -55,12 +55,17 @@ jobs:
                   raise SystemExit(f"{path} does not match Amem {version}")
           if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{version}":
               raise SystemExit(f"Expected tag v{version}")
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: rustup target add ${{ matrix.target }} --toolchain stable
       - run: npm ci --replace-registry-host=always --registry=https://registry.npmjs.org --no-audit --no-fund
         working-directory: harness/pi/ui
       - run: npm run build
         working-directory: harness/pi/ui
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint Rust including tests
+        run: cargo +stable clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
+
       - run: cargo +stable test --locked --target ${{ matrix.target }}
       - run: cargo +stable build --locked --release --target ${{ matrix.target }}
       - name: Check Windows release memory

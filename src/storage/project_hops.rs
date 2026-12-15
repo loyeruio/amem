@@ -23,6 +23,17 @@ const MAX_CHECKS: usize = 32;
 const TOTAL_CHECKS: usize = 96;
 const FLOOR: usize = 100;
 
+/// One project and one question across all branches of a recall.
+/// Keep the mutable check budget shared, outside this copyable input.
+#[derive(Clone, Copy)]
+pub(crate) struct Traversal<'a> {
+    pub scope: &'a ProjectScope,
+    pub query: &'a str,
+    pub hops: usize,
+    pub limit: usize,
+    pub open_question: fn(&str) -> bool,
+}
+
 pub(crate) struct Expansion {
     pub related: Vec<Value>,
     pub middle: Vec<Value>,
@@ -130,14 +141,10 @@ impl SqliteStore {
 
     pub(crate) fn project_hops(
         &self,
-        scope: &ProjectScope,
+        traversal: Traversal<'_>,
         seeds: &[Value],
-        query: &str,
-        hops: usize,
-        limit: usize,
-        open_question: fn(&str) -> bool,
     ) -> Result<Expansion> {
-        self.expand_project(scope, seeds, query, hops, limit, open_question, 0)
+        self.expand_project(traversal, seeds, 0)
     }
 
     // A direct hit normally blocks traversal into that node. A directly
@@ -145,18 +152,14 @@ impl SqliteStore {
     // Only retry an incomplete result. A longer verified pair of arms
     // can beat a short one even when the other seeds were incidental.
     // Never mix waves, reset the budget or discard a caution.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn anchored_hops(
         &self,
-        scope: &ProjectScope,
+        traversal: Traversal<'_>,
         seeds: &[Value],
-        query: &str,
-        hops: usize,
-        limit: usize,
-        open_question: fn(&str) -> bool,
         accept: impl Fn(&mut Expansion) -> bool,
     ) -> Result<Expansion> {
-        let mut main = self.project_hops(scope, seeds, query, hops, limit, open_question)?;
+        let Traversal { hops, limit, .. } = traversal;
+        let mut main = self.project_hops(traversal, seeds)?;
         if hops < 3 || seeds.len() < 2 || !main.review.is_empty() {
             return Ok(main);
         }
@@ -173,15 +176,8 @@ impl SqliteStore {
             if longest(&main) >= hops || main.checks + MAX_CHECKS > TOTAL_CHECKS {
                 break;
             }
-            let mut trial = self.expand_project(
-                scope,
-                std::slice::from_ref(seed),
-                query,
-                hops,
-                limit,
-                open_question,
-                main.checks,
-            )?;
+            let mut trial =
+                self.expand_project(traversal, std::slice::from_ref(seed), main.checks)?;
             main.checks = trial.checks;
             main.limited |= trial.limited;
             if trial.checks >= TOTAL_CHECKS {
@@ -224,17 +220,19 @@ impl SqliteStore {
         Ok(main)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn expand_project(
         &self,
-        scope: &ProjectScope,
+        traversal: Traversal<'_>,
         seeds: &[Value],
-        query: &str,
-        hops: usize,
-        limit: usize,
-        open_question: fn(&str) -> bool,
         mut checks: usize,
     ) -> Result<Expansion> {
+        let Traversal {
+            scope,
+            query,
+            hops,
+            limit,
+            open_question,
+        } = traversal;
         let mut seen = HashSet::new();
         let mut frontier = Vec::new();
         for seed in seeds.iter().take(limit) {
@@ -569,13 +567,12 @@ impl SqliteStore {
                         continue;
                     }
                     let (extra, examined) = self.bridges(
-                        scope,
+                        traversal,
                         parent,
                         source,
                         &seen,
                         (ceiling - checks).min(12),
                         &mut capped,
-                        open_question,
                     )?;
                     checks += examined;
                     for (position, bridge) in extra.into_iter().enumerate() {
@@ -620,12 +617,10 @@ impl SqliteStore {
                                 trial
                                     .push(json!({"from":parent,"to":bridge.id,"kind":bridge.kind}));
                                 if !self.confirmed_extension(
-                                    scope,
+                                    traversal,
                                     seeds,
                                     &related,
-                                    query,
                                     trial,
-                                    open_question,
                                     &mut checks,
                                     &mut capped,
                                 )? {
@@ -716,13 +711,12 @@ impl SqliteStore {
         // filled the response. This ordering is independent of insertion order.
         let middle = if hops >= 2 && review.is_empty() && related.len() >= 2 {
             self.middle_paths(
-                scope,
+                Traversal {
+                    hops: hops.min(super::MAX_PROJECT_HOPS),
+                    ..traversal
+                },
                 seeds,
                 &related,
-                query,
-                hops.min(super::MAX_PROJECT_HOPS),
-                limit,
-                open_question,
                 &mut checks,
                 &mut capped,
             )?
@@ -762,18 +756,18 @@ mod tests {
         let scope = store.projects.scope(Some(root));
         let add = |project: &str, line: &str, words: &[&str]| {
             store
-                .insert_memory_with_cues(
-                    "PC5D",
-                    line,
-                    line,
-                    "project",
-                    Some(project),
-                    "codex",
-                    None,
-                    "explicit",
-                    0.7,
-                    &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "PC5D",
+                    compact_line: line,
+                    raw_content: line,
+                    scope: "project",
+                    workspace_path: Some(project),
+                    source_agent: "codex",
+                    source_session_id: None,
+                    ingest_mode: "explicit",
+                    importance: 0.7,
+                    keywords: &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+                })
                 .unwrap()
                 .memory_id
         };
@@ -789,7 +783,16 @@ mod tests {
         let seeds = [json!({"memory_id":a,"text":start})];
         let search = |hops| {
             store
-                .project_hops(&scope, &seeds, "", hops, 5, |text| text.contains("是否"))
+                .project_hops(
+                    crate::storage::sqlite::project_context::project_hops::Traversal {
+                        scope: &scope,
+                        query: "",
+                        hops,
+                        limit: 5,
+                        open_question: |text| text.contains("是否"),
+                    },
+                    &seeds,
+                )
                 .unwrap()
                 .related
         };
@@ -822,18 +825,18 @@ mod tests {
             let words = [format!("Route{n}K"), format!("Route{}K", n + 1)];
             let line = words.join(" leads to ");
             let id = store
-                .insert_memory_with_cues(
-                    "PC5D",
-                    &line,
-                    &line,
-                    "project",
-                    Some(root),
-                    "codex",
-                    None,
-                    "explicit",
-                    0.7,
-                    &words,
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "PC5D",
+                    compact_line: &line,
+                    raw_content: &line,
+                    scope: "project",
+                    workspace_path: Some(root),
+                    source_agent: "codex",
+                    source_session_id: None,
+                    ingest_mode: "explicit",
+                    importance: 0.7,
+                    keywords: &words,
+                })
                 .unwrap()
                 .memory_id;
             if n == 0 {
@@ -841,13 +844,31 @@ mod tests {
             }
         }
         let three = store
-            .project_hops(&scope, &seeds, "", 3, 3, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "",
+                    hops: 3,
+                    limit: 3,
+                    open_question: |_| false,
+                },
+                &seeds,
+            )
             .unwrap();
         assert_eq!(three.depth, 3);
         assert_eq!(three.related[2]["path"].as_array().unwrap().len(), 3);
         assert_eq!(three.related[2]["activation"], 512);
         let full = store
-            .project_hops(&scope, &seeds, "", 99, 5, |_| false)
+            .project_hops(
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "",
+                    hops: 99,
+                    limit: 5,
+                    open_question: |_| false,
+                },
+                &seeds,
+            )
             .unwrap();
         assert_eq!(
             (full.depth, full.checks, full.stopped),
@@ -866,18 +887,18 @@ mod tests {
         let scope = store.projects.scope(Some("app"));
         let add = |text: &str, keywords: &[&str]| {
             store
-                .insert_memory_with_cues(
-                    "PC5D",
-                    text,
-                    text,
-                    "project",
-                    Some("app"),
-                    "codex",
-                    None,
-                    "explicit",
-                    0.7,
-                    &keywords.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-                )
+                .insert_memory_with_cues(&crate::storage::sqlite::MemoryInput {
+                    compact_code: "PC5D",
+                    compact_line: text,
+                    raw_content: text,
+                    scope: "project",
+                    workspace_path: Some("app"),
+                    source_agent: "codex",
+                    source_session_id: None,
+                    ingest_mode: "explicit",
+                    importance: 0.7,
+                    keywords: &keywords.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                })
                 .unwrap()
                 .memory_id
         };
@@ -890,12 +911,14 @@ mod tests {
         }
         let r = store
             .project_hops(
-                &scope,
+                crate::storage::sqlite::project_context::project_hops::Traversal {
+                    scope: &scope,
+                    query: "",
+                    hops: 8,
+                    limit: 5,
+                    open_question: |_| false,
+                },
                 &[json!({"memory_id":seed,"text":text})],
-                "",
-                8,
-                5,
-                |_| false,
             )
             .unwrap();
         assert_eq!(r.related.len(), 2);

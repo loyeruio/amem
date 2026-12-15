@@ -291,8 +291,8 @@ fn merge_rerank_scores(
 async fn rerank_or_fallback(
     reranker: &RerankerClient,
     query: &str,
-    memory_hits: &mut Vec<MemoryHit>,
-    wiki_hits: &mut Vec<WikiHit>,
+    memory_hits: &mut [MemoryHit],
+    wiki_hits: &mut [WikiHit],
     mut degraded_mode: bool,
 ) -> bool {
     let documents: Vec<String> = memory_hits
@@ -425,16 +425,27 @@ fn memory_matches_context(
     }
 }
 
-pub async fn duplex_recall(
-    store: &SqliteStore,
-    graph: &Arc<RwLock<NeuronGraph>>,
-    embedder: &EmbeddingClient,
-    reranker: &RerankerClient,
-    cfg: &SpreadingConfig,
+pub(crate) struct RecallResources<'a> {
+    pub store: &'a SqliteStore,
+    pub graph: &'a Arc<RwLock<NeuronGraph>>,
+    pub embedder: &'a EmbeddingClient,
+    pub reranker: &'a RerankerClient,
+    pub cfg: &'a SpreadingConfig,
+}
+
+pub(crate) async fn duplex_recall(
+    resources: RecallResources<'_>,
     req: &RecallRequest,
     trace_id: String,
     mut report: impl FnMut(RecallStage<'_>) + Send,
 ) -> Result<DuplexRecallOutcome> {
+    let RecallResources {
+        store,
+        graph,
+        embedder,
+        reranker,
+        cfg,
+    } = resources;
     let start = Instant::now();
     let profile = profile_topics(&req.query);
     if profile.is_some() || (req.keywords.is_empty() && crate::quality::is_noise(&req.query)) {
@@ -1332,46 +1343,52 @@ mod tests {
         let cue = vec!["boundaryprobe".to_string()];
         let a = store
             .upsert_wiki_page(
-                "projects/alpha/concepts/test",
-                "projects/alpha/concepts/test.md",
-                "boundaryprobe alpha marker",
-                "alpha only",
-                "project",
+                &crate::wiki::parser::ParsedWikiPage {
+                    slug: "projects/alpha/concepts/test".to_owned(),
+                    rel_path: "projects/alpha/concepts/test.md".to_owned(),
+                    title: "boundaryprobe alpha marker".to_owned(),
+                    compact_summary: "alpha only".to_owned(),
+                    scope: "project".to_owned(),
+                    headings: Vec::new(),
+                    content_sha256: "fixture-a".to_owned(),
+                    tags: cue.to_vec(),
+                    wikilinks: Vec::new(),
+                },
                 Some(&alpha_hash),
-                &[],
-                "fixture-a",
-                &cue,
-                &[],
             )
             .unwrap()
             .0;
         let b = store
             .upsert_wiki_page(
-                "projects/beta/concepts/test",
-                "projects/beta/concepts/test.md",
-                "boundaryprobe beta marker",
-                "beta only",
-                "project",
+                &crate::wiki::parser::ParsedWikiPage {
+                    slug: "projects/beta/concepts/test".to_owned(),
+                    rel_path: "projects/beta/concepts/test.md".to_owned(),
+                    title: "boundaryprobe beta marker".to_owned(),
+                    compact_summary: "beta only".to_owned(),
+                    scope: "project".to_owned(),
+                    headings: Vec::new(),
+                    content_sha256: "fixture-b".to_owned(),
+                    tags: cue.to_vec(),
+                    wikilinks: Vec::new(),
+                },
                 Some(&beta_hash),
-                &[],
-                "fixture-b",
-                &cue,
-                &[],
             )
             .unwrap()
             .0;
         let global = store
             .upsert_wiki_page(
-                "global/test",
-                "global/test.md",
-                "boundaryprobe global marker",
-                "shared",
-                "global",
+                &crate::wiki::parser::ParsedWikiPage {
+                    slug: "global/test".to_owned(),
+                    rel_path: "global/test.md".to_owned(),
+                    title: "boundaryprobe global marker".to_owned(),
+                    compact_summary: "shared".to_owned(),
+                    scope: "global".to_owned(),
+                    headings: Vec::new(),
+                    content_sha256: "fixture-g".to_owned(),
+                    tags: cue.to_vec(),
+                    wikilinks: Vec::new(),
+                },
                 None,
-                &[],
-                "fixture-g",
-                &cue,
-                &[],
             )
             .unwrap()
             .0;
@@ -1403,11 +1420,13 @@ mod tests {
             };
             let mut trace_nodes = Vec::new();
             let out = duplex_recall(
-                &store,
-                &graph,
-                &embedding,
-                &reranking,
-                &config,
+                RecallResources {
+                    store: &store,
+                    graph: &graph,
+                    embedder: &embedding,
+                    reranker: &reranking,
+                    cfg: &config,
+                },
                 &req,
                 "fixture".into(),
                 |event| match event {
@@ -1465,10 +1484,12 @@ mod tests {
     }
 
     fn reranker(base_url: String) -> RerankerClient {
-        let mut cfg = RerankerConfig::default();
-        cfg.enabled = true;
-        cfg.base_url = base_url;
-        cfg.api_key = Some(ApiKey::from("rerank-secret"));
+        let cfg = RerankerConfig {
+            enabled: true,
+            base_url,
+            api_key: Some(ApiKey::from("rerank-secret")),
+            ..Default::default()
+        };
         RerankerClient::new(cfg)
     }
 

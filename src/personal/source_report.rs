@@ -174,6 +174,20 @@ fn inspect(state: &AppState) -> anyhow::Result<Report> {
     })
 }
 
+pub(crate) async fn read(
+    State(state): State<AppState>,
+) -> Result<Json<Report>, (StatusCode, &'static str)> {
+    tokio::task::spawn_blocking(move || inspect(&state))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(Json)
+        .ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not check local conversation sources",
+        ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,18 +253,4 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
-}
-
-pub(crate) async fn read(
-    State(state): State<AppState>,
-) -> Result<Json<Report>, (StatusCode, &'static str)> {
-    tokio::task::spawn_blocking(move || inspect(&state))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(Json)
-        .ok_or((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not check local conversation sources",
-        ))
 }

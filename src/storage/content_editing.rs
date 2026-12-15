@@ -151,8 +151,10 @@ impl SqliteStore {
                 old_text.as_deref().unwrap_or(&old_line),
             ),
             (&revision, if note.is_some() { &text } else { &line }),
-            edit.reason.as_deref(),
-            edit.verification.as_deref(),
+            crate::storage::sqlite::evidence::ChangeNotes {
+                reason: edit.reason.as_deref(),
+                verification: edit.verification.as_deref(),
+            },
         )?;
         tx.commit()?;
         Ok(true)

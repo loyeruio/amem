@@ -117,12 +117,14 @@ pub(super) fn index_file(store: &SqliteStore, path: &Path) -> Result<usize> {
             .find(|turn| turn.role == "assistant")
             .map(|turn| turn.text.chars().take(360).collect::<String>());
         store.observe_session_with_times(
-            &id,
-            "opencode",
-            workspace.as_deref(),
-            name.as_deref(),
-            progress.as_deref(),
-            Some("idle"),
+            crate::storage::sqlite::SessionObservation {
+                session_id: &id,
+                agent_product: "opencode",
+                workspace_path: workspace.as_deref(),
+                mission: name.as_deref(),
+                rolling_digest: progress.as_deref(),
+                status: Some("idle"),
+            },
             Some((started / 1000, updated / 1000)),
             true,
         )?;

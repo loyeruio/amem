@@ -43,6 +43,8 @@ type Api<T> = std::result::Result<T, (StatusCode, &'static str)>;
 const SETTINGS: &str = "personal-settings.json";
 pub(crate) const MAX_PERSONAL_CONTEXT_CHARS: usize = 1_500;
 
+type SessionTitleCache = Arc<Mutex<Option<(Instant, Arc<SessionTitles>)>>>;
+
 #[derive(Clone)]
 pub(crate) struct Runtime {
     boundaries: boundaries::Boundaries,
@@ -52,7 +54,7 @@ pub(crate) struct Runtime {
     pub(crate) prompts: PromptSource,
     pub(crate) keyword_origins: KeywordOrigins,
     pub(crate) personal_context: Arc<RwLock<PersonalContext>>,
-    session_titles: Arc<Mutex<Option<(Instant, Arc<SessionTitles>)>>>,
+    session_titles: SessionTitleCache,
     pending: Arc<Mutex<Option<Change>>>,
     edit: Arc<tokio::sync::Mutex<()>>,
     cfg: AppConfig,
