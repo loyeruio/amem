@@ -1,7 +1,7 @@
 use super::{InsertMemoryOutcome, SqliteStore};
 use crate::config::{now_ts, workspace_hash};
-use crate::engine::memory_scope::{older_note_is_session_local, EXTRACTED_EVIDENCE_MARKER};
 use crate::embedding::openai_compat::{bytes_to_f32_vec, f32_slice_to_bytes, validate_embedding};
+use crate::engine::memory_scope::{older_note_is_session_local, EXTRACTED_EVIDENCE_MARKER};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
@@ -48,11 +48,14 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             conn.execute(sql, [])?;
         }
     }
-    let old_embeddings = conn.query_row(
-        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='memory_embeddings'",
-        [],
-        |row| row.get::<_, String>(0),
-    ).optional()?.is_some_and(|sql| sql.contains("length(embedding) = 16384"));
+    let old_embeddings = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='memory_embeddings'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|sql| sql.contains("length(embedding) = 16384"));
     if old_embeddings {
         conn.execute_batch("ALTER TABLE memory_embeddings RENAME TO memory_embeddings_legacy;")?;
     }
@@ -85,7 +88,12 @@ impl SqliteStore {
                AND m.status='active' AND m.valid_from<=?3
                AND (m.valid_to IS NULL OR m.valid_to>?3)",
         )?;
-        let mut rows = statement.query(params![workspace, model, now_ts(), EXTRACTED_EVIDENCE_MARKER])?;
+        let mut rows = statement.query(params![
+            workspace,
+            model,
+            now_ts(),
+            EXTRACTED_EVIDENCE_MARKER
+        ])?;
         let mut nearest: Vec<SemanticCandidate> = Vec::new();
         while let Some(row) = rows.next()? {
             let bytes: Vec<u8> = row.get(2)?;
@@ -128,26 +136,34 @@ impl SqliteStore {
         let now = now_ts();
         let workspace = workspace_hash(input.workspace_path);
         let prior = match (input.scope, &action) {
-            ("project", SemanticAction::Reuse(id) | SemanticAction::Replace { prior: id, .. }) => transaction
-                .query_row(
-                    "SELECT id, compact_line, source_session_id IS NOT NULL,
+            ("project", SemanticAction::Reuse(id) | SemanticAction::Replace { prior: id, .. }) => {
+                transaction
+                    .query_row(
+                        "SELECT id, compact_line, source_session_id IS NOT NULL,
                             CASE WHEN ingest_mode='passive' AND id NOT GLOB 'history-*'
                                       AND instr(raw_content,?4)>0 THEN substr(raw_content,1,900) END
                      FROM memories WHERE id=?1 AND workspace_hash=?2
                        AND scope='project' AND status='active' AND valid_from<=?3
                        AND (valid_to IS NULL OR valid_to>?3)",
-                    params![id, workspace, now, EXTRACTED_EVIDENCE_MARKER],
-                    |row| {
-                        let line: String = row.get(1)?;
-                        let evidence: Option<String> = row.get(3)?;
-                        if older_note_is_session_local("project", &line, evidence.as_deref(), row.get(2)?) {
-                            Ok(None)
-                        } else {
-                            row.get::<_, String>(0).map(Some)
-                        }
-                    },
-                )
-                .optional()?.flatten(),
+                        params![id, workspace, now, EXTRACTED_EVIDENCE_MARKER],
+                        |row| {
+                            let line: String = row.get(1)?;
+                            let evidence: Option<String> = row.get(3)?;
+                            if older_note_is_session_local(
+                                "project",
+                                &line,
+                                evidence.as_deref(),
+                                row.get(2)?,
+                            ) {
+                                Ok(None)
+                            } else {
+                                row.get::<_, String>(0).map(Some)
+                            }
+                        },
+                    )
+                    .optional()?
+                    .flatten()
+            }
             _ => None,
         };
         if let (SemanticAction::Reuse(_), Some(id)) = (&action, &prior) {
@@ -271,45 +287,91 @@ mod tests {
     #[test]
     fn scene_notes_keep_their_session_and_cannot_replace_project_evidence() {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
-        let old = store.write_passive_memory(
-            &fact("[PC5D] F:接口契约规定必须校验状态。", "same-project"),
-            None, SemanticAction::Insert,
-        ).unwrap();
+        let old = store
+            .write_passive_memory(
+                &fact("[PC5D] F:接口契约规定必须校验状态。", "same-project"),
+                None,
+                SemanticAction::Insert,
+            )
+            .unwrap();
         let line = "[SC5D] F:本次仅用模拟接口验证。";
         let mut scene = fact(line, "same-project");
         scene.scope = "session";
         scene.source_session_id = Some("first");
-        let first = store.write_passive_memory(&scene, None, SemanticAction::Replace {
-            prior: &old.memory_id, relation: "update", evidence: "本次仅用模拟接口验证",
-        }).unwrap();
-        let repeat = store.write_passive_memory(&scene, None, SemanticAction::Insert).unwrap();
+        let first = store
+            .write_passive_memory(
+                &scene,
+                None,
+                SemanticAction::Replace {
+                    prior: &old.memory_id,
+                    relation: "update",
+                    evidence: "本次仅用模拟接口验证",
+                },
+            )
+            .unwrap();
+        let repeat = store
+            .write_passive_memory(&scene, None, SemanticAction::Insert)
+            .unwrap();
         assert_eq!(first.memory_id, repeat.memory_id);
         scene.source_session_id = Some("second");
-        let second = store.write_passive_memory(&scene, None, SemanticAction::Reuse(&old.memory_id)).unwrap();
+        let second = store
+            .write_passive_memory(&scene, None, SemanticAction::Reuse(&old.memory_id))
+            .unwrap();
         assert_ne!(first.memory_id, second.memory_id);
         assert_ne!(second.memory_id, old.memory_id);
-        let graph = store.load_graph_snapshot(&crate::config::EmbeddingConfig::default().index()).unwrap();
-        assert_eq!(graph.memories.iter().find(|row| row.id == old.memory_id).unwrap().valid_to, None);
+        let graph = store
+            .load_graph_snapshot(&crate::config::EmbeddingConfig::default().index())
+            .unwrap();
+        assert_eq!(
+            graph
+                .memories
+                .iter()
+                .find(|row| row.id == old.memory_id)
+                .unwrap()
+                .valid_to,
+            None
+        );
     }
 
     #[test]
     fn old_inferred_scene_notes_are_session_local_when_read() {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         let line = "[PC5D] F:本次仅用模拟接口验证跳转。";
-        let raw = format!("本次仅用模拟接口验证跳转。{EXTRACTED_EVIDENCE_MARKER}本次仅用模拟接口验证跳转。");
+        let raw = format!(
+            "本次仅用模拟接口验证跳转。{EXTRACTED_EVIDENCE_MARKER}本次仅用模拟接口验证跳转。"
+        );
         let mut input = fact(line, "same-project");
         input.source_session_id = Some("original-session");
         input.raw_content = &raw;
         let keywords = ["跳转".to_owned()];
         input.keywords = &keywords;
-        let item = store.write_passive_memory(&input, None, SemanticAction::Insert).unwrap();
-        let graph = store.load_graph_snapshot(&crate::config::EmbeddingConfig::default().index()).unwrap();
+        let item = store
+            .write_passive_memory(&input, None, SemanticAction::Insert)
+            .unwrap();
+        let graph = store
+            .load_graph_snapshot(&crate::config::EmbeddingConfig::default().index())
+            .unwrap();
         assert_eq!(graph.memories[0].scope, "session");
         assert!(graph.memories[0].compact_line.starts_with("[S"));
-        assert!(store.session_chain("original-session", 0).unwrap().unwrap().memories[0].line.starts_with("[S"));
-        assert!(store.continuation_evidence("original-session", now_ts()).unwrap().is_empty());
-        assert_eq!(store.find_distill_clusters(1).unwrap()[0].1[0].scope, "session");
-        assert_eq!(store.history_text(&item.memory_id).unwrap().unwrap().line, line);
+        assert!(store
+            .session_chain("original-session", 0)
+            .unwrap()
+            .unwrap()
+            .memories[0]
+            .line
+            .starts_with("[S"));
+        assert!(store
+            .continuation_evidence("original-session", now_ts())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.find_distill_clusters(1).unwrap()[0].1[0].scope,
+            "session"
+        );
+        assert_eq!(
+            store.history_text(&item.memory_id).unwrap().unwrap().line,
+            line
+        );
     }
 
     #[test]
@@ -409,9 +471,14 @@ mod tests {
         old_vector[0] = 1.0;
         let old_id = {
             let store = SqliteStore::open(&path).unwrap();
-            let id = store.write_passive_memory(
-                &fact("[PC5D] F:Remember the old port.", workspace), None, SemanticAction::Insert,
-            ).unwrap().memory_id;
+            let id = store
+                .write_passive_memory(
+                    &fact("[PC5D] F:Remember the old port.", workspace),
+                    None,
+                    SemanticAction::Insert,
+                )
+                .unwrap()
+                .memory_id;
             let conn = store.conn.lock().unwrap();
             conn.execute_batch(
                 "DROP TABLE memory_embeddings;
@@ -420,7 +487,8 @@ mod tests {
                      model_key TEXT NOT NULL,
                      embedding BLOB NOT NULL CHECK (length(embedding) = 16384)
                  );",
-            ).unwrap();
+            )
+            .unwrap();
             super::write_embedding(&conn, &id, "old-model", &old_vector).unwrap();
             id
         };
@@ -428,13 +496,28 @@ mod tests {
             let store = SqliteStore::open(&path).unwrap();
             let mut new_vector = vec![0.0; 1024];
             new_vector[1] = 1.0;
-            let new = store.write_passive_memory(
-                &fact("[PC5D] F:Record the new port.", workspace),
-                Some(("new-model", &new_vector)), SemanticAction::Insert,
-            ).unwrap();
+            let new = store
+                .write_passive_memory(
+                    &fact("[PC5D] F:Record the new port.", workspace),
+                    Some(("new-model", &new_vector)),
+                    SemanticAction::Insert,
+                )
+                .unwrap();
             let key = workspace_hash(Some(workspace)).unwrap();
-            assert_eq!(store.nearest_project_memories(&key, "old-model", &old_vector).unwrap()[0].id, old_id);
-            assert_eq!(store.nearest_project_memories(&key, "new-model", &new_vector).unwrap()[0].id, new.memory_id);
+            assert_eq!(
+                store
+                    .nearest_project_memories(&key, "old-model", &old_vector)
+                    .unwrap()[0]
+                    .id,
+                old_id
+            );
+            assert_eq!(
+                store
+                    .nearest_project_memories(&key, "new-model", &new_vector)
+                    .unwrap()[0]
+                    .id,
+                new.memory_id
+            );
         }
         std::fs::remove_file(path).unwrap();
     }

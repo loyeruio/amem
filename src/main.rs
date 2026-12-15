@@ -310,11 +310,33 @@ async fn main() -> Result<()> {
     if let Commands::Open { port } = command {
         return cli::workspace::open(cli.config, port).await;
     }
-    if let Commands::InstallMcp { agent, dry_run, data_dir, port, compact, print_json } = &command {
-        return cli::mcp_install::install(*agent, *dry_run, cli.config.as_deref(), data_dir.as_deref(), *port, *compact, *print_json);
+    if let Commands::InstallMcp {
+        agent,
+        dry_run,
+        data_dir,
+        port,
+        compact,
+        print_json,
+    } = &command
+    {
+        return cli::mcp_install::install(
+            *agent,
+            *dry_run,
+            cli.config.as_deref(),
+            data_dir.as_deref(),
+            *port,
+            *compact,
+            *print_json,
+        );
     }
     let cfg = match (&command, cli.config) {
-        (Commands::Machine { .. } | Commands::Install { .. } | Commands::Data { .. } | Commands::MergeArchive { .. }, _) => config::AppConfig::default(),
+        (
+            Commands::Machine { .. }
+            | Commands::Install { .. }
+            | Commands::Data { .. }
+            | Commands::MergeArchive { .. },
+            _,
+        ) => config::AppConfig::default(),
         (_, Some(path)) => {
             let cfg = config::load_config_from(&path)?;
             config::ensure_layout(&cfg)?;
@@ -324,8 +346,14 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Up { .. } | Commands::Open { .. } => unreachable!("handled before loading the daemon configuration"),
-        Commands::MergeArchive { archive, target, apply } => cli::archive::merge(&archive, &target, apply),
+        Commands::Up { .. } | Commands::Open { .. } => {
+            unreachable!("handled before loading the daemon configuration")
+        }
+        Commands::MergeArchive {
+            archive,
+            target,
+            apply,
+        } => cli::archive::merge(&archive, &target, apply),
         Commands::Machine { action } => match action {
             MachineAction::Enroll {
                 hub,
@@ -412,9 +440,11 @@ async fn main() -> Result<()> {
             HistoryAction::Import { input } => collector::history::import(input.as_deref()),
             HistoryAction::Optimize => collector::history::optimize(),
             HistoryAction::Clean { apply } => collector::history::clean(apply),
-            HistoryAction::Wiki { jobs, limit, index_only } => {
-                wiki::history::build(&cfg, jobs, limit, index_only).await
-            }
+            HistoryAction::Wiki {
+                jobs,
+                limit,
+                index_only,
+            } => wiki::history::build(&cfg, jobs, limit, index_only).await,
         },
     }
 }

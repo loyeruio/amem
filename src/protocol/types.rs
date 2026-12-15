@@ -187,11 +187,17 @@ fn shown_path(path: &str) -> std::borrow::Cow<'_, str> {
     path.into()
 }
 
-fn display_workspace<S: serde::Serializer>(value: &Option<String>, out: S) -> Result<S::Ok, S::Error> {
+fn display_workspace<S: serde::Serializer>(
+    value: &Option<String>,
+    out: S,
+) -> Result<S::Ok, S::Error> {
     value.as_deref().map(shown_path).serialize(out)
 }
 
-pub(crate) fn display_roots<S: serde::Serializer>(values: &[String], out: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn display_roots<S: serde::Serializer>(
+    values: &[String],
+    out: S,
+) -> Result<S::Ok, S::Error> {
     out.collect_seq(values.iter().map(|path| shown_path(path)))
 }
 
@@ -225,9 +231,16 @@ pub struct ContinuationChoice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ContinuationContext {
-    Resume { session: SessionSummary },
-    Clarify { question: String, choices: Vec<ContinuationChoice> },
-    Missing { question: String },
+    Resume {
+        session: SessionSummary,
+    },
+    Clarify {
+        question: String,
+        choices: Vec<ContinuationChoice>,
+    },
+    Missing {
+        question: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,14 +550,27 @@ mod path_display_tests {
     use super::*;
     #[test]
     fn session_output_only_normalizes_absolute_windows_volume_letters() {
-        for (native, display) in [(r"e:\Work\Foo", r"E:\Work\Foo"), ("d:/dev","D:/dev"),
-            ("e:file","e:file"), ("/mnt/e/x","/mnt/e/x"), (r"\\host\share",r"\\host\share")] {
+        for (native, display) in [
+            (r"e:\Work\Foo", r"E:\Work\Foo"),
+            ("d:/dev", "D:/dev"),
+            ("e:file", "e:file"),
+            ("/mnt/e/x", "/mnt/e/x"),
+            (r"\\host\share", r"\\host\share"),
+        ] {
             let session = SessionSummary {
-                session_id: "a".into(), agent_product:"test".into(), workspace_path:Some(native.into()),
-                mission:String::new(),rolling_digest:String::new(),status:"idle".into(),last_active_at:1,
+                session_id: "a".into(),
+                agent_product: "test".into(),
+                workspace_path: Some(native.into()),
+                mission: String::new(),
+                rolling_digest: String::new(),
+                status: "idle".into(),
+                last_active_at: 1,
             };
-            assert_eq!(serde_json::to_value(&session).unwrap()["workspace_path"],display);
-            assert_eq!(session.workspace_path.as_deref(),Some(native));
+            assert_eq!(
+                serde_json::to_value(&session).unwrap()["workspace_path"],
+                display
+            );
+            assert_eq!(session.workspace_path.as_deref(), Some(native));
         }
     }
 }

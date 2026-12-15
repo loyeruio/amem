@@ -89,11 +89,7 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-pub fn spawn_wiki_watcher(
-    cfg: AppConfig,
-    store: SqliteStore,
-    graph: Arc<RwLock<NeuronGraph>>,
-) {
+pub fn spawn_wiki_watcher(cfg: AppConfig, store: SqliteStore, graph: Arc<RwLock<NeuronGraph>>) {
     if !cfg.wiki.watch_fs {
         return;
     }

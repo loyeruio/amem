@@ -42,8 +42,10 @@ pub struct EdgeLink {
 
 impl EdgeLink {
     pub(crate) fn binding_id(&self) -> String {
-        crate::config::sha256_hex(&format!("{}\n{}\n{}\n{}", self.hub, self.identity.user_id,
-            self.identity.machine_id, self.identity.machine_key))
+        crate::config::sha256_hex(&format!(
+            "{}\n{}\n{}\n{}",
+            self.hub, self.identity.user_id, self.identity.machine_id, self.identity.machine_key
+        ))
     }
 
     // Independent Hubs may allocate identical machine IDs. Preserve the
@@ -57,8 +59,10 @@ impl EdgeLink {
 
     pub(crate) fn preview(&self) -> Result<serde_json::Value> {
         let count = Replication::open(&db_path())?.pending_count(&self.cursor_key())?;
-        Ok(json!({"hub":self.hub, "account":self.identity.user_id, "machine":self.identity.machine_id,
-            "binding": self.binding_id(), "pending":count.min(1000), "more":count>1000}))
+        Ok(
+            json!({"hub":self.hub, "account":self.identity.user_id, "machine":self.identity.machine_id,
+            "binding": self.binding_id(), "pending":count.min(1000), "more":count>1000}),
+        )
     }
 
     // Pause waits only for an in-flight request. A pending writer has priority
@@ -67,7 +71,9 @@ impl EdgeLink {
         let permit = self.sending.read().await;
         if *permit && load().is_ok_and(|active| active.binding_id() == self.binding_id()) {
             Some(permit)
-        } else { None }
+        } else {
+            None
+        }
     }
 }
 
@@ -137,7 +143,10 @@ pub fn unbind() -> Result<()> {
         return Ok(());
     }
     fs::remove_file(&path)?;
-    println!("Removed local Hub binding ({}). You can now re-run `amem machine enroll`.", path.display());
+    println!(
+        "Removed local Hub binding ({}). You can now re-run `amem machine enroll`.",
+        path.display()
+    );
     Ok(())
 }
 
@@ -145,7 +154,10 @@ pub async fn enroll(hub: &str, code: &str, allow_insecure_http: bool) -> Result<
     let allow_http = allow_insecure_http || env_allow_insecure_http();
     let hub = hub_url(hub, allow_http)?;
     let path = binding();
-    ensure!(!path.exists(), "This data directory is already paired (run `amem machine unbind` first to re-pair)");
+    ensure!(
+        !path.exists(),
+        "This data directory is already paired (run `amem machine unbind` first to re-pair)"
+    );
     fs::create_dir_all(data_dir())?;
     let sequence_base = Some(Replication::frontier(&db_path())?);
     let identity: MachineSecret = transport()?.post(format!("{hub}/v1/machines/enroll"))
@@ -170,27 +182,49 @@ pub async fn enroll(hub: &str, code: &str, allow_insecure_http: bool) -> Result<
     Ok(())
 }
 
-pub(crate) async fn fetch_model_defaults(link: &EdgeLink, config_path: &Path, cfg: &mut AppConfig) -> Result<Vec<&'static str>> {
+pub(crate) async fn fetch_model_defaults(
+    link: &EdgeLink,
+    config_path: &Path,
+    cfg: &mut AppConfig,
+) -> Result<Vec<&'static str>> {
     let local = if config_path.exists() {
         serde_yaml::from_slice::<serde_yaml::Value>(&fs::read(config_path)?)?
     } else {
         serde_yaml::Value::Null
     };
-    if ["llm", "embedding", "reranker"].iter().all(|group| local.get(*group).is_some()) {
+    if ["llm", "embedding", "reranker"]
+        .iter()
+        .all(|group| local.get(*group).is_some())
+    {
         return Ok(Vec::new());
     }
     let url = format!("{}/v1/machines/model-config", link.hub);
     let parsed = Url::parse(&url)?;
-    ensure!(parsed.scheme() == "https" || crate::embedding::openai_compat::is_loopback_model_url(&url),
-        "Hub model credentials require HTTPS or a loopback Hub");
-    let response = transport()?.get(parsed).bearer_auth(&link.identity.machine_key).send().await?;
-    if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
+    ensure!(
+        parsed.scheme() == "https" || crate::embedding::openai_compat::is_loopback_model_url(&url),
+        "Hub model credentials require HTTPS or a loopback Hub"
+    );
+    let response = transport()?
+        .get(parsed)
+        .bearer_auth(&link.identity.machine_key)
+        .send()
+        .await?;
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) {
         return Ok(Vec::new());
     }
     let mut settings: super::UserModelSettings = response.error_for_status()?.json().await?;
-    if local.get("llm").is_some() { settings.llm = None; }
-    if local.get("embedding").is_some() { settings.embedding = None; }
-    if local.get("reranker").is_some() { settings.reranker = None; }
+    if local.get("llm").is_some() {
+        settings.llm = None;
+    }
+    if local.get("embedding").is_some() {
+        settings.embedding = None;
+    }
+    if local.get("reranker").is_some() {
+        settings.reranker = None;
+    }
     let mut supplied = Vec::new();
     macro_rules! isolate {
         ($name:ident) => {
@@ -266,7 +300,9 @@ async fn sync_once(
     allowed: &AtomicBool,
     state: &AppState,
 ) -> Result<()> {
-    let Some(permit) = link.permit().await else { return Ok(()) };
+    let Some(permit) = link.permit().await else {
+        return Ok(());
+    };
     let machine = &link.cursor_key();
     let base = link.sequence_base.unwrap_or(0);
     let key = &link.identity.machine_key;
@@ -293,13 +329,20 @@ async fn sync_once(
 
     for _ in 0..40 {
         let (pushed, _) = replication.cursors(machine)?;
-        ensure!(pushed >= base, "sync cursor belongs to a previous registration");
+        ensure!(
+            pushed >= base,
+            "sync cursor belongs to a previous registration"
+        );
         let mut pending = replication.outgoing(pushed)?;
         let Some(last) = pending.last().map(|entry| entry.seq) else {
             break;
         };
-        for event in &mut pending { event.seq -= base; }
-        let Some(_permit) = link.permit().await else { return Ok(()) };
+        for event in &mut pending {
+            event.seq -= base;
+        }
+        let Some(_permit) = link.permit().await else {
+            return Ok(());
+        };
         let ack: PushResult = http
             .post(format!("{}/v1/sync/push", link.hub))
             .bearer_auth(key)
@@ -318,7 +361,9 @@ async fn sync_once(
 
     for _ in 0..8 {
         let (_, cursor) = replication.cursors(machine)?;
-        let Some(permit) = link.permit().await else { return Ok(()) };
+        let Some(permit) = link.permit().await else {
+            return Ok(());
+        };
         let page: Page = http
             .get(format!("{}/v1/sync/pull", link.hub))
             .bearer_auth(key)
@@ -338,9 +383,7 @@ async fn sync_once(
                 .write()
                 .map_err(|_| anyhow::anyhow!("graph lock poisoned"))?;
             *graph = NeuronGraph::from_snapshot(
-                state
-                    .store
-                    .load_graph_snapshot(state.embedder.index())?,
+                state.store.load_graph_snapshot(state.embedder.index())?,
             );
             state
                 .telemetry

@@ -1,7 +1,9 @@
 use super::memory_gate;
 use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
 use crate::engine::compressor::{build_compact_code, format_compact_line};
-use crate::engine::memory_scope::{specific_to_scene, workspace_is_known, EXTRACTED_EVIDENCE_MARKER};
+use crate::engine::memory_scope::{
+    specific_to_scene, workspace_is_known, EXTRACTED_EVIDENCE_MARKER,
+};
 use crate::quality::{contains_keyword, is_discovery_keyword, is_noise, redact};
 use crate::storage::sqlite::{MemoryInput, SemanticAction, SqliteStore};
 use anyhow::{ensure, Context, Result};
@@ -69,14 +71,21 @@ impl Window {
                 continue;
             }
             let safe = redact(&raw);
-            let text: String = fold_long_blocks(&safe).chars().take(MAX_CHUNK_CHARS).collect();
+            let text: String = fold_long_blocks(&safe)
+                .chars()
+                .take(MAX_CHUNK_CHARS)
+                .collect();
             if text.is_empty() {
                 continue;
             }
-            let index = self.chunks.iter().position(|chunk| chunk == &text).unwrap_or_else(|| {
-                self.chunks.push(text);
-                self.chunks.len() - 1
-            });
+            let index = self
+                .chunks
+                .iter()
+                .position(|chunk| chunk == &text)
+                .unwrap_or_else(|| {
+                    self.chunks.push(text);
+                    self.chunks.len() - 1
+                });
             if user && !self.user_sources.contains(&index) {
                 self.user_sources.push(index);
             }
@@ -96,14 +105,22 @@ fn fold_long_blocks(text: &str) -> std::borrow::Cow<'_, str> {
         return text.into();
     }
     static FENCE: OnceLock<Regex> = OnceLock::new();
-    FENCE.get_or_init(|| Regex::new(r"(?ms)^```[^\r\n]*\r?\n.*?^```[ \t]*\r?$").unwrap())
+    FENCE
+        .get_or_init(|| Regex::new(r"(?ms)^```[^\r\n]*\r?\n.*?^```[ \t]*\r?$").unwrap())
         .replace_all(text, |captures: &regex::Captures<'_>| {
             let block = &captures[0];
             if block.chars().take(641).count() <= 640 {
                 return block.to_owned();
             }
             let start: String = block.chars().take(310).collect();
-            let end: String = block.chars().rev().take(310).collect::<Vec<_>>().into_iter().rev().collect();
+            let end: String = block
+                .chars()
+                .rev()
+                .take(310)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             format!("{start}\n[…]\n{end}")
         })
 }
@@ -142,10 +159,17 @@ struct Candidate {
 
 impl Candidate {
     fn storage_scope(&self, workspace: Option<&str>) -> &'static str {
-        if self.scope.as_deref() == Some("project") && workspace_is_known(workspace)
+        if self.scope.as_deref() == Some("project")
+            && workspace_is_known(workspace)
             && self.context.is_some()
-            && ![Some(self.fact.as_str()), self.context.as_deref(), Some(self.evidence.as_str())]
-                .into_iter().flatten().any(specific_to_scene)
+            && ![
+                Some(self.fact.as_str()),
+                self.context.as_deref(),
+                Some(self.evidence.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .any(specific_to_scene)
         {
             "project"
         } else {
@@ -216,19 +240,27 @@ fn validate(text: &str, sources: &[String], user_text: &[String]) -> Result<Vec<
                 candidate.context.as_deref().unwrap_or_default(),
                 candidate.gotcha.as_deref().unwrap_or_default(),
                 evidence,
-            ].join("\n").to_lowercase();
+            ]
+            .join("\n")
+            .to_lowercase();
             let mut seen = HashSet::new();
-            let mut keywords: Vec<_> = candidate.keywords.into_iter()
+            let mut keywords: Vec<_> = candidate
+                .keywords
+                .into_iter()
                 .map(|word| redact(word.trim().trim_matches('`')).into_owned())
                 .filter(|word| {
-                    if !is_discovery_keyword(word) { return false; }
+                    if !is_discovery_keyword(word) {
+                        return false;
+                    }
                     let normalized = word.to_lowercase();
                     contains_keyword(&supported, &normalized) && seen.insert(normalized)
                 })
                 .collect();
             prefer_user_keywords(&mut keywords, user_text);
             candidate.keywords = keywords;
-            let verbatim_fact = candidate.fact.trim_end_matches(['。', '.', '！', '!', '？', '?']);
+            let verbatim_fact = candidate
+                .fact
+                .trim_end_matches(['。', '.', '！', '!', '？', '?']);
             if candidate.keywords.is_empty() && !origin.contains(verbatim_fact) {
                 return None;
             }
@@ -240,8 +272,12 @@ fn validate(text: &str, sources: &[String], user_text: &[String]) -> Result<Vec<
 fn prefer_user_keywords(keywords: &mut Vec<String>, user_text: &[String]) {
     keywords.sort_by_cached_key(|word| {
         let normalized = word.to_lowercase();
-        (!crate::quality::is_topic_keyword(word),
-         !user_text.iter().any(|text| contains_keyword(text, &normalized)))
+        (
+            !crate::quality::is_topic_keyword(word),
+            !user_text
+                .iter()
+                .any(|text| contains_keyword(text, &normalized)),
+        )
     });
     keywords.truncate(5);
 }
@@ -251,11 +287,20 @@ fn grounded(candidate: &Candidate, origin: &str, evidence: &str, sources: &[Stri
     let pattern = TOKEN.get_or_init(|| {
         Regex::new(r"[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*").expect("valid evidence token regex")
     });
-    let origin_terms: HashSet<_> = pattern.find_iter(origin)
-        .map(|item| item.as_str().to_ascii_lowercase()).collect();
-    let fields = [Some(candidate.fact.as_str()), candidate.context.as_deref(), candidate.gotcha.as_deref()];
-    let all_anchors_present = fields.into_iter().flatten()
-        .flat_map(|field| pattern.find_iter(field)).all(|item| {
+    let origin_terms: HashSet<_> = pattern
+        .find_iter(origin)
+        .map(|item| item.as_str().to_ascii_lowercase())
+        .collect();
+    let fields = [
+        Some(candidate.fact.as_str()),
+        candidate.context.as_deref(),
+        candidate.gotcha.as_deref(),
+    ];
+    let all_anchors_present = fields
+        .into_iter()
+        .flatten()
+        .flat_map(|field| pattern.find_iter(field))
+        .all(|item| {
             let token = item.as_str();
             let has_digit = token.bytes().any(|c| c.is_ascii_digit());
             let proper_name = token.len() >= 3 && token.bytes().any(|c| c.is_ascii_uppercase());
@@ -263,38 +308,75 @@ fn grounded(candidate: &Candidate, origin: &str, evidence: &str, sources: &[Stri
             !(has_digit || proper_name || identifier)
                 || origin_terms.contains(&token.to_ascii_lowercase())
         });
-    let bridge = ["同一个问题", "都由", "均由", "共同导致", "同时导致", "一并解决"];
-    let crosses_source = candidate.keywords.iter().map(|word| word.trim()).any(|word| {
-        word.chars().take(3).count() >= 3 && candidate.fact.contains(word)
-            && !origin.contains(word) && sources.iter().any(|source| source.contains(word))
-    });
-    all_anchors_present && !crosses_source && bridge.iter().all(|marker| {
-        !candidate.fact.contains(marker) || evidence.contains(marker)
-    })
+    let bridge = [
+        "同一个问题",
+        "都由",
+        "均由",
+        "共同导致",
+        "同时导致",
+        "一并解决",
+    ];
+    let crosses_source = candidate
+        .keywords
+        .iter()
+        .map(|word| word.trim())
+        .any(|word| {
+            word.chars().take(3).count() >= 3
+                && candidate.fact.contains(word)
+                && !origin.contains(word)
+                && sources.iter().any(|source| source.contains(word))
+        });
+    all_anchors_present
+        && !crosses_source
+        && bridge
+            .iter()
+            .all(|marker| !candidate.fact.contains(marker) || evidence.contains(marker))
 }
 
 pub(crate) fn extraction_prompt(llm: &LlmClient) -> String {
     let instructions = llm.prompt_source().read();
     let language = instructions.language;
-    format!("{}\n{}\n\n{}\n{}\n\n{}\n{}",
-        language.text("Conversation extraction", "会话提炼"), instructions.extraction,
-        language.text("Writing memories", "写入记忆"), instructions.memory,
-        language.text("Output requirements", "输出要求"), language.text(OUTPUT_FORMAT_EN, OUTPUT_FORMAT))
+    format!(
+        "{}\n{}\n\n{}\n{}\n\n{}\n{}",
+        language.text("Conversation extraction", "会话提炼"),
+        instructions.extraction,
+        language.text("Writing memories", "写入记忆"),
+        instructions.memory,
+        language.text("Output requirements", "输出要求"),
+        language.text(OUTPUT_FORMAT_EN, OUTPUT_FORMAT)
+    )
 }
 
 fn extraction_input(chunks: &[String], user_sources: &[usize], offset: usize) -> String {
-    chunks.iter().enumerate().map(|(index, chunk)| {
-        let speaker = if user_sources.contains(&(offset + index)) { " [User]" } else { "" };
-        format!("[{}]{speaker} {chunk}", index + 1)
-    })
-        .collect::<Vec<_>>().join("\n\n")
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, chunk)| {
+            let speaker = if user_sources.contains(&(offset + index)) {
+                " [User]"
+            } else {
+                ""
+            };
+            format!("[{}]{speaker} {chunk}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub(crate) fn estimate_extraction(prompt: &str, window: &Window) -> (u64, u64, u64) {
-    window.windows().enumerate().fold((0, 0, 0), |(requests, tokens, chunks), (index, batch)| {
-        (requests + 1, tokens.saturating_add(crate::embedding::openai_compat::request_input_estimate(
-            prompt, &extraction_input(batch, &window.user_sources, index * MAX_CHUNKS))), chunks + batch.len() as u64)
-    })
+    window
+        .windows()
+        .enumerate()
+        .fold((0, 0, 0), |(requests, tokens, chunks), (index, batch)| {
+            (
+                requests + 1,
+                tokens.saturating_add(crate::embedding::openai_compat::request_input_estimate(
+                    prompt,
+                    &extraction_input(batch, &window.user_sources, index * MAX_CHUNKS),
+                )),
+                chunks + batch.len() as u64,
+            )
+        })
 }
 
 pub(crate) async fn process(
@@ -317,23 +399,44 @@ pub(crate) async fn process(
         );
         let offset = index * MAX_CHUNKS;
         let input = extraction_input(chunks, &window.user_sources, offset);
-        let user_text: Vec<_> = window.user_sources.iter().filter_map(|source| {
-            chunks.get(source.checked_sub(offset)?).map(|text| text.to_lowercase())
-        }).collect();
+        let user_text: Vec<_> = window
+            .user_sources
+            .iter()
+            .filter_map(|source| {
+                chunks
+                    .get(source.checked_sub(offset)?)
+                    .map(|text| text.to_lowercase())
+            })
+            .collect();
         let config = llm.configuration();
         let project_key = crate::config::workspace_hash(window.workspace.as_deref());
         let cache_key = crate::config::sha256_hex(&serde_json::to_string(&(
-            "extraction-v1", &config.base_url, &config.model, config.max_tokens, config.temperature,
-            &project_key, &window.session_id, &prompt, &input,
+            "extraction-v1",
+            &config.base_url,
+            &config.model,
+            config.max_tokens,
+            config.temperature,
+            &project_key,
+            &window.session_id,
+            &prompt,
+            &input,
         ))?);
-        let cached = store.cached_extraction(&cache_key).ok().flatten()
+        let cached = store
+            .cached_extraction(&cache_key)
+            .ok()
+            .flatten()
             .and_then(|response| validate(&response, chunks, &user_text).ok());
         let candidates = if let Some(candidates) = cached {
             crate::embedding::openai_compat::record_local_cache_hit();
             candidates
         } else {
-            let key = format!("amem-extraction-v1-{}", project_key.as_deref().unwrap_or("unassigned"));
-            let response = llm.complete_with_cache_key(&prompt, &input, Some(&key)).await?;
+            let key = format!(
+                "amem-extraction-v1-{}",
+                project_key.as_deref().unwrap_or("unassigned")
+            );
+            let response = llm
+                .complete_with_cache_key(&prompt, &input, Some(&key))
+                .await?;
             let candidates = validate(&response, chunks, &user_text)?;
             if allowed.is_none_or(|capture| capture.load(Ordering::Relaxed)) {
                 if let Err(error) = store.cache_extraction(&cache_key, &redact(&response)) {
@@ -342,82 +445,122 @@ pub(crate) async fn process(
             }
             candidates
         };
-        let prepared = candidates.into_iter().map(|candidate| {
-            let scope = candidate.storage_scope(window.workspace.as_deref());
-            let (domain, kind) = match candidate.kind {
-                Kind::Fix => ("code", "fix"),
-                Kind::Decision => ("arch", "decision"),
-                Kind::Preference => ("pref", "rule"),
-            };
-            let code = build_compact_code(scope, domain, 0.6, kind);
-            let line = format_compact_line(
-                &code,
-                &candidate.fact,
-                candidate.context.as_deref(),
-                candidate.gotcha.as_deref(),
-                None,
-            );
-            let evidence = format!(
-                "{}{EXTRACTED_EVIDENCE_MARKER}{}",
-                candidate.fact,
-                redact(candidate.evidence.trim())
-            );
-            (candidate, scope, code, line, evidence)
-        }).collect::<Vec<_>>();
-        let drafts = prepared.iter().map(|(candidate, scope, code, line, evidence)| {
-            memory_gate::Draft {
-                input: MemoryInput {
-                    compact_code: code,
-                    compact_line: line,
-                    raw_content: evidence,
-                    scope,
-                    workspace_path: window.workspace.as_deref(),
-                    source_agent: &window.agent,
-                    source_session_id: Some(&window.session_id),
-                    ingest_mode: "passive",
-                    importance: 0.6,
-                    keywords: &candidate.keywords,
+        let prepared = candidates
+            .into_iter()
+            .map(|candidate| {
+                let scope = candidate.storage_scope(window.workspace.as_deref());
+                let (domain, kind) = match candidate.kind {
+                    Kind::Fix => ("code", "fix"),
+                    Kind::Decision => ("arch", "decision"),
+                    Kind::Preference => ("pref", "rule"),
+                };
+                let code = build_compact_code(scope, domain, 0.6, kind);
+                let line = format_compact_line(
+                    &code,
+                    &candidate.fact,
+                    candidate.context.as_deref(),
+                    candidate.gotcha.as_deref(),
+                    None,
+                );
+                let evidence = format!(
+                    "{}{EXTRACTED_EVIDENCE_MARKER}{}",
+                    candidate.fact,
+                    redact(candidate.evidence.trim())
+                );
+                (candidate, scope, code, line, evidence)
+            })
+            .collect::<Vec<_>>();
+        let drafts = prepared
+            .iter()
+            .map(
+                |(candidate, scope, code, line, evidence)| memory_gate::Draft {
+                    input: MemoryInput {
+                        compact_code: code,
+                        compact_line: line,
+                        raw_content: evidence,
+                        scope,
+                        workspace_path: window.workspace.as_deref(),
+                        source_agent: &window.agent,
+                        source_session_id: Some(&window.session_id),
+                        ingest_mode: "passive",
+                        importance: 0.6,
+                        keywords: &candidate.keywords,
+                    },
+                    fact: &candidate.fact,
+                    source: &chunks[candidate.source - 1],
+                    quote: &candidate.evidence,
                 },
-                fact: &candidate.fact,
-                source: &chunks[candidate.source - 1],
-                quote: &candidate.evidence,
-            }
-        }).collect::<Vec<_>>();
+            )
+            .collect::<Vec<_>>();
         inserted += memory_gate::write_batch(store, embedder, llm, &drafts, allowed).await?;
     }
     Ok(inserted)
 }
 
 /// Keep narrowly scoped, verbatim evidence when a personal library has no extraction model.
-pub(crate) fn process_offline(store: &SqliteStore, window: &Window, allowed: Option<&AtomicBool>) -> Result<usize> {
+pub(crate) fn process_offline(
+    store: &SqliteStore,
+    window: &Window,
+    allowed: Option<&AtomicBool>,
+) -> Result<usize> {
     let scope = "session";
     let code = build_compact_code(scope, "code", 0.55, "decision");
     let mut count = 0;
-    let user_text: Vec<_> = window.user_sources.iter().filter_map(|&source| {
-        window.chunks.get(source).map(|text| text.to_lowercase())
-    }).collect();
+    let user_text: Vec<_> = window
+        .user_sources
+        .iter()
+        .filter_map(|&source| window.chunks.get(source).map(|text| text.to_lowercase()))
+        .collect();
     let candidates = window.chunks.iter().rev().filter_map(|chunk| {
         chunk.lines().find_map(|line| {
             let text = line.trim();
             let normalized = text.to_lowercase();
-            let grounded = ["根因", "决定", "已验证", "测试通过", "复测通过", "root cause", "verified", "decision:", "tests passed"]
-                .iter().any(|marker| normalized.contains(marker));
-            (grounded && (12..=300).contains(&text.chars().take(301).count()) && !is_noise(text)).then_some(text)
+            let grounded = [
+                "根因",
+                "决定",
+                "已验证",
+                "测试通过",
+                "复测通过",
+                "root cause",
+                "verified",
+                "decision:",
+                "tests passed",
+            ]
+            .iter()
+            .any(|marker| normalized.contains(marker));
+            (grounded && (12..=300).contains(&text.chars().take(301).count()) && !is_noise(text))
+                .then_some(text)
         })
     });
     for fact in candidates.take(3) {
-        ensure!(allowed.is_none_or(|capture| capture.load(Ordering::Relaxed)), "passive capture paused");
+        ensure!(
+            allowed.is_none_or(|capture| capture.load(Ordering::Relaxed)),
+            "passive capture paused"
+        );
         let mut keywords = crate::engine::lexical::keyword_terms(fact).unwrap_or_default();
-        if keywords.is_empty() { continue; }
+        if keywords.is_empty() {
+            continue;
+        }
         keywords.retain(|word| is_discovery_keyword(word));
         prefer_user_keywords(&mut keywords, &user_text);
         let line = format_compact_line(&code, fact, None, None, None);
         let raw = format!("{fact}{EXTRACTED_EVIDENCE_MARKER}{fact}");
-        let result = store.write_passive_memory(&MemoryInput {
-            compact_code: &code, compact_line: &line, raw_content: &raw, scope,
-            workspace_path: window.workspace.as_deref(), source_agent: &window.agent,
-            source_session_id: Some(&window.session_id), ingest_mode: "passive", importance: 0.55, keywords: &keywords,
-        }, None, SemanticAction::Insert)?;
+        let result = store.write_passive_memory(
+            &MemoryInput {
+                compact_code: &code,
+                compact_line: &line,
+                raw_content: &raw,
+                scope,
+                workspace_path: window.workspace.as_deref(),
+                source_agent: &window.agent,
+                source_session_id: Some(&window.session_id),
+                ingest_mode: "passive",
+                importance: 0.55,
+                keywords: &keywords,
+            },
+            None,
+            SemanticAction::Insert,
+        )?;
         count += usize::from(!result.deduplicated);
     }
     Ok(count)
@@ -457,19 +600,44 @@ mod tests {
         };
         let project = Some("project".into());
         let condition = Some("保存接口".into());
-        assert_eq!(make(project.clone(), condition.clone(), evidence).storage_scope(Some("repo")), "project");
-        assert_eq!(make(None, condition.clone(), evidence).storage_scope(Some("repo")), "session");
-        assert_eq!(make(project.clone(), None, evidence).storage_scope(Some("repo")), "session");
-        assert_eq!(make(project.clone(), condition.clone(), evidence).storage_scope(None), "session");
-        assert_eq!(make(project, condition.clone(), "本次仅用模拟接口验证 deprecated 状态。").storage_scope(Some("repo")), "session");
-        assert_eq!(make(Some("global".into()), condition, evidence).storage_scope(Some("repo")), "session");
+        assert_eq!(
+            make(project.clone(), condition.clone(), evidence).storage_scope(Some("repo")),
+            "project"
+        );
+        assert_eq!(
+            make(None, condition.clone(), evidence).storage_scope(Some("repo")),
+            "session"
+        );
+        assert_eq!(
+            make(project.clone(), None, evidence).storage_scope(Some("repo")),
+            "session"
+        );
+        assert_eq!(
+            make(project.clone(), condition.clone(), evidence).storage_scope(None),
+            "session"
+        );
+        assert_eq!(
+            make(
+                project,
+                condition.clone(),
+                "本次仅用模拟接口验证 deprecated 状态。"
+            )
+            .storage_scope(Some("repo")),
+            "session"
+        );
+        assert_eq!(
+            make(Some("global".into()), condition, evidence).storage_scope(Some("repo")),
+            "session"
+        );
     }
 
     #[test]
     fn rejects_noise_and_requires_specific_sourced_facts() {
         let sources = ["禁用 HTTP/2 后重试成功，恢复连接池请求。".to_string()];
         assert!(validate("incomplete response", &sources, &[]).is_err());
-        assert!(validate(r#"{"memories":[]}"#, &sources, &[]).unwrap().is_empty());
+        assert!(validate(r#"{"memories":[]}"#, &sources, &[])
+            .unwrap()
+            .is_empty());
         assert!(validate(r#"{"memories":[{"kind":"fix","fact":"固定连接以后报错已经消失","keywords":["error","问题"],"source":1,"evidence":"禁用 HTTP/2 后重试成功"}]}"#, &sources, &[]).unwrap().is_empty());
         assert!(validate(r#"{"memories":[{"kind":"fix","fact":"固定连接以后报错已经消失","keywords":["连接池","HTTP/2"],"source":1,"evidence":"这段证据没有出现在原始会话里"}]}"#, &sources, &[]).unwrap().is_empty());
         let accepted = validate(
@@ -481,7 +649,12 @@ mod tests {
         assert_eq!(accepted[0].keywords, ["HTTP/2", "连接池"]);
         let single = r#"{"kind":"fix","fact":"禁用 HTTP/2 后重试成功，恢复连接池请求","keywords":["HTTP/2","连接池"],"source":1,"evidence":"禁用 HTTP/2 后重试成功"}"#;
         assert_eq!(validate(single, &sources, &[]).unwrap().len(), 1);
-        assert_eq!(validate(&format!("[{single}]"), &sources, &[]).unwrap().len(), 1);
+        assert_eq!(
+            validate(&format!("[{single}]"), &sources, &[])
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -490,17 +663,38 @@ mod tests {
             "TokenOps 的 P99 升至 5s，并发吞吐没有增加。".to_owned(),
             "文档发布前必须完成术语统一，并且复核敏感信息。".to_owned(),
         ];
-        let make = |fact: &str, keywords: &[&str]| serde_json::json!({
-            "kind": "decision", "fact": fact, "keywords": keywords, "source": 1,
-            "evidence": "TokenOps 的 P99 升至 5s"
-        }).to_string();
+        let make = |fact: &str, keywords: &[&str]| {
+            serde_json::json!({
+                "kind": "decision", "fact": fact, "keywords": keywords, "source": 1,
+                "evidence": "TokenOps 的 P99 升至 5s"
+            })
+            .to_string()
+        };
         for candidate in [
-            make("TokenOps 的 P99 升至 8s，吞吐维持不变", &["TokenOps", "P99"]),
-            make("TokenOps 的 P99 升至 5s，文档也完成了术语统一", &["TokenOps", "术语统一"]),
+            make(
+                "TokenOps 的 P99 升至 8s，吞吐维持不变",
+                &["TokenOps", "P99"],
+            ),
+            make(
+                "TokenOps 的 P99 升至 5s，文档也完成了术语统一",
+                &["TokenOps", "术语统一"],
+            ),
         ] {
             assert!(validate(&candidate, &sources, &[]).unwrap().is_empty());
         }
-        assert_eq!(validate(&make("TokenOps 的 P99 升至 5s，吞吐没有随并发增加", &["TokenOps", "P99"]), &sources, &[]).unwrap().len(), 1);
+        assert_eq!(
+            validate(
+                &make(
+                    "TokenOps 的 P99 升至 5s，吞吐没有随并发增加",
+                    &["TokenOps", "P99"]
+                ),
+                &sources,
+                &[]
+            )
+            .unwrap()
+            .len(),
+            1
+        );
     }
 
     #[test]
@@ -520,7 +714,10 @@ mod tests {
         assert!(accepted[0].keywords.is_empty());
 
         result.as_object_mut().unwrap().remove("keywords");
-        assert_eq!(validate(&result.to_string(), &sources, &[]).unwrap().len(), 1);
+        assert_eq!(
+            validate(&result.to_string(), &sources, &[]).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -534,7 +731,10 @@ mod tests {
             "keywords": ["灰度检查", "回滚方案", "发布监控", "联调验证", "测试报告", "开门前检查"],
         });
         let candidates = validate(&response.to_string(), &sources, &[said.into()]).unwrap();
-        assert_eq!(candidates[0].keywords, ["开门前检查", "灰度检查", "回滚方案", "发布监控", "联调验证"]);
+        assert_eq!(
+            candidates[0].keywords,
+            ["开门前检查", "灰度检查", "回滚方案", "发布监控", "联调验证"]
+        );
     }
 
     #[test]
@@ -543,7 +743,10 @@ mod tests {
             r#"{"session_id":"s","agent":"codex","workspace":null,"chunks":["旧证据继续按原样读取。"]}"#,
         ).unwrap();
         assert!(window.user_sources.is_empty());
-        window.append([("确认一下录屏验收方案。".into(), true), ("录屏流程验证通过。".into(), false)]);
+        window.append([
+            ("确认一下录屏验收方案。".into(), true),
+            ("录屏流程验证通过。".into(), false),
+        ]);
         let text = super::extraction_input(&window.chunks, &window.user_sources, 0);
         assert!(text.contains("[1] 旧证据"));
         assert!(text.contains("[2] [User] 确认一下录屏"));

@@ -260,8 +260,18 @@ mod tests {
         }
         assert_eq!(urls["siliconflow"], "https://api.siliconflow.cn/v1");
         assert_eq!(urls["siliconflow-intl"], "https://api.siliconflow.com/v1");
-        assert_eq!(urls["qwen"], "https://dashscope.aliyuncs.com/compatible-mode/v1");
-        for id in ["openai", "openrouter", "deepseek", "gemini", "groq", "mistral"] {
+        assert_eq!(
+            urls["qwen"],
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        );
+        for id in [
+            "openai",
+            "openrouter",
+            "deepseek",
+            "gemini",
+            "groq",
+            "mistral",
+        ] {
             assert!(urls.contains_key(id));
         }
     }

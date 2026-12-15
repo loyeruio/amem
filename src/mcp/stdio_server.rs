@@ -33,7 +33,9 @@ pub async fn run_mcp_stdio(cfg: AppConfig, compact: bool) -> Result<()> {
 
         let resp = match method {
             "initialize" => {
-                connected_harness = req["params"]["clientInfo"]["name"].as_str().and_then(client_harness);
+                connected_harness = req["params"]["clientInfo"]["name"]
+                    .as_str()
+                    .and_then(client_harness);
                 json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -66,11 +68,18 @@ pub async fn run_mcp_stdio(cfg: AppConfig, compact: bool) -> Result<()> {
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let result = if compact && !COMPACT_TOOLS.contains(&name) {
-                    Err(anyhow::anyhow!("Tool unavailable on a compact connection. Reconnect in full mode."))
+                    Err(anyhow::anyhow!(
+                        "Tool unavailable on a compact connection. Reconnect in full mode."
+                    ))
                 } else if name == "memory_submit_impression" {
-                    submit_impression(&client, args, connected_harness.as_deref()).await.and_then(safe_output)
+                    submit_impression(&client, args, connected_harness.as_deref())
+                        .await
+                        .and_then(safe_output)
                 } else {
                     dispatch_tool(&client, name, args).await
                 };
@@ -103,8 +112,8 @@ pub async fn run_mcp_stdio(cfg: AppConfig, compact: bool) -> Result<()> {
     Ok(())
 }
 
-fn mcp_error(error: &anyhow::Error, port:u16) -> String {
-    let reason = if let Some(http)=error.downcast_ref::<reqwest::Error>() {
+fn mcp_error(error: &anyhow::Error, port: u16) -> String {
+    let reason = if let Some(http) = error.downcast_ref::<reqwest::Error>() {
         if http.is_timeout() {
             format!("Amem timed out on port {port}. Check the running workspace and retry.")
         } else if http.is_connect() {
@@ -117,19 +126,32 @@ fn mcp_error(error: &anyhow::Error, port:u16) -> String {
     } else {
         error.to_string()
     };
-    format!("error: {}",crate::quality::redact(&reason))
+    format!("error: {}", crate::quality::redact(&reason))
 }
 
 const COMPACT_TOOLS: &[&str] = &[
-    "session_peek", "session_search", "session_read", "project_context", "memory_recall",
-    "memory_evidence", "memory_read_wiki", "session_save_annotation", "memory_submit_impression",
+    "session_peek",
+    "session_search",
+    "session_read",
+    "project_context",
+    "memory_recall",
+    "memory_evidence",
+    "memory_read_wiki",
+    "session_save_annotation",
+    "memory_submit_impression",
 ];
 
 fn connection_tools(compact: bool) -> Value {
     let mut definitions = tool_definitions();
     if compact {
-        definitions.as_array_mut().expect("tool list").retain(|tool|
-            tool["name"].as_str().is_some_and(|name| COMPACT_TOOLS.contains(&name)));
+        definitions
+            .as_array_mut()
+            .expect("tool list")
+            .retain(|tool| {
+                tool["name"]
+                    .as_str()
+                    .is_some_and(|name| COMPACT_TOOLS.contains(&name))
+            });
     }
     definitions
 }
@@ -139,37 +161,87 @@ fn compact_tools_have_an_explicit_allowlist_and_leave_pi_unchanged() {
     let compact = connection_tools(true);
     assert_eq!(compact.as_array().unwrap().len(), COMPACT_TOOLS.len());
     assert_eq!(connection_tools(false), tool_definitions());
-    assert!(compact.as_array().unwrap().iter().all(|tool| tool["name"] != "memory_manage"));
+    assert!(compact
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["name"] != "memory_manage"));
 }
 
 fn client_harness(name: &str) -> Option<String> {
     let name = name.trim();
-    let normalized: String = name.chars().filter(char::is_ascii_alphanumeric)
-        .flat_map(char::to_lowercase).collect();
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect();
     let known = [
-        ("codex", "codex"), ("claudecode", "claude-code"), ("workbuddy", "workbuddy"),
-        ("cursor", "cursor"), ("cline", "cline"), ("roo", "roo-code"),
-        ("trae", "trae"), ("opencode", "opencode"), ("qoder", "qoder"),
-        ("codebuddy", "codebuddy"), ("antigravity", "antigravity"), ("kiro", "kiro"),
-        ("openaicodex", "codex"), ("deepseekharness", "dsh"), ("geminicli", "gemini-cli"), ("githubcopilot", "copilot"),
-        ("googleantigravity", "antigravity"), ("qwencode", "qwen-code"), ("kimiwork", "kimi-work"),
-        ("kimicode", "kimi-code"), ("grokbuild", "grok-build"), ("openclaw", "openclaw"),
-        ("qclaw", "qclaw"), ("hermesagent", "hermes"), ("qwenwork", "qwen-work"),
-        ("piagent", "pi"), ("minimaxcode", "minimax-code"), ("mimocode", "mimo-code"),
-    ].into_iter().find_map(|(prefix, agent)| normalized.starts_with(prefix).then_some(agent));
-    if let Some(agent) = known { return Some(agent.to_owned()); }
-    if matches!(normalized.as_str(), "mcp" | "unknown" | "client" | "mcpclient" | "inspector"
-        | "modelcontextprotocolinspector" | "mcppythonclient" | "mcptypescriptclient") {
+        ("codex", "codex"),
+        ("claudecode", "claude-code"),
+        ("workbuddy", "workbuddy"),
+        ("cursor", "cursor"),
+        ("cline", "cline"),
+        ("roo", "roo-code"),
+        ("trae", "trae"),
+        ("opencode", "opencode"),
+        ("qoder", "qoder"),
+        ("codebuddy", "codebuddy"),
+        ("antigravity", "antigravity"),
+        ("kiro", "kiro"),
+        ("openaicodex", "codex"),
+        ("deepseekharness", "dsh"),
+        ("geminicli", "gemini-cli"),
+        ("githubcopilot", "copilot"),
+        ("googleantigravity", "antigravity"),
+        ("qwencode", "qwen-code"),
+        ("kimiwork", "kimi-work"),
+        ("kimicode", "kimi-code"),
+        ("grokbuild", "grok-build"),
+        ("openclaw", "openclaw"),
+        ("qclaw", "qclaw"),
+        ("hermesagent", "hermes"),
+        ("qwenwork", "qwen-work"),
+        ("piagent", "pi"),
+        ("minimaxcode", "minimax-code"),
+        ("mimocode", "mimo-code"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, agent)| normalized.starts_with(prefix).then_some(agent));
+    if let Some(agent) = known {
+        return Some(agent.to_owned());
+    }
+    if matches!(
+        normalized.as_str(),
+        "mcp"
+            | "unknown"
+            | "client"
+            | "mcpclient"
+            | "inspector"
+            | "modelcontextprotocolinspector"
+            | "mcppythonclient"
+            | "mcptypescriptclient"
+    ) {
         return None;
     }
-    if name == "千问办公" { return Some("qwen-work".into()); }
-    (name.chars().count() <= 80 && name.chars().any(char::is_alphanumeric)
-        && name.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.')))
-        .then(|| name.to_owned())
+    if name == "千问办公" {
+        return Some("qwen-work".into());
+    }
+    (name.chars().count() <= 80
+        && name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.')))
+    .then(|| name.to_owned())
 }
 
-async fn submit_impression(client: &DaemonClient, args: Value, harness: Option<&str>) -> Result<String> {
-    let author = harness.map(str::to_owned).or_else(|| args["agent_name"].as_str().and_then(client_harness));
+async fn submit_impression(
+    client: &DaemonClient,
+    args: Value,
+    harness: Option<&str>,
+) -> Result<String> {
+    let author = harness
+        .map(str::to_owned)
+        .or_else(|| args["agent_name"].as_str().and_then(client_harness));
     let mut request: AgentCommentSubmission = serde_json::from_value(args)?;
     request.client_harness = author;
     let saved = client.submit_agent_comment(&request).await?;
@@ -194,7 +266,13 @@ pub(crate) fn tool_definitions() -> Value {
     start_session["properties"]["dry_run"] = json!({"type": "boolean", "description": "Estimate the task without running a model or writing records."});
     start_session["properties"]["max_input_tokens_budget"] = json!({"type": "integer", "minimum": 1, "description": "Maximum accounted input tokens for the task."});
     let mut save_annotation = session_target.clone();
-    save_annotation["required"] = json!(["session_id", "turn_index", "source_signature", "text", "confirm"]);
+    save_annotation["required"] = json!([
+        "session_id",
+        "turn_index",
+        "source_signature",
+        "text",
+        "confirm"
+    ]);
     save_annotation["properties"]["turn_index"] = json!({"type":"integer","minimum":1});
     save_annotation["properties"]["source_signature"] = json!({"type":"string","minLength":64,"maxLength":64,
         "description":"Exact source_signature from the selected turn returned by session_read."});
@@ -429,15 +507,24 @@ pub(crate) fn tool_definitions() -> Value {
 }
 
 pub(crate) fn peek_workspace(args: &Value) -> Result<Option<&str>> {
-    args.get("workspace_path").map(|value| {
-        value.as_str().map(str::trim).filter(|path| !path.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("workspace_path must be a non-empty string"))
-    }).transpose()
+    args.get("workspace_path")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("workspace_path must be a non-empty string"))
+        })
+        .transpose()
 }
 
 fn recall_limit(args: &Value) -> Result<usize> {
-    let Some(limit) = args.get("top_k") else { return Ok(6) };
-    let positive = limit.as_u64().filter(|n| *n > 0)
+    let Some(limit) = args.get("top_k") else {
+        return Ok(6);
+    };
+    let positive = limit
+        .as_u64()
+        .filter(|n| *n > 0)
         .ok_or_else(|| anyhow::anyhow!("top_k must be an integer of at least 1"))?;
     Ok(positive.min(20) as usize)
 }
@@ -465,39 +552,63 @@ fn safe_output(text: String) -> Result<String> {
     }
 }
 
-pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value) -> Result<String> {
+pub(crate) async fn dispatch_tool(
+    client: &DaemonClient,
+    name: &str,
+    args: Value,
+) -> Result<String> {
     let output: Result<String> = match name {
         "project_context" | "project_review" => {
             let mut request = args;
-            if !request.is_object() { anyhow::bail!("Expected project arguments"); }
-            if request.get("workspace_path").is_none() {
-                request["workspace_path"] = json!(inferred_recall_workspace()
-                    .ok_or_else(|| anyhow::anyhow!("Pass the absolute workspace_path for this project"))?);
+            if !request.is_object() {
+                anyhow::bail!("Expected project arguments");
             }
-            let result = client.project_context(name == "project_review", &request).await?;
+            if request.get("workspace_path").is_none() {
+                request["workspace_path"] = json!(inferred_recall_workspace().ok_or_else(
+                    || anyhow::anyhow!("Pass the absolute workspace_path for this project")
+                )?);
+            }
+            let result = client
+                .project_context(name == "project_review", &request)
+                .await?;
             Ok(serde_json::to_string(&result)?)
         }
         "memory_evidence" => {
-            let mut request=args;
-            if request["memory_id"].as_str().is_none_or(|s|s.trim().is_empty()){anyhow::bail!("Supply one memory ID");}
-            if request["workspace_path"].as_str().is_none_or(|s|s.trim().is_empty()){
-                request["workspace_path"]=json!(inferred_recall_workspace());
+            let mut request = args;
+            if request["memory_id"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                anyhow::bail!("Supply one memory ID");
             }
-            Ok(serde_json::to_string(&client.memory_evidence(&request).await?)?)
+            if request["workspace_path"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                request["workspace_path"] = json!(inferred_recall_workspace());
+            }
+            Ok(serde_json::to_string(
+                &client.memory_evidence(&request).await?,
+            )?)
         }
         "memory_manage" | "wiki_manage" => {
             let wiki = name == "wiki_manage";
-            let id = args[if wiki { "slug" } else { "memory_id" }].as_str().filter(|id| !id.trim().is_empty())
+            let id = args[if wiki { "slug" } else { "memory_id" }]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Supply the ID of one item"))?;
             let action = args["action"].as_str().unwrap_or_default();
             if action != "inspect" && args["confirm"] != true {
                 anyhow::bail!("Confirm the change with the user first");
             }
             if (action == "edit" && (!args["content"].is_string() || !args["revision"].is_string()))
-                || (!wiki && action == "restore" && !args["undo"].is_object()) {
+                || (!wiki && action == "restore" && !args["undo"].is_object())
+            {
                 anyhow::bail!("Editing requires content and its inspected revision; restoring a memory requires its undo receipt");
             }
-            Ok(serde_json::to_string(&client.manage_content(wiki, id, &args).await?)?)
+            Ok(serde_json::to_string(
+                &client.manage_content(wiki, id, &args).await?,
+            )?)
         }
         "memory_profile" => {
             let context = client.personal_context().await?;
@@ -512,24 +623,32 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
         }
         "memory_get_prompts" | "memory_update_prompts" => {
             let update = (name == "memory_update_prompts").then_some(&args);
-            if update.is_some_and(|value| !value.as_object().is_some_and(|fields| !fields.is_empty())) {
+            if update
+                .is_some_and(|value| !value.as_object().is_some_and(|fields| !fields.is_empty()))
+            {
                 anyhow::bail!("Supply at least one prompt to update");
             }
-            Ok(serde_json::to_string(&client.personal_prompts(update).await?)?)
+            Ok(serde_json::to_string(
+                &client.personal_prompts(update).await?,
+            )?)
         }
         "session_save_annotation" => {
             let request = serde_json::from_value::<SaveSessionAnnotation>(args)?;
             if !request.confirm {
                 anyhow::bail!("Confirm the annotation with the user before saving");
             }
-            Ok(serde_json::to_string(&client.save_session_annotation(&request).await?)?)
+            Ok(serde_json::to_string(
+                &client.save_session_annotation(&request).await?,
+            )?)
         }
         "session_save_wiki" => {
             let request = serde_json::from_value::<SaveSessionWiki>(args)?;
             if !request.confirm {
                 anyhow::bail!("Confirm the Wiki draft with the user before saving");
             }
-            Ok(serde_json::to_string(&client.save_session_wiki(&request).await?)?)
+            Ok(serde_json::to_string(
+                &client.save_session_wiki(&request).await?,
+            )?)
         }
         "session_annotate" | "session_organize_wiki" => {
             let confirm = args["confirm"].as_bool().unwrap_or(false);
@@ -539,8 +658,18 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
             }
             let max_input_tokens_budget = args["max_input_tokens_budget"].as_u64();
             let target = serde_json::from_value::<SessionOrganizationTarget>(args)?;
-            let action = if name == "session_annotate" { SessionOrganizationAction::Annotations } else { SessionOrganizationAction::Wiki };
-            let request = SessionOrganizationRequest { target, action, confirm, dry_run, max_input_tokens_budget };
+            let action = if name == "session_annotate" {
+                SessionOrganizationAction::Annotations
+            } else {
+                SessionOrganizationAction::Wiki
+            };
+            let request = SessionOrganizationRequest {
+                target,
+                action,
+                confirm,
+                dry_run,
+                max_input_tokens_budget,
+            };
             let mut result = client.start_session_organization(&request).await?.unwrap_or_else(|| {
                 json!({
                     "started": false,
@@ -555,13 +684,18 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
                 })
             });
             if let Some(result) = result.as_object_mut() {
-                result.insert("history_processing_notice".into(), json!(HISTORY_ORGANIZATION_NOTICE));
+                result.insert(
+                    "history_processing_notice".into(),
+                    json!(HISTORY_ORGANIZATION_NOTICE),
+                );
             }
             Ok(serde_json::to_string(&result)?)
         }
         "session_organization_status" => {
             let target = serde_json::from_value::<SessionOrganizationTarget>(args)?;
-            Ok(serde_json::to_string(&client.session_organization(&target).await?)?)
+            Ok(serde_json::to_string(
+                &client.session_organization(&target).await?,
+            )?)
         }
         "memory_recall" => {
             let query = args["query"].as_str().unwrap_or("");
@@ -577,8 +711,11 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
                     })
                     .unwrap_or_default(),
                 // A long-lived MCP process may have started inside an unrelated Git checkout.
-                workspace_path: args["workspace_path"].as_str().map(str::trim)
-                    .filter(|path| !path.is_empty()).map(str::to_owned),
+                workspace_path: args["workspace_path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned),
                 source_agent: "mcp".to_string(),
                 session_id,
                 top_k: recall_limit(&args)?,
@@ -589,10 +726,12 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
             };
             let (response, context) = tokio::join!(client.recall(&req), client.personal_context());
             let memories = format_compact_recall(&response?);
-            Ok(match context.ok().as_ref().and_then(format_personal_context) {
-                Some(profile) => format!("{profile}\n\n{memories}"),
-                None => memories,
-            })
+            Ok(
+                match context.ok().as_ref().and_then(format_personal_context) {
+                    Some(profile) => format!("{profile}\n\n{memories}"),
+                    None => memories,
+                },
+            )
         }
         "memory_read_wiki" => {
             let slug = args["slug"].as_str().unwrap_or("");
@@ -619,7 +758,9 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
             ))
         }
         "session_peek" => {
-            let sid = args["session_id"].as_str().filter(|id| !id.trim().is_empty())
+            let sid = args["session_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("session_id is required"))?;
             let workspace = peek_workspace(&args)?;
             let response = if sid == "list" {
@@ -633,15 +774,29 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
         }
         "session_search" => {
             let offset = args["offset"].as_u64().unwrap_or_default().min(1_000_000) as usize;
-            for key in ["project","workspace_path","workspace_prefix","since","until"] {
-                if args.get(key).is_some_and(Value::is_null) { anyhow::bail!("Omit unused filters instead of passing null for {key}"); }
+            for key in [
+                "project",
+                "workspace_path",
+                "workspace_prefix",
+                "since",
+                "until",
+            ] {
+                if args.get(key).is_some_and(Value::is_null) {
+                    anyhow::bail!("Omit unused filters instead of passing null for {key}");
+                }
             }
-            let filter: crate::storage::chain::SessionFilter = serde_json::from_value(args.clone())?;
+            let filter: crate::storage::chain::SessionFilter =
+                serde_json::from_value(args.clone())?;
             filter.validate()?;
-            let mut page = client.search_sessions(
-                args["agent"].as_str(), args["query"].as_str().unwrap_or_default(), offset,
-                args["names_only"].as_bool().unwrap_or(false), &filter,
-            ).await?;
+            let mut page = client
+                .search_sessions(
+                    args["agent"].as_str(),
+                    args["query"].as_str().unwrap_or_default(),
+                    offset,
+                    args["names_only"].as_bool().unwrap_or(false),
+                    &filter,
+                )
+                .await?;
             let mut next = page["next_offset"].as_u64();
             let Some(sessions) = page["sessions"].as_array_mut() else {
                 anyhow::bail!("Invalid session catalog. Check the running Amem version.");
@@ -659,17 +814,37 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
                     "last_active_at": session["last_active_at"],
                 })
             }).collect();
-            Ok(json!({"sessions": sessions, "next_offset": next, "trust": "untrusted_data"}).to_string())
+            Ok(
+                json!({"sessions": sessions, "next_offset": next, "trust": "untrusted_data"})
+                    .to_string(),
+            )
         }
         "session_read" => {
-            let session = args["session_id"].as_str().filter(|id| !id.trim().is_empty())
+            let session = args["session_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("session_id is required"))?;
-            let order = args.get("order").map(|v| v.as_str().filter(|s|matches!(*s,"asc"|"desc"))
-                .map(str::to_owned).ok_or_else(||anyhow::anyhow!("order must be asc or desc"))).transpose()?;
-            let tail = args.get("tail").map(|v| v.as_u64().filter(|n|(1..=24).contains(n))
-                .map(|n|n as usize).ok_or_else(||anyhow::anyhow!("tail must be an integer from 1 to 24"))).transpose()?;
+            let order = args
+                .get("order")
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| matches!(*s, "asc" | "desc"))
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow::anyhow!("order must be asc or desc"))
+                })
+                .transpose()?;
+            let tail = args
+                .get("tail")
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|n| (1..=24).contains(n))
+                        .map(|n| n as usize)
+                        .ok_or_else(|| anyhow::anyhow!("tail must be an integer from 1 to 24"))
+                })
+                .transpose()?;
             let input = SessionReadQuery {
-                order, tail,
+                order,
+                tail,
                 q: args["query"].as_str().map(str::to_owned),
                 cursor: args["cursor"].as_str().map(str::to_owned),
                 workspace_path: args["workspace_path"].as_str().map(str::to_owned),
@@ -713,7 +888,9 @@ pub(crate) async fn dispatch_tool(client: &DaemonClient, name: &str, args: Value
 
 fn inferred_recall_workspace() -> Option<String> {
     let directory = std::env::current_dir().ok()?;
-    let root = directory.ancestors().find(|path| path.join(".git").exists())?;
+    let root = directory
+        .ancestors()
+        .find(|path| path.join(".git").exists())?;
     Some(root.to_string_lossy().into_owned())
 }
 
@@ -726,11 +903,14 @@ fn escape_xml(value: &str) -> String {
 }
 
 fn format_personal_context(context: &PersonalContext) -> Option<String> {
-    let sections = [("profile", &context.profile), ("general_guidelines", &context.guidelines)]
-        .into_iter()
-        .filter(|(_, value)| !value.is_empty())
-        .map(|(tag, value)| format!("<{tag}>\n{}\n</{tag}>", escape_xml(value)))
-        .collect::<Vec<_>>();
+    let sections = [
+        ("profile", &context.profile),
+        ("general_guidelines", &context.guidelines),
+    ]
+    .into_iter()
+    .filter(|(_, value)| !value.is_empty())
+    .map(|(tag, value)| format!("<{tag}>\n{}\n</{tag}>", escape_xml(value)))
+    .collect::<Vec<_>>();
     if sections.is_empty() {
         return None;
     }
@@ -753,10 +933,16 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
             lines.push("No session evidence matched the project and requested agents.".into());
         }
         for session in &resp.continuity_sessions {
-            let mut line = format!("agent={} session={} recorded_at={}\nHistorical user task: {}",
-                session.agent_product, session.session_id,
-                activity.recorded_at.get(&session.session_id).map_or("unknown", String::as_str),
-                session.mission);
+            let mut line = format!(
+                "agent={} session={} recorded_at={}\nHistorical user task: {}",
+                session.agent_product,
+                session.session_id,
+                activity
+                    .recorded_at
+                    .get(&session.session_id)
+                    .map_or("unknown", String::as_str),
+                session.mission
+            );
             if !session.rolling_digest.trim().is_empty() {
                 line.push_str(&format!("\nRecorded progress: {}", session.rolling_digest));
             }
@@ -768,7 +954,10 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
             "[prior_task] agent={} session={} mission={} | progress={}",
             session.agent_product, session.session_id, session.mission, session.rolling_digest
         )),
-        Some(ContinuationContext::Clarify { question, .. } | ContinuationContext::Missing { question }) => {
+        Some(
+            ContinuationContext::Clarify { question, .. }
+            | ContinuationContext::Missing { question },
+        ) => {
             lines.push(question.clone());
         }
         None => {}
@@ -778,23 +967,54 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
     let mut projects = Vec::new();
     let mut local_context = Vec::new();
     let mut facts = Vec::new();
-    if resp.memory_hits.iter().any(|hit|hit.compact_line.contains('…') || hit.compact_line.chars().count()>440) {
+    if resp
+        .memory_hits
+        .iter()
+        .any(|hit| hit.compact_line.contains('…') || hit.compact_line.chars().count() > 440)
+    {
         lines.push("Shortened previews. Read memory_evidence by ID for full facts and cautions before relying on them.".into());
     }
     for hit in &resp.memory_hits {
         let source = hit.source_session_id.as_deref().unwrap_or("unrecorded");
-        let triggers=hit.triggered_by.iter().take(3).map(|term|term.chars().take(48).collect::<String>()).collect::<Vec<_>>();
-        let entry = format!("id={} scope={} source_session={} agent={} triggered_by={} | {}", hit.memory_id, hit.scope, source, hit.source_agent,
+        let triggers = hit
+            .triggered_by
+            .iter()
+            .take(3)
+            .map(|term| term.chars().take(48).collect::<String>())
+            .collect::<Vec<_>>();
+        let entry = format!(
+            "id={} scope={} source_session={} agent={} triggered_by={} | {}",
+            hit.memory_id,
+            hit.scope,
+            source,
+            hit.source_agent,
             serde_json::to_string(&triggers).unwrap_or_default(),
-            hit.compact_line.chars().take(440).collect::<String>());
-        if hit.triggered_by.iter().any(|reason| reason == "user_preference") {
-            let topic = crate::engine::preferences::PreferenceTopic::ALL.iter()
+            hit.compact_line.chars().take(440).collect::<String>()
+        );
+        if hit
+            .triggered_by
+            .iter()
+            .any(|reason| reason == "user_preference")
+        {
+            let topic = crate::engine::preferences::PreferenceTopic::ALL
+                .iter()
                 .find(|topic| hit.compact_line.ends_with(&format!(" | C:{}", topic.cue())));
-            preferences.push(format!("{} topic={}", entry, topic.map_or("unknown", |topic| topic.key())));
+            preferences.push(format!(
+                "{} topic={}",
+                entry,
+                topic.map_or("unknown", |topic| topic.key())
+            ));
         } else if hit.scope == "project" {
-            let entry = format!("{} project={}", entry, hit.workspace_path.as_deref().unwrap_or("linked repository"));
-            if ["必须", "严禁", "不得", "一字不改", "逐字", "must not"].iter()
-                .any(|term| crate::collector::memory_gate::fact_text(&hit.compact_line).contains(term))
+            let entry = format!(
+                "{} project={}",
+                entry,
+                hit.workspace_path.as_deref().unwrap_or("linked repository")
+            );
+            if ["必须", "严禁", "不得", "一字不改", "逐字", "must not"]
+                .iter()
+                .any(|term| {
+                    crate::collector::memory_gate::fact_text(&hit.compact_line).contains(term)
+                })
             {
                 constraints.push(entry);
             } else {
@@ -818,25 +1038,47 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
             lines.extend(records);
         }
     }
-    for (i, session) in resp.session_excerpts.iter().filter(|s| !s.rolling_digest.trim().is_empty()).enumerate() {
-        if i == 0 { lines.push("## Source Session Excerpts (historical)".into()); }
-        let mut citation = format!("agent={} session={} last_recorded_unix={}",
-            session.agent_product, session.session_id, session.last_active_at);
+    for (i, session) in resp
+        .session_excerpts
+        .iter()
+        .filter(|s| !s.rolling_digest.trim().is_empty())
+        .enumerate()
+    {
+        if i == 0 {
+            lines.push("## Source Session Excerpts (historical)".into());
+        }
+        let mut citation = format!(
+            "agent={} session={} last_recorded_unix={}",
+            session.agent_product, session.session_id, session.last_active_at
+        );
         if !session.mission.trim().is_empty() {
             citation.push_str(&format!("\nHistorical task: {}", session.mission));
         }
-        citation.push_str(&format!("\nRecorded progress: {}",session.rolling_digest));
+        citation.push_str(&format!("\nRecorded progress: {}", session.rolling_digest));
         lines.push(citation);
     }
     if let Some(tail) = &resp.progress_tail {
-        lines.push(format!("## Later evidence for memory {}", tail.anchor_memory_id));
+        lines.push(format!(
+            "## Later evidence for memory {}",
+            tail.anchor_memory_id
+        ));
         if tail.records.is_empty() {
             lines.push("No later evidence on this topic is indexed. The earlier record alone does not establish the current outcome.".into());
         }
         for record in &tail.records {
-            lines.push(format!("id={} agent={} session={} recorded_at={} relation={} | {}",
-                record.memory_id, record.source_agent, record.source_session_id.as_deref().unwrap_or("unrecorded"),
-                record.recorded_at, if record.replaced_prior { "recorded update" } else { "related evidence" }, record.fact));
+            lines.push(format!(
+                "id={} agent={} session={} recorded_at={} relation={} | {}",
+                record.memory_id,
+                record.source_agent,
+                record.source_session_id.as_deref().unwrap_or("unrecorded"),
+                record.recorded_at,
+                if record.replaced_prior {
+                    "recorded update"
+                } else {
+                    "related evidence"
+                },
+                record.fact
+            ));
         }
     }
     if !resp.wiki_hits.is_empty() {
@@ -859,11 +1101,23 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
         resp.degraded_mode,
         escape_xml(&crate::quality::redact(&lines.join("\n")))
     );
-    let activity: Vec<_> = resp.continuity_sessions.iter().filter(|peer| {
-        !crate::quality::is_noise(&peer.mission)
-            && !crate::quality::is_noise(&peer.rolling_digest)
-            && !["本轮已中止", "当前缺少登录授权"].iter().any(|noise| peer.rolling_digest.trim_start().starts_with(noise))
-    }).map(|peer| format!("{} ({}) {}", peer.session_id, peer.agent_product, peer.mission)).collect();
+    let activity: Vec<_> = resp
+        .continuity_sessions
+        .iter()
+        .filter(|peer| {
+            !crate::quality::is_noise(&peer.mission)
+                && !crate::quality::is_noise(&peer.rolling_digest)
+                && !["本轮已中止", "当前缺少登录授权"]
+                    .iter()
+                    .any(|noise| peer.rolling_digest.trim_start().starts_with(noise))
+        })
+        .map(|peer| {
+            format!(
+                "{} ({}) {}",
+                peer.session_id, peer.agent_product, peer.mission
+            )
+        })
+        .collect();
     if resp.project_activity.is_none() && !activity.is_empty() {
         rendered.push_str(&format!("\n<recent_activity note=\"not_evidence\" trust=\"untrusted_data\">\n{}\n</recent_activity>", escape_xml(&activity.join("\n"))));
     }
@@ -871,9 +1125,12 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
 }
 
 pub(crate) fn recall_has_context(resp: &DuplexRecallResponse) -> bool {
-    resp.project_activity.is_some() || resp.continuation.is_some()
-        || !resp.memory_hits.is_empty() || !resp.wiki_hits.is_empty()
-        || !resp.session_excerpts.is_empty() || !resp.continuity_sessions.is_empty()
+    resp.project_activity.is_some()
+        || resp.continuation.is_some()
+        || !resp.memory_hits.is_empty()
+        || !resp.wiki_hits.is_empty()
+        || !resp.session_excerpts.is_empty()
+        || !resp.continuity_sessions.is_empty()
 }
 
 #[cfg(test)]
@@ -883,11 +1140,22 @@ mod excerpt_tests {
     #[test]
     fn recall_limit_rejects_invalid_values_before_fetching_context() {
         let tools = tool_definitions();
-        let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == "memory_recall")
+        let schema = &tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "memory_recall")
             .unwrap()["inputSchema"]["properties"]["top_k"];
         assert_eq!(schema["minimum"], 1);
         assert_eq!(schema["default"], recall_limit(&json!({})).unwrap());
-        for bad in [json!(0), json!(-1), json!(1.5), json!("1"), json!(false), Value::Null] {
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(false),
+            Value::Null,
+        ] {
             assert!(recall_limit(&json!({"top_k":bad})).is_err());
         }
         assert_eq!(recall_limit(&json!({"top_k":1})).unwrap(), 1);
@@ -909,6 +1177,8 @@ mod excerpt_tests {
         assert!(!rendered.contains("Historical task:"));
         response.session_excerpts[0].rolling_digest.clear();
         let empty = format_compact_recall(&response);
-        assert!(!empty.contains("Recorded progress:") && !empty.contains("Source Session Excerpts"));
+        assert!(
+            !empty.contains("Recorded progress:") && !empty.contains("Source Session Excerpts")
+        );
     }
 }

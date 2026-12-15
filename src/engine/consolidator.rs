@@ -4,7 +4,9 @@ use crate::engine::compressor::{build_compact_code, format_compact_line};
 use crate::engine::graph::{NeuronGraph, MIN_SYNONYM_SIMILARITY, SYNONYM_LIMIT};
 use crate::protocol::types::ConsolidateResponse;
 use crate::storage::sqlite::{SqliteStore, StoredMemoryRow};
-use crate::wiki::distiller::{distill_all_clusters_into_wiki, distill_clusters_into_wiki, WikiProgress};
+use crate::wiki::distiller::{
+    distill_all_clusters_into_wiki, distill_clusters_into_wiki, WikiProgress,
+};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -28,7 +30,10 @@ pub async fn embed_pending_cues(
         let links = store.load_cue_synapses()?;
         let graph_needs_reload = {
             let mut active = graph.write().expect("graph write lock poisoned");
-            if changed.iter().all(|(id, _)| active.cue_id_to_idx.contains_key(id)) {
+            if changed
+                .iter()
+                .all(|(id, _)| active.cue_id_to_idx.contains_key(id))
+            {
                 active.refresh_cue_vectors(changed, links);
                 false
             } else {
@@ -76,19 +81,12 @@ async fn persist_cue_batches(
                         embedder.synonym_threshold().max(MIN_SYNONYM_SIMILARITY),
                     )
                     .into_iter()
-                    .map(|(index, similarity)| {
-                        (graph.cue_ids[index as usize].clone(), similarity)
-                    })
+                    .map(|(index, similarity)| (graph.cue_ids[index as usize].clone(), similarity))
                     .filter(|(target, _)| target != cue_id)
                     .take(SYNONYM_LIMIT)
                     .collect()
             };
-            store.save_cue_embedding_and_synonyms(
-                cue_id,
-                &vector,
-                embedder.index(),
-                &synonyms,
-            )?;
+            store.save_cue_embedding_and_synonyms(cue_id, &vector, embedder.index(), &synonyms)?;
             changed.push((cue_id.clone(), vector));
             embedded += 1;
         }
@@ -106,11 +104,15 @@ pub async fn run_consolidation(
     do_compact: bool,
     do_distill: bool,
 ) -> Result<ConsolidateResponse> {
-    run_consolidation_with_progress(cfg, store, graph, embedder, llm, do_compact, do_distill, None).await
+    run_consolidation_with_progress(
+        cfg, store, graph, embedder, llm, do_compact, do_distill, None,
+    )
+    .await
 }
 
 fn compaction_groups(
-    clusters: Vec<(String, Vec<StoredMemoryRow>)>, global_only: bool,
+    clusters: Vec<(String, Vec<StoredMemoryRow>)>,
+    global_only: bool,
 ) -> Vec<(String, Vec<StoredMemoryRow>)> {
     let mut groups = Vec::new();
     for (cue, rows) in clusters {
@@ -123,7 +125,12 @@ fn compaction_groups(
             };
             scopes.entry(key).or_insert_with(Vec::new).push(row);
         }
-        groups.extend(scopes.into_values().filter(|rows| rows.len() >= 4).map(|rows| (cue.clone(), rows)));
+        groups.extend(
+            scopes
+                .into_values()
+                .filter(|rows| rows.len() >= 4)
+                .map(|rows| (cue.clone(), rows)),
+        );
     }
     groups.sort_by(|(a, ar), (b, br)| br.len().cmp(&ar.len()).then_with(|| a.cmp(b)));
     groups
@@ -147,7 +154,8 @@ pub(crate) async fn run_consolidation_with_progress(
         let model = embedder.memory_index_key();
         let pending = store.pending_memory_embeddings(&model, 24, None)?;
         if !pending.is_empty() {
-            let texts: Vec<_> = pending.iter()
+            let texts: Vec<_> = pending
+                .iter()
                 .map(|(_, line)| crate::collector::memory_gate::fact_text(line).to_owned())
                 .collect();
             match embedder.embed_batch(&texts).await {
@@ -166,10 +174,14 @@ pub(crate) async fn run_consolidation_with_progress(
         );
         let groups = compaction_groups(store.find_distill_clusters(4)?, progress.is_some());
         for (cue, mut mems) in groups.into_iter().take(5) {
-            if crate::embedding::openai_compat::input_budget_denied() { break; }
+            if crate::embedding::openai_compat::input_budget_denied() {
+                break;
+            }
             let current = store.current_wiki_evidence(&mems)?;
             mems.retain(|memory| current.contains(&memory.id));
-            if mems.len() < 4 { continue; }
+            if mems.len() < 4 {
+                continue;
+            }
             let joined = mems
                 .iter()
                 .map(|m| m.compact_line.as_str())
@@ -202,7 +214,9 @@ pub(crate) async fn run_consolidation_with_progress(
         if let Some(report) = progress {
             distill_all_clusters_into_wiki(cfg, store, llm, report).await?
         } else {
-            distill_clusters_into_wiki(cfg, store, llm).await.unwrap_or(0)
+            distill_clusters_into_wiki(cfg, store, llm)
+                .await
+                .unwrap_or(0)
         }
     } else {
         0
@@ -229,10 +243,21 @@ pub(crate) fn estimate_compaction(store: &SqliteStore, llm: &LlmClient) -> Resul
     let mut tokens = 0u64;
     for (_, memories) in groups.into_iter().take(5) {
         let current = store.current_wiki_evidence(&memories)?;
-        let valid = memories.iter().filter(|memory| current.contains(&memory.id)).collect::<Vec<_>>();
-        if valid.len() < 4 { continue; }
+        let valid = memories
+            .iter()
+            .filter(|memory| current.contains(&memory.id))
+            .collect::<Vec<_>>();
+        if valid.len() < 4 {
+            continue;
+        }
         count += 1;
-        tokens = tokens.saturating_add(overhead + valid.iter().map(|row| (row.compact_line.len() + 1) as u64).sum::<u64>());
+        tokens = tokens.saturating_add(
+            overhead
+                + valid
+                    .iter()
+                    .map(|row| (row.compact_line.len() + 1) as u64)
+                    .sum::<u64>(),
+        );
     }
     Ok((count, tokens))
 }
@@ -248,18 +273,38 @@ mod tests {
     #[test]
     fn same_keyword_compacts_only_within_the_same_durable_scope() {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
-        for (scope, workspace) in [("project", Some("a")), ("project", Some("b")), ("session", Some("a")), ("global", None)] {
+        for (scope, workspace) in [
+            ("project", Some("a")),
+            ("project", Some("b")),
+            ("session", Some("a")),
+            ("global", None),
+        ] {
             for n in 0..4 {
                 let fact = format!("scope {scope} {workspace:?} evidence {n}");
-                store.insert_memory_with_cues("test", &fact, &fact, scope, workspace,
-                    "test", Some("session"), "explicit", 0.8, &["shared-cue".into()]).unwrap();
+                store
+                    .insert_memory_with_cues(
+                        "test",
+                        &fact,
+                        &fact,
+                        scope,
+                        workspace,
+                        "test",
+                        Some("session"),
+                        "explicit",
+                        0.8,
+                        &["shared-cue".into()],
+                    )
+                    .unwrap();
             }
         }
         let groups = compaction_groups(store.find_distill_clusters(4).unwrap(), false);
         assert_eq!(groups.len(), 3);
         for (_, rows) in groups {
             assert_eq!(rows.len(), 4);
-            assert!(rows.iter().all(|row| row.scope == rows[0].scope && row.workspace_hash == rows[0].workspace_hash));
+            assert!(rows
+                .iter()
+                .all(|row| row.scope == rows[0].scope
+                    && row.workspace_hash == rows[0].workspace_hash));
             assert_ne!(rows[0].scope, "session");
         }
     }
@@ -313,8 +358,16 @@ mod tests {
         let graph = Arc::new(RwLock::new(NeuronGraph::default()));
         let embedder = embedding_client(server.base_url.clone(), 128);
 
-        assert_eq!(embed_pending_cues(&store, &graph, &embedder, 1000).await.unwrap(), 130);
-        assert!(store.take_pending_cues(1000, embedder.index()).unwrap().is_empty());
+        assert_eq!(
+            embed_pending_cues(&store, &graph, &embedder, 1000)
+                .await
+                .unwrap(),
+            130
+        );
+        assert!(store
+            .take_pending_cues(1000, embedder.index())
+            .unwrap()
+            .is_empty());
         assert_eq!(graph.read().unwrap().cue_vectors.len(), 130);
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
@@ -336,9 +389,29 @@ mod tests {
         let graph = Arc::new(RwLock::new(NeuronGraph::default()));
         let embedder = embedding_client(server.base_url.clone(), 2);
 
-        assert_eq!(embed_pending_cues(&store, &graph, &embedder, 1000).await.unwrap(), 2);
-        assert_eq!(store.take_pending_cues(1000, embedder.index()).unwrap().len(), 1);
-        assert_eq!(graph.read().unwrap().cue_vectors.iter().filter(|vector| vector.is_some()).count(), 2);
+        assert_eq!(
+            embed_pending_cues(&store, &graph, &embedder, 1000)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .take_pending_cues(1000, embedder.index())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            graph
+                .read()
+                .unwrap()
+                .cue_vectors
+                .iter()
+                .filter(|vector| vector.is_some())
+                .count(),
+            2
+        );
         server.finish().await;
     }
 }

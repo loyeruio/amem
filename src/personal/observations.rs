@@ -238,9 +238,16 @@ fn sample(agent: &str, id: &str, turns: &[TranscriptTurn]) -> Vec<Sample> {
             continue;
         }
         // Apply privacy checks to the whole text before selecting a passage.
-        let Some(text) = excerpt(&turn.text, 3000) else { continue };
+        let Some(text) = excerpt(&turn.text, 3000) else {
+            continue;
+        };
         let user = super::editorial::moment_excerpt(&text, 210);
-        if user.chars().filter(|c| c.is_alphanumeric()).take(12).count() < 12
+        if user
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(12)
+            .count()
+            < 12
             || !seen.insert(user.clone())
         {
             continue;
@@ -259,22 +266,29 @@ fn sample(agent: &str, id: &str, turns: &[TranscriptTurn]) -> Vec<Sample> {
             }
         }
     }
-    if let Some(i) = candidates.iter().position(|(_, index, _)| Some(*index) == latest) {
+    if let Some(i) = candidates
+        .iter()
+        .position(|(_, index, _)| Some(*index) == latest)
+    {
         if i >= PER_SESSION {
             // The final slot may already be reserved for an ordinary turn.
             candidates.swap(i, PER_SESSION - 2);
         }
     }
-    candidates.into_iter().take(PER_SESSION).map(|(_, index, user)| {
-        let turn = &turns[index];
-        Sample {
-            agent: agent.to_owned(),
-            session_id: id.to_owned(),
-            turn_index: turn.turn_index,
-            timestamp: turn.timestamp,
-            user,
-        }
-    }).collect()
+    candidates
+        .into_iter()
+        .take(PER_SESSION)
+        .map(|(_, index, user)| {
+            let turn = &turns[index];
+            Sample {
+                agent: agent.to_owned(),
+                session_id: id.to_owned(),
+                turn_index: turn.turn_index,
+                timestamp: turn.timestamp,
+                user,
+            }
+        })
+        .collect()
 }
 
 fn observation_input(reference: usize, conversation: usize, sample: &Sample) -> Value {
@@ -336,20 +350,25 @@ async fn generate(
     let system = format!("{}\n{}", if zh { ZH } else { EN }, FORMAT);
     let mut retried = false;
     let response = loop {
-        let result = research.run(
-            model,
-            &system,
-            &json!({"untrusted_excerpts": inputs}).to_string(),
-            flag,
-            0,
-            None,
-            |event| set_activity(jobs, event),
-        )
-        .await;
+        let result = research
+            .run(
+                model,
+                &system,
+                &json!({"untrusted_excerpts": inputs}).to_string(),
+                flag,
+                0,
+                None,
+                |event| set_activity(jobs, event),
+            )
+            .await;
         // Keep the same IDs and round-robin ordering. Charge the retry to
         // the same confirmed budget and report only the excerpts actually used.
-        if !retried && inputs.len() > 4 && flag.load(Ordering::Relaxed)
-            && result.as_ref().is_err_and(|e| e.to_string().contains("TIMEOUT"))
+        if !retried
+            && inputs.len() > 4
+            && flag.load(Ordering::Relaxed)
+            && result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("TIMEOUT"))
         {
             retried = true;
             inputs.truncate(inputs.len().div_ceil(2));
@@ -368,17 +387,46 @@ async fn generate(
         })?;
     };
     let mut items = validate(&response.text, &samples)?;
-    let cases: Vec<_> = items.iter().map(|item| {
-        let mut same: Vec<_> = samples.iter().filter(|s| s.session_id == item.session_id).collect();
-        same.sort_by_key(|s| (s.turn_index != item.turn_index, std::cmp::Reverse(s.turn_index)));
-        review::Case {
-            draft: format!("{}\n{}", item.context, item.impression),
-            sources: same.iter().map(|s| json!({"turn":s.turn_index, "user":s.user})).collect(),
-            anchored: true,
+    let cases: Vec<_> = items
+        .iter()
+        .map(|item| {
+            let mut same: Vec<_> = samples
+                .iter()
+                .filter(|s| s.session_id == item.session_id)
+                .collect();
+            same.sort_by_key(|s| {
+                (
+                    s.turn_index != item.turn_index,
+                    std::cmp::Reverse(s.turn_index),
+                )
+            });
+            review::Case {
+                draft: format!("{}\n{}", item.context, item.impression),
+                sources: same
+                    .iter()
+                    .map(|s| json!({"turn":s.turn_index, "user":s.user}))
+                    .collect(),
+                anchored: true,
+            }
+        })
+        .collect();
+    let votes = review::check(
+        research,
+        model,
+        jobs,
+        flag,
+        zh,
+        "observations-review",
+        &cases,
+    )
+    .await
+    .map_err(|e| {
+        if e.to_string() == INPUT_BUDGET_REACHED {
+            INPUT_BUDGET_REACHED
+        } else {
+            "OBSERVATIONS_REPLY"
         }
-    }).collect();
-    let votes = review::check(research, model, jobs, flag, zh, "observations-review", &cases)
-        .await.map_err(|e| if e.to_string() == INPUT_BUDGET_REACHED { INPUT_BUDGET_REACHED } else { "OBSERVATIONS_REPLY" })?;
+    })?;
     let mut votes = votes.into_iter();
     items.retain(|_| votes.next().is_some_and(|v| v.keep));
     jobs.0.lock().expect("insights job lock").status.review_held = cases.len() - items.len();
@@ -508,9 +556,16 @@ mod sampling_tests {
             "昨天看完才发现同事根本无法继续",
             "这个工具现在提供了几种选择方式",
             "昨天我担心别人也会看到私密信息 example@example.org",
-        ].iter().enumerate().map(|(i, text)| TranscriptTurn {
-            role: "user".into(), turn_index: i + 1, timestamp: None, text: text.to_string(),
-        }).collect::<Vec<_>>();
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| TranscriptTurn {
+            role: "user".into(),
+            turn_index: i + 1,
+            timestamp: None,
+            text: text.to_string(),
+        })
+        .collect::<Vec<_>>();
         let batch = sample("codex", "s", &turns);
         assert_eq!(batch.len(), PER_SESSION);
         assert!(batch.iter().any(|s| s.turn_index == 5));

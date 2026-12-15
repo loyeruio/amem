@@ -54,7 +54,8 @@ impl SqliteStore {
         Ok(row
             .filter(|(key, path, _)| {
                 (scope.contains(Some(key)) && workspace_hash(Some(path)).as_deref() == Some(key))
-                    || (scope.paths.contains(path) && missing_directory_key(path).as_ref() == Some(key))
+                    || (scope.paths.contains(path)
+                        && missing_directory_key(path).as_ref() == Some(key))
             })
             .map(|(_, _, agent)| agent))
     }
@@ -114,7 +115,10 @@ impl SqliteStore {
             let mut rows = by_cue.query([key.trim().to_lowercase()])?;
             let mut count = 0;
             while let Some(row) = rows.next()? {
-                if count == 32 { out.capped = true; break; }
+                if count == 32 {
+                    out.capped = true;
+                    break;
+                }
                 ids.insert(row.get::<_, String>(0)?);
                 count += 1;
             }
@@ -209,7 +213,7 @@ impl SqliteStore {
         let mut matches = BTreeMap::<String, (usize, i64)>::new();
         // Prefer several clues in one turn over coincidental matches
         // scattered across a long transcript. Only keep bounded IDs.
-        let mut coherent = BTreeMap::<(String,i64),usize>::new();
+        let mut coherent = BTreeMap::<(String, i64), usize>::new();
         let mut turn_index = db.prepare_cached(
             "WITH hits AS MATERIALIZED (
                 SELECT session_id,turn_index FROM session_turns_fts WHERE session_turns_fts MATCH ?1
@@ -318,16 +322,31 @@ mod cue_tests {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         let scope = store.projects.scope(Some("app"));
         let add = |root: &str, text: &str, keyword: &str| {
-            store.insert_memory_with_cues("PC5D",text,text,"project",Some(root),
-                "codex",None,"explicit",0.7,&[keyword.to_owned()]).unwrap().memory_id
+            store
+                .insert_memory_with_cues(
+                    "PC5D",
+                    text,
+                    text,
+                    "project",
+                    Some(root),
+                    "codex",
+                    None,
+                    "explicit",
+                    0.7,
+                    &[keyword.to_owned()],
+                )
+                .unwrap()
+                .memory_id
         };
-        let target = add("app","禁止只读账号修改设置","只读账号");
-        add("other","只读账号的其他信息","只读账号");
+        let target = add("app", "禁止只读账号修改设置", "只读账号");
+        add("other", "只读账号的其他信息", "只读账号");
         for n in 0..55 {
-            add("app",&format!("不相关的测试记录 {n}"),"干扰项");
+            add("app", &format!("不相关的测试记录 {n}"), "干扰项");
         }
-        let got=store.project_candidates(&scope,&[],&["只读账号".into()]).unwrap();
-        assert!(got.notes.iter().any(|note| note.id==target));
+        let got = store
+            .project_candidates(&scope, &[], &["只读账号".into()])
+            .unwrap();
+        assert!(got.notes.iter().any(|note| note.id == target));
         assert!(!got.notes.iter().any(|note| note.line.contains("其他信息")));
     }
 }

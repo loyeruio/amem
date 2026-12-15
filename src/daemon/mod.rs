@@ -1,12 +1,12 @@
+pub(crate) mod codex_history;
 mod continuation;
+pub mod desk;
 mod evidence;
+pub(crate) mod keyword_origins;
+mod local_skeleton;
 mod project_context;
 mod project_review;
 mod review_analysis;
-pub(crate) mod codex_history;
-pub mod desk;
-pub(crate) mod keyword_origins;
-mod local_skeleton;
 pub mod server;
 pub mod telemetry;
 pub(crate) mod transcript;

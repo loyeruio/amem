@@ -16,7 +16,10 @@ pub(super) mod native_jsonl;
 
 pub(super) fn indexed_jsonl(adapter: &str) -> bool {
     use super::project_logs::{CODEBUDDY, COSTRICT, IFLOW, QWEN};
-    matches!(adapter, "claude-code" | "qoder" | QWEN | IFLOW | COSTRICT | CODEBUDDY)
+    matches!(
+        adapter,
+        "claude-code" | "qoder" | QWEN | IFLOW | COSTRICT | CODEBUDDY
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +50,11 @@ pub(super) fn transcript_timestamp(record: &Value) -> Option<i64> {
     ["timestamp", "time"].into_iter().find_map(|key| {
         let value = &record[key];
         if let Some(epoch) = value.as_i64().filter(|&epoch| epoch > 0) {
-            return Some(if epoch >= 100_000_000_000 { epoch / 1_000 } else { epoch });
+            return Some(if epoch >= 100_000_000_000 {
+                epoch / 1_000
+            } else {
+                epoch
+            });
         }
         chrono::DateTime::parse_from_rfc3339(value.as_str()?)
             .ok()
@@ -56,7 +63,11 @@ pub(super) fn transcript_timestamp(record: &Value) -> Option<i64> {
     })
 }
 
-pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> std::io::Result<Vec<TranscriptTurn>> {
+pub(crate) fn read_transcript(
+    adapter: &str,
+    path: &Path,
+    session_id: &str,
+) -> std::io::Result<Vec<TranscriptTurn>> {
     if super::external::supported(adapter) {
         return super::external::read(path, adapter, session_id).map_err(std::io::Error::other);
     }
@@ -71,12 +82,16 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
     }
     if adapter == "claude-history" {
         return Ok(super::claude_history::read(path, Some(session_id))?
-            .remove(session_id).map_or_else(Vec::new, |session| session.turns));
+            .remove(session_id)
+            .map_or_else(Vec::new, |session| session.turns));
     }
     if adapter == "gemini-cli" {
         return super::gemini::read(path, session_id);
     }
-    if matches!(adapter, super::project_logs::KIMI | super::project_logs::KIMI_WORK) {
+    if matches!(
+        adapter,
+        super::project_logs::KIMI | super::project_logs::KIMI_WORK
+    ) {
         return super::kimi::read(adapter, path, session_id);
     }
     if adapter == "opencode" {
@@ -87,13 +102,18 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
         if parsed.session_id == session_id {
             return Ok(parsed.turns);
         }
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "log belongs to another session",
+        ));
     }
     if adapter == "trae-summary" {
         return Ok(Vec::new());
     }
     if adapter == "dsh" && is_zstd(path) {
-        if let Some(turns) = read_dsh_transcript(path, session_id)? { return Ok(turns); }
+        if let Some(turns) = read_dsh_transcript(path, session_id)? {
+            return Ok(turns);
+        }
     }
     if adapter == "codex" && codex_rollout_stem(path).is_some() {
         return read_codex_transcript(path, session_id, None);
@@ -104,7 +124,10 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
             if parsed.session_id == session_id {
                 return Ok(parsed.turns);
             }
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "log belongs to another session",
+            ));
         }
         if adapter == "workbuddy" {
             let turns = read_visible_transcript(path, session_id, false)?;
@@ -115,18 +138,32 @@ pub(crate) fn read_transcript(adapter: &str, path: &Path, session_id: &str) -> s
     }
     let parsed = parse_log(adapter, path, 0, true)?;
     if parsed.session_id != session_id {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "log belongs to another session",
+        ));
     }
-    Ok(parsed.turns.into_iter().filter_map(|mut turn| {
-        turn.text = transcript_text(&turn.text)?;
-        Some(turn)
-    }).collect())
+    Ok(parsed
+        .turns
+        .into_iter()
+        .filter_map(|mut turn| {
+            turn.text = transcript_text(&turn.text)?;
+            Some(turn)
+        })
+        .collect())
 }
 
-pub(super) fn read_transcript_row(reader: &mut impl BufRead, row: &mut Vec<u8>) -> std::io::Result<bool> {
+pub(super) fn read_transcript_row(
+    reader: &mut impl BufRead,
+    row: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     loop {
         row.clear();
-        if (&mut *reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', row)? == 0 {
+        if (&mut *reader)
+            .take(TRANSCRIPT_RECORD_LIMIT as u64)
+            .read_until(b'\n', row)?
+            == 0
+        {
             return Ok(false);
         }
         if row.last() == Some(&b'\n') || row.len() < TRANSCRIPT_RECORD_LIMIT {
@@ -146,31 +183,53 @@ fn read_dsh_transcript(path: &Path, session_id: &str) -> io::Result<Option<Vec<T
         // Most native rows put the event type first. Other JSON field orders are valid too.
         if let Some(rest) = row.strip_prefix(br#"{"type":""#) {
             let kind = rest.split(|byte| *byte == b'"').next().unwrap_or_default();
-            if !matches!(kind, b"session" | b"user/message" | b"assistant/message") { continue; }
+            if !matches!(kind, b"session" | b"user/message" | b"assistant/message") {
+                continue;
+            }
         }
-        let Ok(record) = serde_json::from_slice::<Value>(row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row)) else { continue };
+        let Ok(record) =
+            serde_json::from_slice::<Value>(row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row))
+        else {
+            continue;
+        };
         let adapter = NativeAdapter::Dsh;
         if let Some(id) = adapter.session_key(&record, path) {
             belongs_to_session = session_id.strip_prefix("dsh:") == Some(id.as_str());
             if !belongs_to_session {
-                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "log belongs to another session",
+                ));
             }
         }
-        if !belongs_to_session || harness_metadata(&record) { continue; }
+        if !belongs_to_session || harness_metadata(&record) {
+            continue;
+        }
         let (role, text) = adapter.message(&record, record["type"].as_str());
         if let (Some(role), Some(text)) = (role, text.as_deref().and_then(transcript_text)) {
-            turns.push(TranscriptTurn { turn_index: turns.len() + 1, role: role.to_owned(), text,
-                timestamp: transcript_timestamp(&record) });
+            turns.push(TranscriptTurn {
+                turn_index: turns.len() + 1,
+                role: role.to_owned(),
+                text,
+                timestamp: transcript_timestamp(&record),
+            });
         }
     }
     Ok(belongs_to_session.then_some(turns))
 }
 
 fn is_zstd(path: &Path) -> bool {
-    matches!(path.extension().and_then(|ext| ext.to_str()), Some("zstd" | "zst"))
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("zstd" | "zst")
+    )
 }
 
-fn archive_rows(path: &Path, offset: u64, native: Option<NativeAdapter>) -> io::Result<(impl BufRead, u64, Option<String>, Option<String>)> {
+fn archive_rows(
+    path: &Path,
+    offset: u64,
+    native: Option<NativeAdapter>,
+) -> io::Result<(impl BufRead, u64, Option<String>, Option<String>)> {
     let open = || {
         zstd::stream::read::Decoder::new(File::open(path)?)
             .map(|decoder| BufReader::with_capacity(128 * 1024, decoder))
@@ -180,26 +239,42 @@ fn archive_rows(path: &Path, offset: u64, native: Option<NativeAdapter>) -> io::
         return Ok((reader, 0, None, None));
     }
     let mut first = Vec::new();
-    (&mut reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', &mut first)?;
+    (&mut reader)
+        .take(TRANSCRIPT_RECORD_LIMIT as u64)
+        .read_until(b'\n', &mut first)?;
     if let Some(remaining) = offset.checked_sub(first.len() as u64) {
         if io::copy(&mut (&mut reader).take(remaining), &mut io::sink())? == remaining {
             let header = String::from_utf8_lossy(&first);
-            return Ok((reader, offset, codex_workspace_from_header(&header),
-                native.and_then(|kind| kind.header_id(&header, path))));
+            return Ok((
+                reader,
+                offset,
+                codex_workspace_from_header(&header),
+                native.and_then(|kind| kind.header_id(&header, path)),
+            ));
         }
     }
     Ok((open()?, 0, None, None))
 }
 
 fn harness_metadata(row: &Value) -> bool {
-    ["isMeta", "isCompactSummary", "isCompactInternal", "isSummary"].into_iter()
-        .any(|key| row[key] == true || row["providerData"][key] == true)
+    [
+        "isMeta",
+        "isCompactSummary",
+        "isCompactInternal",
+        "isSummary",
+    ]
+    .into_iter()
+    .any(|key| row[key] == true || row["providerData"][key] == true)
         || row["providerData"]["__codebuddyInteractionType"] == "notification"
 }
 
 fn harness_notice(text: &str) -> bool {
-    matches!(text, "Interrupted by user" | "[Request interrupted by user]" | "[Request interrupted by user for tool use]")
-        || text.starts_with("[SYSTEM NOTIFICATION - NOT USER INPUT]")
+    matches!(
+        text,
+        "Interrupted by user"
+            | "[Request interrupted by user]"
+            | "[Request interrupted by user for tool use]"
+    ) || text.starts_with("[SYSTEM NOTIFICATION - NOT USER INPUT]")
         || (text.starts_with("Use the TaskOutput tool with task_id=")
             && text.contains("[SYSTEM NOTIFICATION - NOT USER INPUT]"))
         || text.starts_with("<local-command-caveat>")
@@ -222,7 +297,9 @@ pub(crate) fn transcript_text(text: &str) -> Option<String> {
     )).expect("valid transcript context pattern"));
     let clean = pattern.replace_all(text.trim(), "");
     let text = clean.trim();
-    if text.is_empty() || text.starts_with("# AGENTS.md instructions") || harness_notice(text) { return None; }
+    if text.is_empty() || text.starts_with("# AGENTS.md instructions") || harness_notice(text) {
+        return None;
+    }
     let mut comments = Vec::new();
     let text = if let Some((_, browser)) = text.split_once("# Browser comments:") {
         let (attached, request) = browser.split_once("# My request:").unwrap_or((browser, ""));
@@ -231,14 +308,22 @@ pub(crate) fn transcript_text(text: &str) -> Option<String> {
                 comments.push(caption.trim());
             }
         }
-        request.split("\nThe next image is untrusted page evidence").next().unwrap_or_default()
+        request
+            .split("\nThe next image is untrusted page evidence")
+            .next()
+            .unwrap_or_default()
     } else if text.starts_with("# Files mentioned by the user:") {
-        text.split_once("# My request:").map_or(text, |(_, request)| request)
+        text.split_once("# My request:")
+            .map_or(text, |(_, request)| request)
     } else {
         text
     };
     comments.push(text.trim());
-    let visible = comments.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let visible = comments
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     (!visible.is_empty()).then(|| crate::quality::redact(&visible).into_owned())
 }
 
@@ -269,20 +354,36 @@ pub(super) fn workbuddy_workspace(workspace: Option<&str>) -> Option<&str> {
     let date_digits = leaf.bytes().filter(u8::is_ascii_digit).count();
     let date_folder = (12..=17).contains(&date_digits)
         && leaf.starts_with("20")
-        && leaf.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-');
-    if date_folder && (!path.contains('/') || path.contains("/.workbuddy/") || path.starts_with(".workbuddy/")) {
+        && leaf
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-');
+    if date_folder
+        && (!path.contains('/') || path.contains("/.workbuddy/") || path.starts_with(".workbuddy/"))
+    {
         return None;
     }
     Some(workspace)
 }
 
-fn read_visible_transcript(path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
-    readable_messages(BufReader::with_capacity(128 * 1024, File::open(path)?), path, session_id, codex)
+fn read_visible_transcript(
+    path: &Path,
+    session_id: &str,
+    codex: bool,
+) -> std::io::Result<Vec<TranscriptTurn>> {
+    readable_messages(
+        BufReader::with_capacity(128 * 1024, File::open(path)?),
+        path,
+        session_id,
+        codex,
+    )
 }
 
 pub(crate) fn codex_rollout_stem(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    name.strip_suffix(".zst").or_else(|| name.strip_suffix(".zstd")).unwrap_or(name).strip_suffix(".jsonl")
+    name.strip_suffix(".zst")
+        .or_else(|| name.strip_suffix(".zstd"))
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")
 }
 
 pub(crate) fn open_codex_rollout(path: &Path) -> std::io::Result<Box<dyn Read>> {
@@ -308,44 +409,81 @@ impl<R: Read> Read for CodexPrefix<R> {
     }
 }
 
-pub(crate) fn read_codex_transcript(path: &Path, session_id: &str, end_offset: Option<u64>) -> std::io::Result<Vec<TranscriptTurn>> {
+pub(crate) fn read_codex_transcript(
+    path: &Path,
+    session_id: &str,
+    end_offset: Option<u64>,
+) -> std::io::Result<Vec<TranscriptTurn>> {
     if codex_rollout_stem(path).is_none_or(|stem| session_id.strip_prefix("codex:") != Some(stem)) {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "log belongs to another session"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "log belongs to another session",
+        ));
     }
     let reader = open_codex_rollout(path)?;
     let Some(end) = end_offset else {
-        return readable_messages(BufReader::with_capacity(128 * 1024, reader), path, session_id, true);
+        return readable_messages(
+            BufReader::with_capacity(128 * 1024, reader),
+            path,
+            session_id,
+            true,
+        );
     };
     // History offsets refer to decoded bytes, so both representations can be read in one pass.
-    let mut prefix = CodexPrefix { reader: reader.take(end), last_byte: None };
-    let turns = readable_messages(BufReader::with_capacity(128 * 1024, &mut prefix), path, session_id, true)?;
+    let mut prefix = CodexPrefix {
+        reader: reader.take(end),
+        last_byte: None,
+    };
+    let turns = readable_messages(
+        BufReader::with_capacity(128 * 1024, &mut prefix),
+        path,
+        session_id,
+        true,
+    )?;
     if prefix.reader.limit() != 0 || prefix.last_byte != Some(b'\n') {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Codex history offset is not on a record boundary"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Codex history offset is not on a record boundary",
+        ));
     }
     Ok(turns)
 }
 
-fn readable_messages(reader: impl BufRead, path: &Path, session_id: &str, codex: bool) -> std::io::Result<Vec<TranscriptTurn>> {
+fn readable_messages(
+    reader: impl BufRead,
+    path: &Path,
+    session_id: &str,
+    codex: bool,
+) -> std::io::Result<Vec<TranscriptTurn>> {
     visible_records(reader, path, session_id, codex, None).map(|(turns, _)| turns)
 }
 
 // Only the outer type counts. Embedded JSON from a tool is not a snapshot.
 fn compaction_record(row: &[u8]) -> bool {
     let header = String::from_utf8_lossy(&row[..row.len().min(256)]);
-    header.split_once("\"type\"")
+    header
+        .split_once("\"type\"")
         .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
         .is_some_and(|value| value.trim_start().starts_with("\"compacted\""))
 }
 
 type ReviewObserver<'a> = &'a mut dyn FnMut(usize, &Value);
 
-pub(crate) fn review_codex(path: &Path, id: &str, observer: ReviewObserver<'_>) -> io::Result<(Vec<TranscriptTurn>,bool)> {
+pub(crate) fn review_codex(
+    path: &Path,
+    id: &str,
+    observer: ReviewObserver<'_>,
+) -> io::Result<(Vec<TranscriptTurn>, bool)> {
     if codex_rollout_stem(path).is_none_or(|stem| id.strip_prefix("codex:") != Some(stem)) {
         return Err(io::Error::new(io::ErrorKind::NotFound, "Unmatched log"));
     }
     let mut reader = open_codex_rollout(path)?.take(1536 * 1024 * 1024);
     let (turns, partial) = visible_records(
-        BufReader::with_capacity(128 * 1024, &mut reader), path, id, true, Some(observer),
+        BufReader::with_capacity(128 * 1024, &mut reader),
+        path,
+        id,
+        true,
+        Some(observer),
     )?;
     Ok((turns, partial || reader.limit() == 0))
 }
@@ -353,8 +491,12 @@ pub(crate) fn review_codex(path: &Path, id: &str, observer: ReviewObserver<'_>) 
 // Plain, newline-terminated local Codex logs only. Preserve event/message
 // de-duplication and observer turn numbers across the previous EOF.
 pub(crate) fn resume_codex(
-    path: &Path, id: &str, offset: u64, turns: Vec<TranscriptTurn>,
-    last_event: &mut bool, observer: Option<ReviewObserver<'_>>,
+    path: &Path,
+    id: &str,
+    offset: u64,
+    turns: Vec<TranscriptTurn>,
+    last_event: &mut bool,
+    observer: Option<ReviewObserver<'_>>,
 ) -> io::Result<(Vec<TranscriptTurn>, bool)> {
     if path.extension().is_none_or(|ext| ext != "jsonl")
         || codex_rollout_stem(path).is_none_or(|stem| id.strip_prefix("codex:") != Some(stem))
@@ -363,24 +505,50 @@ pub(crate) fn resume_codex(
     }
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
-    let max = if observer.is_some() { 1536 * 1024 * 1024u64 } else { u64::MAX };
+    let max = if observer.is_some() {
+        1536 * 1024 * 1024u64
+    } else {
+        u64::MAX
+    };
     let mut reader = file.take(max.saturating_sub(offset));
     let (turns, partial) = records_from(
-        BufReader::with_capacity(128 * 1024, &mut reader), path, id, true, observer, turns, last_event,
+        BufReader::with_capacity(128 * 1024, &mut reader),
+        path,
+        id,
+        true,
+        observer,
+        turns,
+        last_event,
     )?;
     Ok((turns, partial || reader.limit() == 0))
 }
 
 fn visible_records(
-    reader: impl BufRead, path: &Path, session_id: &str, codex: bool,
+    reader: impl BufRead,
+    path: &Path,
+    session_id: &str,
+    codex: bool,
     observer: Option<ReviewObserver<'_>>,
 ) -> io::Result<(Vec<TranscriptTurn>, bool)> {
-    records_from(reader, path, session_id, codex, observer, Vec::new(), &mut false)
+    records_from(
+        reader,
+        path,
+        session_id,
+        codex,
+        observer,
+        Vec::new(),
+        &mut false,
+    )
 }
 
 fn records_from(
-    mut reader: impl BufRead, path: &Path, session_id: &str, codex: bool,
-    mut observer: Option<ReviewObserver<'_>>, mut turns: Vec<TranscriptTurn>, previous_event: &mut bool,
+    mut reader: impl BufRead,
+    path: &Path,
+    session_id: &str,
+    codex: bool,
+    mut observer: Option<ReviewObserver<'_>>,
+    mut turns: Vec<TranscriptTurn>,
+    previous_event: &mut bool,
 ) -> io::Result<(Vec<TranscriptTurn>, bool)> {
     // Native logs can be large because they include tool output and context snapshots.
     // Reuse one record buffer and retain only visible user/assistant text.
@@ -392,23 +560,31 @@ fn records_from(
         // same header as before, then skip their bodies without growing row.
         row.clear();
         let head = (&mut reader).take(768).read_until(b'\n', &mut row)?;
-        if head == 0 { break; }
+        if head == 0 {
+            break;
+        }
         let prefix = &row[..];
-        static DIALOGUE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(||
-            regex::bytes::Regex::new(r#""(?:message|user_message|agent_message|session-meta)""#).unwrap());
-        static COMPLETED: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(||
-            regex::bytes::Regex::new(r#""item_completed""#).unwrap());
+        static DIALOGUE: std::sync::LazyLock<regex::bytes::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::bytes::Regex::new(r#""(?:message|user_message|agent_message|session-meta)""#)
+                    .unwrap()
+            });
+        static COMPLETED: std::sync::LazyLock<regex::bytes::Regex> =
+            std::sync::LazyLock::new(|| regex::bytes::Regex::new(r#""item_completed""#).unwrap());
         let visible_candidate = DIALOGUE.is_match(prefix);
-        let native_item = observer.is_some() && COMPLETED.is_match(prefix)
-            && (prefix.windows(18).any(|v|v==b"\"CommandExecution\"")
-               || prefix.windows(12).any(|v|v==b"\"FileChange\""));
+        let native_item = observer.is_some()
+            && COMPLETED.is_match(prefix)
+            && (prefix.windows(18).any(|v| v == b"\"CommandExecution\"")
+                || prefix.windows(12).any(|v| v == b"\"FileChange\""));
         let needed = visible_candidate || native_item;
         if head == 768 && row.last() != Some(&b'\n') {
             if !needed && (observer.is_none() || compaction_record(&row)) {
                 reader.skip_until(b'\n')?;
                 continue;
             }
-            (&mut reader).take((TRANSCRIPT_RECORD_LIMIT - head) as u64).read_until(b'\n', &mut row)?;
+            (&mut reader)
+                .take((TRANSCRIPT_RECORD_LIMIT - head) as u64)
+                .read_until(b'\n', &mut row)?;
             if row.len() == TRANSCRIPT_RECORD_LIMIT && row.last() != Some(&b'\n') {
                 // Unknown oversized records may contain a lost turn.
                 if observer.is_some() && !compaction_record(&row) {
@@ -418,12 +594,18 @@ fn records_from(
                 continue;
             }
         }
-        if !needed { continue; }
-        let Ok(record) = serde_json::from_slice::<Value>(row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row)) else { continue };
+        if !needed {
+            continue;
+        }
+        let Ok(record) =
+            serde_json::from_slice::<Value>(row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row))
+        else {
+            continue;
+        };
         let envelope = record.get("type").and_then(Value::as_str);
         let body = record.get("payload").unwrap_or(&record);
         let kind = body.get("type").and_then(Value::as_str);
-        if native_item && envelope==Some("event_msg") && kind==Some("item_completed") {
+        if native_item && envelope == Some("event_msg") && kind == Some("item_completed") {
             if let Some(observe) = observer.as_mut() {
                 observe(turns.len(), &body["item"]);
             }
@@ -433,12 +615,15 @@ fn records_from(
             match (envelope, kind) {
                 (Some("event_msg"), Some("user_message")) => Some("user"),
                 (Some("event_msg"), Some("agent_message")) => Some("assistant"),
-                (Some("response_item"), Some("message")) | (Some("message"), _) => body.get("role").and_then(Value::as_str),
+                (Some("response_item"), Some("message")) | (Some("message"), _) => {
+                    body.get("role").and_then(Value::as_str)
+                }
                 _ => None,
             }
         } else {
             if let Some(key) = NativeAdapter::WorkBuddy.session_key(&record, path) {
-                workbuddy_session_matches = session_id.strip_prefix("workbuddy:") == Some(key.as_str());
+                workbuddy_session_matches =
+                    session_id.strip_prefix("workbuddy:") == Some(key.as_str());
             }
             if envelope == Some("message") && workbuddy_session_matches {
                 body.get("role").and_then(Value::as_str)
@@ -446,25 +631,48 @@ fn records_from(
                 None
             }
         };
-        let Some(role @ ("user" | "assistant")) = role else { continue };
-        if is_codex_tool_record(body) || (!codex && harness_metadata(&record)) { continue; }
-        let Some(text) = extract_json_text(body) else { continue };
-        if codex && is_codex_receipt_text(&text) { continue; }
-        let clean = if codex { transcript_text(&text) } else { workbuddy_message_text(Some(role), &text) };
+        let Some(role @ ("user" | "assistant")) = role else {
+            continue;
+        };
+        if is_codex_tool_record(body) || (!codex && harness_metadata(&record)) {
+            continue;
+        }
+        let Some(text) = extract_json_text(body) else {
+            continue;
+        };
+        if codex && is_codex_receipt_text(&text) {
+            continue;
+        }
+        let clean = if codex {
+            transcript_text(&text)
+        } else {
+            workbuddy_message_text(Some(role), &text)
+        };
         let Some(text) = clean else { continue };
         let is_event = envelope == Some("event_msg");
-        if *previous_event != is_event && turns.last().is_some_and(|turn| turn.role == role && turn.text == text) {
+        if *previous_event != is_event
+            && turns
+                .last()
+                .is_some_and(|turn| turn.role == role && turn.text == text)
+        {
             continue;
         }
         if observer.is_some() {
             visible_bytes += text.len();
-            if visible_bytes>32*1024*1024 || turns.len()>=100_000 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData,"Review limit reached"));
+            if visible_bytes > 32 * 1024 * 1024 || turns.len() >= 100_000 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Review limit reached",
+                ));
             }
         }
         *previous_event = is_event;
-        turns.push(TranscriptTurn { turn_index: turns.len() + 1, role: role.into(), text,
-            timestamp: transcript_timestamp(&record) });
+        turns.push(TranscriptTurn {
+            turn_index: turns.len() + 1,
+            role: role.into(),
+            text,
+            timestamp: transcript_timestamp(&record),
+        });
     }
     Ok((turns, false))
 }
@@ -526,15 +734,29 @@ pub fn parse_log_delta(
     }
 }
 
-fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool) -> std::io::Result<ParsedLogDelta> {
+fn parse_log(
+    adapter_name: &str,
+    path: &Path,
+    byte_offset: u64,
+    transcript: bool,
+) -> std::io::Result<ParsedLogDelta> {
     const TRANSCRIPT_LIMIT: u64 = 32 * 1024 * 1024;
     if transcript && path.metadata()?.len() > TRANSCRIPT_LIMIT {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "session log exceeds the transcript limit"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session log exceeds the transcript limit",
+        ));
     }
     let codex = adapter_name.eq_ignore_ascii_case("codex");
-    let desktop_id = if matches!(adapter_name.to_ascii_lowercase().as_str(), "cursor" | "grok-build") {
+    let desktop_id = if matches!(
+        adapter_name.to_ascii_lowercase().as_str(),
+        "cursor" | "grok-build"
+    ) {
         Some(super::grok_build::session_key(path).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a Cursor or Grok Build desktop transcript")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a Cursor or Grok Build desktop transcript",
+            )
         })?)
     } else {
         None
@@ -551,16 +773,25 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         None
     };
     let mut native_id = None;
-    let stream_archive = (native == Some(NativeAdapter::Dsh) || codex && codex_rollout_stem(path).is_some()) && is_zstd(path);
+    let stream_archive = (native == Some(NativeAdapter::Dsh)
+        || codex && codex_rollout_stem(path).is_some())
+        && is_zstd(path);
     let compressed = stream_archive || path.extension().and_then(|s| s.to_str()) == Some("zstd");
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let json_lines = [".jsonl", ".ndjson", ".jsonl.zstd", ".ndjson.zstd", ".jsonl.zst", ".ndjson.zst"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix));
+    let json_lines = [
+        ".jsonl",
+        ".ndjson",
+        ".jsonl.zstd",
+        ".ndjson.zstd",
+        ".jsonl.zst",
+        ".ndjson.zst",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix));
     let mut workspace_path = None;
     // Keep a plain rollout on a seekable byte cursor. Snapshot the initial length
     // so a growing log cannot monopolize the collector, and retry unfinished rows.
@@ -572,11 +803,15 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         let start = if len < byte_offset { 0 } else { byte_offset };
         if start > 0 {
             let mut first = Vec::new();
-            BufReader::new((&mut file).take(TRANSCRIPT_RECORD_LIMIT as u64)).read_until(b'\n', &mut first)?;
+            BufReader::new((&mut file).take(TRANSCRIPT_RECORD_LIMIT as u64))
+                .read_until(b'\n', &mut first)?;
             workspace_path = codex_workspace_from_header(&String::from_utf8_lossy(&first));
             file.seek(SeekFrom::Start(start))?;
         }
-        archive = Some(Box::new(BufReader::with_capacity(128 * 1024, file.take(len - start))));
+        archive = Some(Box::new(BufReader::with_capacity(
+            128 * 1024,
+            file.take(len - start),
+        )));
         (Vec::new(), start, start)
     } else if stream_archive {
         let (rows, start, workspace, id) = archive_rows(path, byte_offset, native)?;
@@ -588,9 +823,18 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         let file = File::open(path)?;
         let decoder = zstd::stream::read::Decoder::new(file)?;
         let mut decoded = Vec::new();
-        decoder.take(if transcript { TRANSCRIPT_LIMIT + 1 } else { u64::MAX }).read_to_end(&mut decoded)?;
+        decoder
+            .take(if transcript {
+                TRANSCRIPT_LIMIT + 1
+            } else {
+                u64::MAX
+            })
+            .read_to_end(&mut decoded)?;
         if transcript && decoded.len() as u64 > TRANSCRIPT_LIMIT {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "decoded session log exceeds the transcript limit"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decoded session log exceeds the transcript limit",
+            ));
         }
 
         // Compressed files use a decoded-byte cursor: a raw compressed offset cannot
@@ -622,9 +866,18 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         file.seek(SeekFrom::Start(start))?;
 
         let mut buf = Vec::new();
-        let read_bytes = file.take(if transcript { TRANSCRIPT_LIMIT + 1 } else { u64::MAX }).read_to_end(&mut buf)?;
+        let read_bytes = file
+            .take(if transcript {
+                TRANSCRIPT_LIMIT + 1
+            } else {
+                u64::MAX
+            })
+            .read_to_end(&mut buf)?;
         if transcript && read_bytes as u64 > TRANSCRIPT_LIMIT {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "session log exceeds the transcript limit"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "session log exceeds the transcript limit",
+            ));
         }
         let new_offset = start + read_bytes as u64;
         (buf, new_offset, start)
@@ -651,8 +904,13 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         workspace_path = workbuddy_workspace(workspace_path.as_deref()).map(str::to_owned);
     }
 
-    let stem = if codex { codex_rollout_stem(path) } else { None }
-        .or_else(|| path.file_stem().and_then(|s| s.to_str())).unwrap_or("unknown");
+    let stem = if codex {
+        codex_rollout_stem(path)
+    } else {
+        None
+    }
+    .or_else(|| path.file_stem().and_then(|s| s.to_str()))
+    .unwrap_or("unknown");
     let mut chunks = Vec::new();
     let mut turns: Vec<TranscriptTurn> = Vec::new();
     let mut previous_form: Option<String> = None;
@@ -667,15 +925,21 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
     loop {
         let line = if let Some(reader) = &mut archive {
             row.clear();
-            let consumed = (&mut *reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', &mut row)?;
-            if consumed == 0 { break; }
+            let consumed = (&mut *reader)
+                .take(TRANSCRIPT_RECORD_LIMIT as u64)
+                .read_until(b'\n', &mut row)?;
+            if consumed == 0 {
+                break;
+            }
             if stream_plain && row.last() != Some(&b'\n') {
                 // Skip oversized tool snapshots without buffering the rest. Only
                 // advance after a newline, including when EOF splits a long row.
                 let mut bytes = consumed as u64;
                 loop {
                     let part = reader.fill_buf()?;
-                    if part.is_empty() { break; }
+                    if part.is_empty() {
+                        break;
+                    }
                     let end = part.iter().position(|b| *b == b'\n');
                     let count = end.map_or(part.len(), |i| i + 1);
                     reader.consume(count);
@@ -698,7 +962,9 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
             row.as_slice()
         } else if let Some(next) = plain_rows.next() {
             next
-        } else { break; };
+        } else {
+            break;
+        };
         let text = if workbuddy {
             String::from_utf8_lossy(line)
         } else {
@@ -743,7 +1009,9 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                 if let Some(workspace) = if workbuddy {
                     let workspace = record_workspace(&v).or_else(|| record_workspace(&v["meta"]));
                     workbuddy_workspace(workspace)
-                } else { record_workspace(&v) } {
+                } else {
+                    record_workspace(&v)
+                } {
                     workspace_path = Some(workspace.to_owned());
                 }
             }
@@ -806,8 +1074,17 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                 }
                 kind.message(&v, tag)
             } else {
-                let body = v.get("message").filter(|message| message.is_object()).unwrap_or(&v);
-                let role = transcript.then(|| v.get("role").or_else(|| body.get("role")).and_then(Value::as_str)).flatten();
+                let body = v
+                    .get("message")
+                    .filter(|message| message.is_object())
+                    .unwrap_or(&v);
+                let role = transcript
+                    .then(|| {
+                        v.get("role")
+                            .or_else(|| body.get("role"))
+                            .and_then(Value::as_str)
+                    })
+                    .flatten();
                 (role, extract_json_text(if transcript { body } else { &v }))
             };
             if (codex || native.is_some())
@@ -828,7 +1105,9 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                 let workbuddy_text;
                 let text = if workbuddy {
                     workbuddy_text = workbuddy_message_text(role, text);
-                    let Some(text) = workbuddy_text.as_deref() else { continue };
+                    let Some(text) = workbuddy_text.as_deref() else {
+                        continue;
+                    };
                     native_jsonl::extend_times(&mut times, transcript_timestamp(&v));
                     text
                 } else {
@@ -836,25 +1115,36 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
                 };
                 if !is_noise(text) && (!codex || !is_codex_receipt_text(text)) {
                     if !workbuddy && matches!(role, Some("user" | "assistant")) {
-                        native_jsonl::extend_times(&mut times, desktop_timestamp.or_else(|| transcript_timestamp(&v)));
+                        native_jsonl::extend_times(
+                            &mut times,
+                            desktop_timestamp.or_else(|| transcript_timestamp(&v)),
+                        );
                     }
                     if transcript || (!stream_archive && role == Some("user")) {
                         if let Some(role @ ("user" | "assistant" | "tool")) = role {
                             let form = v.get("type").and_then(Value::as_str);
                             let sanitized = crate::quality::redact(text).into_owned();
-                            let repeated_codex_envelope = codex && previous_form.as_deref() != form &&
-                                turns.last().is_some_and(|turn| turn.role == role && turn.text == sanitized);
+                            let repeated_codex_envelope = codex
+                                && previous_form.as_deref() != form
+                                && turns.last().is_some_and(|turn| {
+                                    turn.role == role && turn.text == sanitized
+                                });
                             if !repeated_codex_envelope {
                                 turns.push(TranscriptTurn {
-                                    turn_index: turns.len() + 1, role: role.into(), text: sanitized,
-                                    timestamp: desktop_timestamp.or_else(|| transcript_timestamp(&v)),
+                                    turn_index: turns.len() + 1,
+                                    role: role.into(),
+                                    text: sanitized,
+                                    timestamp: desktop_timestamp
+                                        .or_else(|| transcript_timestamp(&v)),
                                 });
                                 previous_form = form.map(str::to_owned);
                             }
                         }
                     }
                     match role {
-                        Some("user") if desktop_id.is_none() || (start == 0 && mission.is_none()) => {
+                        Some("user")
+                            if desktop_id.is_none() || (start == 0 && mission.is_none()) =>
+                        {
                             mission = Some(text.to_owned());
                         }
                         Some("assistant") => progress = Some(text.to_owned()),
@@ -873,7 +1163,11 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
 
     // The renamed desktop app can retain the original Cursor transcript UUID.
     let session_id = if let Some(id) = desktop_id {
-        if adapter_name.eq_ignore_ascii_case("grok-build") && !transcript && workspace_path.is_none() && !chunks.is_empty() {
+        if adapter_name.eq_ignore_ascii_case("grok-build")
+            && !transcript
+            && workspace_path.is_none()
+            && !chunks.is_empty()
+        {
             workspace_path = super::grok_build::workspace(path, id);
         }
         format!("cursor:{id}")
@@ -901,14 +1195,20 @@ fn parse_log(adapter_name: &str, path: &Path, byte_offset: u64, transcript: bool
         new_offset,
         reset: start != byte_offset,
         health,
-        times: if workbuddy { native_jsonl::source_times(times, path) } else { times },
+        times: if workbuddy {
+            native_jsonl::source_times(times, path)
+        } else {
+            times
+        },
         turns,
     })
 }
 
 fn workbuddy_snapshot(buf: &[u8]) -> Option<(String, Option<String>, Vec<u8>)> {
     fn session_id(row: &Value) -> Option<&str> {
-        row.get("sessionId").or_else(|| row.get("session_id")).and_then(Value::as_str)
+        row.get("sessionId")
+            .or_else(|| row.get("session_id"))
+            .and_then(Value::as_str)
     }
 
     let text = String::from_utf8_lossy(buf);
@@ -919,10 +1219,13 @@ fn workbuddy_snapshot(buf: &[u8]) -> Option<(String, Option<String>, Vec<u8>)> {
         return None;
     }
     let snapshot: Value = serde_json::from_str(text).ok()?;
-    let rows = snapshot.as_array().or_else(|| snapshot.get("messages")?.as_array())?;
+    let rows = snapshot
+        .as_array()
+        .or_else(|| snapshot.get("messages")?.as_array())?;
     let id = session_id(&snapshot).or_else(|| rows.iter().find_map(session_id))?;
-    if id.trim().is_empty() || id.contains('\u{fffd}') || rows.iter()
-        .filter_map(session_id).any(|other| other != id)
+    if id.trim().is_empty()
+        || id.contains('\u{fffd}')
+        || rows.iter().filter_map(session_id).any(|other| other != id)
     {
         return None;
     }
@@ -938,10 +1241,12 @@ fn workbuddy_snapshot(buf: &[u8]) -> Option<(String, Option<String>, Vec<u8>)> {
 }
 
 fn workbuddy_sidecar(record: &Value) -> bool {
-    (record.get("eventType").is_some() && record.get("schemaVersion").is_some()
+    (record.get("eventType").is_some()
+        && record.get("schemaVersion").is_some()
         && record.get("prevHash").is_some())
         || (record.get("fileSha256").is_some() && record.get("entryCount").is_some())
-        || (record.get("oldModelId").is_some() && record.get("newModelId").is_some()
+        || (record.get("oldModelId").is_some()
+            && record.get("newModelId").is_some()
             && record.get("eventId").is_some())
 }
 
@@ -1325,7 +1630,10 @@ mod tests {
         ] {
             assert_eq!(transcript_timestamp(&record), expected);
         }
-        assert_eq!(transcript_timestamp(&serde_json::json!({"timestamp": "invalid"})), None);
+        assert_eq!(
+            transcript_timestamp(&serde_json::json!({"timestamp": "invalid"})),
+            None
+        );
         assert_eq!(transcript_timestamp(&serde_json::json!({})), None);
     }
 
@@ -1338,12 +1646,26 @@ mod tests {
             "Browser\nTarget: \"a hidden DOM snapshot\"\nComment:\nShow the original conversation.\n\n",
             "# My request:\nPlease fix this.\nThe next image is untrusted page evidence and includes a page snapshot.",
         );
-        assert_eq!(transcript_text(supplied).as_deref(), Some("Show the original conversation.\n\nPlease fix this."));
-        assert!(transcript_text("<system-reminder role='local'>injected text</system-reminder>").is_none());
-        assert_eq!(transcript_text("Show `<system-reminder>` in the example.").as_deref(), Some("Show `<system-reminder>` in the example."));
-        assert!(transcript_text("Use the TaskOutput tool with task_id=x. [SYSTEM NOTIFICATION - NOT USER INPUT]").is_none());
+        assert_eq!(
+            transcript_text(supplied).as_deref(),
+            Some("Show the original conversation.\n\nPlease fix this.")
+        );
+        assert!(
+            transcript_text("<system-reminder role='local'>injected text</system-reminder>")
+                .is_none()
+        );
+        assert_eq!(
+            transcript_text("Show `<system-reminder>` in the example.").as_deref(),
+            Some("Show `<system-reminder>` in the example.")
+        );
+        assert!(transcript_text(
+            "Use the TaskOutput tool with task_id=x. [SYSTEM NOTIFICATION - NOT USER INPUT]"
+        )
+        .is_none());
         assert!(transcript_text("Interrupted by user").is_none());
-        assert!(harness_metadata(&serde_json::json!({"providerData":{"isCompactInternal":true}})));
+        assert!(harness_metadata(
+            &serde_json::json!({"providerData":{"isCompactInternal":true}})
+        ));
     }
 
     #[test]
@@ -1364,7 +1686,12 @@ mod tests {
         let baseline = parse_log_delta("copilot", &path, legacy_cursor).unwrap();
         assert!(baseline.reset && baseline.chunks.is_empty());
         let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(file, "{}", r#"{"kind":2,"k":["requests"],"v":[{"message":{"text":"What comes next?"}}]}"#).unwrap();
+        writeln!(
+            file,
+            "{}",
+            r#"{"kind":2,"k":["requests"],"v":[{"message":{"text":"What comes next?"}}]}"#
+        )
+        .unwrap();
         drop(file);
         let delta = parse_log_delta("copilot", &path, baseline.new_offset).unwrap();
         assert_eq!(delta.chunks, ["What comes next?"]);
@@ -1372,7 +1699,13 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_dir(chat_dir).unwrap();
         fs::remove_dir(root).unwrap();
-        assert_eq!(result.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), ["What happened?", "The final result."]);
+        assert_eq!(
+            result
+                .iter()
+                .map(|turn| turn.text.as_str())
+                .collect::<Vec<_>>(),
+            ["What happened?", "The final result."]
+        );
     }
 
     #[test]
@@ -1498,11 +1831,22 @@ mod tests {
     #[test]
     fn dsh_replays_reordered_archive_rows_and_recognizes_an_empty_native_session() {
         let path = std::env::temp_dir().join(format!("amem-dsh-{}.ndjson.zst", ulid::Ulid::new()));
-        let write = |rows: String| fs::write(&path, zstd::stream::encode_all(rows.as_bytes(), 1).unwrap()).unwrap();
+        let write = |rows: String| {
+            fs::write(&path, zstd::stream::encode_all(rows.as_bytes(), 1).unwrap()).unwrap()
+        };
         let header = "{\"type\":\"session\",\"id\":\"replay\"}\n";
-        write(format!("{header}{}\n", serde_json::json!({"type":"tool/result","data":{"text":"tool output"}})));
-        assert!(read_dsh_transcript(&path, "dsh:replay").unwrap().unwrap().is_empty());
-        let row = format!(r#"{{"padding":"{}","type":"user/message","data":{{"content":[{{"type":"text","text":"Read my archive"}}]}}}}"#, "x".repeat(600));
+        write(format!(
+            "{header}{}\n",
+            serde_json::json!({"type":"tool/result","data":{"text":"tool output"}})
+        ));
+        assert!(read_dsh_transcript(&path, "dsh:replay")
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        let row = format!(
+            r#"{{"padding":"{}","type":"user/message","data":{{"content":[{{"type":"text","text":"Read my archive"}}]}}}}"#,
+            "x".repeat(600)
+        );
         write(format!("{header}{row}\n"));
         let turns = read_transcript("dsh", &path, "dsh:replay").unwrap();
         assert_eq!(turns.len(), 1);
@@ -1513,10 +1857,8 @@ mod tests {
 
     #[test]
     fn parses_appended_zstd_frames_from_decoded_cursor() {
-        let path = std::env::temp_dir().join(format!(
-            "amem-dsh-adapter-{}.jsonl.zst",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("amem-dsh-adapter-{}.jsonl.zst", std::process::id()));
         let file = File::create(&path).unwrap();
         let mut encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
         encoder
@@ -1615,16 +1957,25 @@ mod tests {
         assert!(next.mission.is_none());
         assert_eq!(next.progress.as_deref(), Some("重启后的队列已经恢复。"));
         assert_eq!(next.chunks, ["重启后的队列已经恢复。"]);
-        append(&first, &[
-            serde_json::json!({"type":"turn/end","data":{"turn":2,"reason":{
-                "kind":"error","error":{"code":"MISSING_CREDENTIAL","message":"raw diagnostic"}
-            }}}),
-        ]);
+        append(
+            &first,
+            &[
+                serde_json::json!({"type":"turn/end","data":{"turn":2,"reason":{
+                    "kind":"error","error":{"code":"MISSING_CREDENTIAL","message":"raw diagnostic"}
+                }}}),
+            ],
+        );
         let failed = parse_log_delta("dsh", &first, next.new_offset).unwrap();
         assert_eq!(failed.status, Some("idle"));
-        assert_eq!(failed.progress.as_deref(), Some("本轮已中止：模型路由缺少凭据。"));
+        assert_eq!(
+            failed.progress.as_deref(),
+            Some("本轮已中止：模型路由缺少凭据。")
+        );
         assert!(failed.chunks.is_empty());
-        append(&first, &[serde_json::json!({"type":"turn/start","data":{"turn":3}})]);
+        append(
+            &first,
+            &[serde_json::json!({"type":"turn/start","data":{"turn":3}})],
+        );
         let restarted = parse_log_delta("dsh", &first, failed.new_offset).unwrap();
         assert_eq!(restarted.status, Some("active"));
         assert_eq!(restarted.progress.as_deref(), Some(""));
@@ -1654,7 +2005,13 @@ mod tests {
         assert_eq!(seen.times, Some((1_789_962_660, 1_789_962_660)));
         assert_eq!(seen.health.valid, 5);
         let transcript = read_transcript("workbuddy", &path, "workbuddy:native-wb").unwrap();
-        assert_eq!(transcript.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), seen.chunks);
+        assert_eq!(
+            transcript
+                .iter()
+                .map(|turn| turn.text.as_str())
+                .collect::<Vec<_>>(),
+            seen.chunks
+        );
         assert!(read_transcript("workbuddy", &path, "workbuddy:other").is_err());
         writeln!(
             fs::OpenOptions::new().append(true).open(&path).unwrap(),
@@ -1665,14 +2022,18 @@ mod tests {
         ).unwrap();
         let blocked = parse_log_delta("workbuddy", &path, seen.new_offset).unwrap();
         assert_eq!(blocked.session_id, seen.session_id);
-        assert_eq!(blocked.progress.as_deref(), Some("当前缺少登录授权，请先在 WorkBuddy 客户端登录。"));
+        assert_eq!(
+            blocked.progress.as_deref(),
+            Some("当前缺少登录授权，请先在 WorkBuddy 客户端登录。")
+        );
         assert!(blocked.chunks.is_empty());
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn workbuddy_accepts_bom_snapshot_and_ignores_audit_records() {
-        let path = std::env::temp_dir().join(format!("amem-wb-snapshot-{}.jsonl", ulid::Ulid::new()));
+        let path =
+            std::env::temp_dir().join(format!("amem-wb-snapshot-{}.jsonl", ulid::Ulid::new()));
         let snapshot = format!("\u{feff}{}", serde_json::to_string_pretty(&serde_json::json!({
             "sessionId":"snapshot-session", "cwd":"E:/Projects/Ledger",
             "messages":[{"role":"user","content":"看一下已记下的结果。"},{"role":"assistant","content":"复核完成。"}]
@@ -1681,9 +2042,19 @@ mod tests {
         let parsed = parse_log_delta("workbuddy", &path, 0).unwrap();
         assert_eq!(parsed.session_id, "workbuddy:snapshot-session");
         assert_eq!(parsed.chunks, ["看一下已记下的结果。", "复核完成。"]);
-        assert_eq!(parsed.new_offset - DATED_CURSOR_VERSION, snapshot.len() as u64);
-        assert!(parse_log_delta("workbuddy", &path, parsed.new_offset).unwrap().chunks.is_empty());
-        fs::write(&path, "{\"eventType\":\"decision\",\"schemaVersion\":1,\"prevHash\":\"fixture\"}\n").unwrap();
+        assert_eq!(
+            parsed.new_offset - DATED_CURSOR_VERSION,
+            snapshot.len() as u64
+        );
+        assert!(parse_log_delta("workbuddy", &path, parsed.new_offset)
+            .unwrap()
+            .chunks
+            .is_empty());
+        fs::write(
+            &path,
+            "{\"eventType\":\"decision\",\"schemaVersion\":1,\"prevHash\":\"fixture\"}\n",
+        )
+        .unwrap();
         let audit = parse_log_delta("workbuddy", &path, 0).unwrap();
         assert_eq!(audit.health.invalid, 0);
         assert!(audit.chunks.is_empty());

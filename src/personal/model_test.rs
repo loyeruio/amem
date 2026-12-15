@@ -75,8 +75,14 @@ pub(super) async fn run(
                 .await
                 .map(|_| None)
         }
-        ModelKind::Embedding if request.detect_dimensions && !config.embedding.request_dimensions =>
-            EmbeddingClient::new(config.embedding).probe_dimensions().await.map(Some),
+        ModelKind::Embedding
+            if request.detect_dimensions && !config.embedding.request_dimensions =>
+        {
+            EmbeddingClient::new(config.embedding)
+                .probe_dimensions()
+                .await
+                .map(Some)
+        }
         ModelKind::Embedding => EmbeddingClient::new(config.embedding)
             .embed_one("Amem model connection test")
             .await

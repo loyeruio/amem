@@ -30,10 +30,20 @@ pub async fn cmd_status(cfg: &AppConfig, json: bool) -> Result<()> {
             println!("collector pending extraction windows: {pending}");
         }
         for source in &h.collector_sources {
-            let activity = source.last_parse_at.map_or_else(|| "no parsing activity observed".to_owned(), |timestamp| {
-                format!("last parsing activity {}s ago", crate::config::now_ts().saturating_sub(timestamp).max(0))
-            });
-            let initial = if source.parse_ok_count == 0 { " · waiting for first successful parse" } else { "" };
+            let activity = source.last_parse_at.map_or_else(
+                || "no parsing activity observed".to_owned(),
+                |timestamp| {
+                    format!(
+                        "last parsing activity {}s ago",
+                        crate::config::now_ts().saturating_sub(timestamp).max(0)
+                    )
+                },
+            );
+            let initial = if source.parse_ok_count == 0 {
+                " · waiting for first successful parse"
+            } else {
+                ""
+            };
             println!("{} · roots {}/{} · observed files {} · parsed {} · failed {} · {activity}{initial}",
                 source.adapter, source.available_roots, source.configured_roots, source.observed_files,
                 source.parse_ok_count, source.parse_err_count);
@@ -90,7 +100,11 @@ pub async fn cmd_recall(
     println!(
         "# amem recall ({}ms{})",
         resp.latency_ms,
-        if resp.degraded_mode { ", offline-fts" } else { "" }
+        if resp.degraded_mode {
+            ", offline-fts"
+        } else {
+            ""
+        }
     );
     if !resp.memory_hits.is_empty() {
         println!("\n## Hippocampus Memories");
@@ -317,8 +331,10 @@ pub async fn cmd_doctor(cfg: &AppConfig, json: bool) -> Result<()> {
     let claude_dir = crate::config::expand_tilde("~/.claude/projects");
     let claude_exists = claude_dir.exists();
 
-    let emb_ok = crate::embedding::openai_compat::EmbeddingClient::new(cfg.embedding.clone()).is_configured();
-    let rer_ok = crate::embedding::reranker::RerankerClient::new(cfg.reranker.clone()).is_configured();
+    let emb_ok = crate::embedding::openai_compat::EmbeddingClient::new(cfg.embedding.clone())
+        .is_configured();
+    let rer_ok =
+        crate::embedding::reranker::RerankerClient::new(cfg.reranker.clone()).is_configured();
     let llm_ok = crate::embedding::openai_compat::LlmClient::new(cfg.llm.clone()).is_configured();
 
     let report = serde_json::json!({
@@ -392,13 +408,21 @@ pub async fn cmd_doctor(cfg: &AppConfig, json: bool) -> Result<()> {
         .collect();
     println!(
         "  [{}] Collector directories: {}{}",
-        if found_adapters.is_empty() { "INFO" } else { "OK" },
+        if found_adapters.is_empty() {
+            "INFO"
+        } else {
+            "OK"
+        },
         if found_adapters.is_empty() {
             "none found yet".to_string()
         } else {
             found_adapters.join(", ")
         },
-        if claude_exists { " (+ ~/.claude/projects detected)" } else { "" }
+        if claude_exists {
+            " (+ ~/.claude/projects detected)"
+        } else {
+            ""
+        }
     );
     Ok(())
 }
@@ -430,15 +454,20 @@ pub fn cmd_data_migrate(target: &std::path::Path) -> Result<()> {
     }
     anyhow::ensure!(dest.is_absolute(), "Target must be an absolute directory");
     if dest.exists() {
-        anyhow::ensure!(std::fs::read_dir(&dest)?.next().is_none(), "Target directory must be empty");
+        anyhow::ensure!(
+            std::fs::read_dir(&dest)?.next().is_none(),
+            "Target directory must be empty"
+        );
     }
     std::fs::create_dir_all(&dest)?;
     let dest = dest.canonicalize()?;
 
     if current.exists() {
         let current = current.canonicalize()?;
-        anyhow::ensure!(!dest.starts_with(&current) && !current.starts_with(&dest),
-            "Source and destination directories cannot overlap");
+        anyhow::ensure!(
+            !dest.starts_with(&current) && !current.starts_with(&dest),
+            "Source and destination directories cannot overlap"
+        );
         for name in [
             "memory.db",
             "memory.db-wal",
@@ -454,7 +483,12 @@ pub fn cmd_data_migrate(target: &std::path::Path) -> Result<()> {
                 std::fs::copy(&src_file, dest.join(name))?;
             }
         }
-        for dir in ["wiki", "collector-queue", "collector-live-queue", "annotation-checkpoints"] {
+        for dir in [
+            "wiki",
+            "collector-queue",
+            "collector-live-queue",
+            "annotation-checkpoints",
+        ] {
             let src_dir = current.join(dir);
             if src_dir.is_dir() {
                 copy_dir_recursive(&src_dir, &dest.join(dir))?;
@@ -472,7 +506,14 @@ pub fn cmd_data_migrate(target: &std::path::Path) -> Result<()> {
         let _ = std::fs::remove_file(pending);
         return Err(error.into());
     }
-    println!("Migrated AMEM data from {} -> {}", current.display(), dest.display());
-    println!("The personal library will use the location stored at {}.", pointer.display());
+    println!(
+        "Migrated AMEM data from {} -> {}",
+        current.display(),
+        dest.display()
+    );
+    println!(
+        "The personal library will use the location stored at {}.",
+        pointer.display()
+    );
     Ok(())
 }

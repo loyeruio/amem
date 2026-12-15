@@ -1,6 +1,8 @@
-use crate::collector::adapters::{indexed_jsonl, parse_log_delta, transcript_text, user_keyword_text};
-use crate::collector::project_logs;
+use crate::collector::adapters::{
+    indexed_jsonl, parse_log_delta, transcript_text, user_keyword_text,
+};
 use crate::collector::extractor::{process, process_offline, Window};
+use crate::collector::project_logs;
 use crate::collector::queue::{read_entry, Queue, READY_LIMIT};
 use crate::config::{data_dir, expand_tilde, AppConfig};
 use crate::daemon::telemetry::TelemetryHub;
@@ -26,7 +28,9 @@ pub(crate) fn source_roots(cfg: &AppConfig) -> Vec<(String, PathBuf)> {
     let mut roots = Vec::new();
     for source in &cfg.collector.sources {
         let root = expand_tilde(&source.path);
-        if source.adapter == "claude-code" && root.file_name().is_some_and(|name| name == "projects") {
+        if source.adapter == "claude-code"
+            && root.file_name().is_some_and(|name| name == "projects")
+        {
             if let Some(profile) = root.parent() {
                 roots.push((source.adapter.clone(), profile.join("backups")));
                 roots.push(("claude-history".into(), profile.join("history.jsonl")));
@@ -44,11 +48,15 @@ fn claude_archive(root: &std::path::Path) -> bool {
 }
 
 fn source_candidate(adapter: &str, root: &std::path::Path, path: &std::path::Path) -> bool {
-    if adapter == "opencode" { return root == path; }
+    if adapter == "opencode" {
+        return root == path;
+    }
     if project_logs::new_source(adapter) || adapter == project_logs::CODEBUDDY {
         return project_logs::candidate(adapter, root, path);
     }
-    if super::external::supported(adapter) { return super::external::candidate(adapter, root, path); }
+    if super::external::supported(adapter) {
+        return super::external::candidate(adapter, root, path);
+    }
     if adapter == super::antigravity::ADAPTER {
         return path.starts_with(root) && super::antigravity::conversation_id(path).is_some();
     }
@@ -68,16 +76,31 @@ fn source_candidate(adapter: &str, root: &std::path::Path, path: &std::path::Pat
         return path.starts_with(root) && super::trae::summary_id(path).is_some();
     }
     if adapter == "gemini-cli" {
-        return path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("session-"))
-            && matches!(path.extension().and_then(|ext| ext.to_str()), Some("json" | "jsonl"))
-            && (path.parent().and_then(|dir| dir.file_name()).is_some_and(|name| name == "chats") || path == root);
+        return path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("session-"))
+            && matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("json" | "jsonl")
+            )
+            && (path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name == "chats")
+                || path == root);
     }
     if !matches!(adapter, "claude-code" | "qoder") {
         return is_log_candidate(path);
     }
-    if path.extension().is_none_or(|ext| ext != "jsonl") { return false; }
-    if root == path { return true; }
-    let Ok(relative) = path.strip_prefix(root) else { return false };
+    if path.extension().is_none_or(|ext| ext != "jsonl") {
+        return false;
+    }
+    if root == path {
+        return true;
+    }
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
     let parts: Vec<_> = relative.iter().collect();
     match (adapter, parts.as_slice()) {
         ("claude-code", [migration, projects, _, _]) if claude_archive(root) => {
@@ -100,7 +123,11 @@ fn is_log_candidate(path: &std::path::Path) -> bool {
     )
 }
 
-fn walk_history_dir(dir: &std::path::Path, adapter: &str, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+fn walk_history_dir(
+    dir: &std::path::Path,
+    adapter: &str,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -116,14 +143,22 @@ fn walk_history_dir(dir: &std::path::Path, adapter: &str, out: &mut Vec<(std::ti
         if ft.is_dir() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !(kiro && name == "snapshots") && !matches!(
-                name.as_ref(),
-                "tool-results" | "file-history" | "attachments" | "debug-logs" | "node_modules"
-            ) {
+            if !(kiro && name == "snapshots")
+                && !matches!(
+                    name.as_ref(),
+                    "tool-results" | "file-history" | "attachments" | "debug-logs" | "node_modules"
+                )
+            {
                 walk_history_dir(&path, adapter, out);
             }
-        } else if ft.is_file() && (if kiro { super::kiro::is_transcript(&path) } else { is_log_candidate(&path) }
-            || super::external::supported(adapter) && super::external::database(adapter, &path)) {
+        } else if ft.is_file()
+            && (if kiro {
+                super::kiro::is_transcript(&path)
+            } else {
+                is_log_candidate(&path)
+            } || super::external::supported(adapter)
+                && super::external::database(adapter, &path))
+        {
             let mtime = fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
@@ -141,15 +176,22 @@ fn collect_initial_history_files(watch_entries: &[(String, PathBuf)]) -> Vec<Pat
         } else if let Ok(time) = root.metadata().and_then(|meta| meta.modified()) {
             candidates.push((time, root.clone()));
         }
-        found.extend(candidates.into_iter().filter(|(_, path)| source_candidate(adapter, root, path)));
+        found.extend(
+            candidates
+                .into_iter()
+                .filter(|(_, path)| source_candidate(adapter, root, path)),
+        );
     }
     found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-
 fn queue_path(personal: bool) -> PathBuf {
-    data_dir().join(if personal { "collector-live-queue" } else { "collector-queue" })
+    data_dir().join(if personal {
+        "collector-live-queue"
+    } else {
+        "collector-queue"
+    })
 }
 
 pub(crate) fn queue_depth(personal: bool) -> anyhow::Result<usize> {
@@ -160,12 +202,7 @@ pub(crate) fn queue_depth(personal: bool) -> anyhow::Result<usize> {
     Ok(current)
 }
 
-fn personal_live_change(
-    baseline: bool,
-    cursor: u64,
-    reset: bool,
-    newly_created: bool,
-) -> bool {
+fn personal_live_change(baseline: bool, cursor: u64, reset: bool, newly_created: bool) -> bool {
     !baseline && !reset && (cursor > 0 || newly_created)
 }
 
@@ -207,7 +244,9 @@ async fn process_ready(
         if llm.can_extract_sessions() {
             match legacy_windows(&queue_path(false)) {
                 Ok(paths) => legacy = paths,
-                Err(error) => warn!(%error, "pending extraction windows retained for retry on restart"),
+                Err(error) => {
+                    warn!(%error, "pending extraction windows retained for retry on restart")
+                }
             }
         } else {
             info!("Pending extraction windows retained until session extraction is available");
@@ -385,7 +424,11 @@ pub fn spawn_passive_collector(
             Err(error) => warn!(%error, "passive collector could not list pending windows"),
         }
         let mut deferred = HashSet::new();
-        let initial_roots: Vec<_> = watch_entries.iter().filter(|(_, path)| path.exists()).cloned().collect();
+        let initial_roots: Vec<_> = watch_entries
+            .iter()
+            .filter(|(_, path)| path.exists())
+            .cloned()
+            .collect();
         let history = collect_initial_history_files(&initial_roots);
         let mut claude_sources = preferred_claude_sources(&watch_entries, &history);
         let mut history_queue: std::collections::VecDeque<PathBuf> = history.into();
@@ -508,50 +551,75 @@ pub fn spawn_passive_collector(
                 if !path.is_file() {
                     continue;
                 }
-                let Some((adapter, root)) = watch_entries
-                    .iter()
-                    .find(|(adapter, base)| path.starts_with(base) && source_candidate(adapter, base, &path))
-                else {
+                let Some((adapter, root)) = watch_entries.iter().find(|(adapter, base)| {
+                    path.starts_with(base) && source_candidate(adapter, base, &path)
+                }) else {
                     continue;
                 };
                 let external = super::external::supported(adapter);
                 if matches!(adapter.as_str(), "claude-history" | "opencode") || external {
                     if personal {
-                        if external && !root.canonicalize().ok().zip(path.canonicalize().ok())
-                            .is_some_and(|(root, path)| path.starts_with(root))
+                        if external
+                            && !root
+                                .canonicalize()
+                                .ok()
+                                .zip(path.canonicalize().ok())
+                                .is_some_and(|(root, path)| path.starts_with(root))
                         {
                             continue;
                         }
                         let history_store = store.clone();
                         let history_path = path.clone();
                         let opencode = adapter == "opencode";
-                        let revision = (opencode || external).then(|| super::opencode::source_revision(&path));
+                        let revision =
+                            (opencode || external).then(|| super::opencode::source_revision(&path));
                         if revision.is_some() && native_revisions.get(&path) == revision.as_ref() {
                             continue;
                         }
                         let history_adapter = adapter.clone();
                         match tokio::task::spawn_blocking(move || {
-                            if external { super::external::index(&history_store, &history_path, &history_adapter) }
-                            else if opencode { super::opencode::index_file(&history_store, &history_path) }
-                            else { super::claude_history::index_file(&history_store, &history_path) }
-                        }).await {
+                            if external {
+                                super::external::index(
+                                    &history_store,
+                                    &history_path,
+                                    &history_adapter,
+                                )
+                            } else if opencode {
+                                super::opencode::index_file(&history_store, &history_path)
+                            } else {
+                                super::claude_history::index_file(&history_store, &history_path)
+                            }
+                        })
+                        .await
+                        {
                             Ok(Ok(count)) => {
                                 if let Some(revision) = revision {
                                     native_revisions.insert(path, revision);
                                 }
                                 if count > 0 {
-                                    let agent = if external || opencode { adapter } else { "claude-code" };
-                                    telemetry.publish("session_updated", serde_json::json!({"agent_product": agent}));
+                                    let agent = if external || opencode {
+                                        adapter
+                                    } else {
+                                        "claude-code"
+                                    };
+                                    telemetry.publish(
+                                        "session_updated",
+                                        serde_json::json!({"agent_product": agent}),
+                                    );
                                 }
                             }
-                            Ok(Err(error)) => warn!(%adapter, %error, "could not index local history"),
+                            Ok(Err(error)) => {
+                                warn!(%adapter, %error, "could not index local history")
+                            }
                             _ => {}
                         }
                     }
                     continue;
                 }
                 let archive = adapter == "claude-code" && claude_archive(root);
-                if adapter == "claude-code" && !select_claude_source(&mut claude_sources, &path, archive) {
+                if adapter == "claude-code"
+                    && !select_claude_source(&mut claude_sources, &path, archive)
+                {
                     continue;
                 }
                 let path_str = path.to_string_lossy().to_string();
@@ -566,33 +634,56 @@ pub fn spawn_passive_collector(
                 let parse_path = path.clone();
                 let roles = (personal && adapter == "codex" && (baseline || cursor == 0))
                     .then(|| (store.roles.clone(), root.clone()));
-                let repair = (baseline && personal && cursor > 0 && matches!(adapter.as_str(),
-                    "antigravity" | "cline" | "cursor" | "trae-summary" | "copilot"))
-                    .then(|| (store.clone(), root.clone()));
+                let repair = (baseline
+                    && personal
+                    && cursor > 0
+                    && matches!(
+                        adapter.as_str(),
+                        "antigravity" | "cline" | "cursor" | "trae-summary" | "copilot"
+                    ))
+                .then(|| (store.clone(), root.clone()));
                 let Ok(Ok(delta)) = tokio::task::spawn_blocking(move || {
                     if let Some((roles, root)) = roles {
-                        if root.canonicalize().ok().zip(parse_path.canonicalize().ok())
-                            .is_some_and(|(root, file)| file.starts_with(root)) {
+                        if root
+                            .canonicalize()
+                            .ok()
+                            .zip(parse_path.canonicalize().ok())
+                            .is_some_and(|(root, file)| file.starts_with(root))
+                        {
                             roles.observe(&parse_path);
                         }
                     }
                     let delta = parse_log_delta(&parse_adapter, &parse_path, cursor)?;
                     if let Some((db, root)) = repair {
-                        if delta.new_offset == cursor && !delta.session_id.is_empty()
-                            && db.session_workspace(&delta.session_id).is_ok_and(|v|v.is_none())
-                            && root.canonicalize().ok().zip(parse_path.canonicalize().ok())
-                                .is_some_and(|(dir,file)|file.starts_with(dir))
+                        if delta.new_offset == cursor
+                            && !delta.session_id.is_empty()
+                            && db
+                                .session_workspace(&delta.session_id)
+                                .is_ok_and(|v| v.is_none())
+                            && root
+                                .canonicalize()
+                                .ok()
+                                .zip(parse_path.canonicalize().ok())
+                                .is_some_and(|(dir, file)| file.starts_with(dir))
                         {
-                            if let Some(workspace) = delta.workspace_path.clone()
-                                .or_else(||super::workspace::from_metadata(&parse_adapter,&parse_path)) {
-                                if let Err(error) = db.fill_session_workspace(&delta.session_id, &delta.agent_product, &parse_path, &workspace) {
+                            if let Some(workspace) = delta.workspace_path.clone().or_else(|| {
+                                super::workspace::from_metadata(&parse_adapter, &parse_path)
+                            }) {
+                                if let Err(error) = db.fill_session_workspace(
+                                    &delta.session_id,
+                                    &delta.agent_product,
+                                    &parse_path,
+                                    &workspace,
+                                ) {
                                     warn!(%error, "could not restore session workspace");
                                 }
                             }
                         }
                     }
-                    Ok::<_,std::io::Error>(delta)
-                }).await else {
+                    Ok::<_, std::io::Error>(delta)
+                })
+                .await
+                else {
                     continue;
                 };
                 if delta.new_offset == cursor {
@@ -610,10 +701,22 @@ pub fn spawn_passive_collector(
                 }
                 let codex = adapter.eq_ignore_ascii_case("codex");
                 let dsh = adapter.eq_ignore_ascii_case("dsh");
-                let snapshot = matches!(adapter.as_str(), "gemini-cli" | project_logs::KIMI | project_logs::KIMI_WORK | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER);
-                let native_index = snapshot || matches!(adapter.as_str(), "copilot" | "cursor" | "trae-summary");
-                let known_messages = codex || dsh || adapter.eq_ignore_ascii_case("workbuddy")
-                    || indexed_jsonl(adapter) || adapter == "grok-build"
+                let snapshot = matches!(
+                    adapter.as_str(),
+                    "gemini-cli"
+                        | project_logs::KIMI
+                        | project_logs::KIMI_WORK
+                        | super::antigravity::ADAPTER
+                        | super::kiro::ADAPTER
+                        | super::cline::ADAPTER
+                );
+                let native_index =
+                    snapshot || matches!(adapter.as_str(), "copilot" | "cursor" | "trae-summary");
+                let known_messages = codex
+                    || dsh
+                    || adapter.eq_ignore_ascii_case("workbuddy")
+                    || indexed_jsonl(adapter)
+                    || adapter == "grok-build"
                     || native_index;
                 let observed = if known_messages {
                     delta.status.is_some()
@@ -624,17 +727,20 @@ pub fn spawn_passive_collector(
                     delta.health.valid > 0 || delta.health.invalid == 0 || !delta.chunks.is_empty()
                 };
                 if observed {
-                    let mission = delta.mission.as_deref()
+                    let mission = delta
+                        .mission
+                        .as_deref()
                         .and_then(transcript_text)
                         .map(|text| {
-                        redact(&crate::quality::answer_text(&text))
-                            .chars()
-                            .take(260)
-                            .collect::<String>()
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    }).filter(|s| !s.is_empty());
+                            redact(&crate::quality::answer_text(&text))
+                                .chars()
+                                .take(260)
+                                .collect::<String>()
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .filter(|s| !s.is_empty());
                     let progress = if known_messages {
                         delta
                             .progress
@@ -665,7 +771,10 @@ pub fn spawn_passive_collector(
                             Some("active")
                         },
                         delta.times,
-                        (snapshot || indexed_jsonl(adapter) || adapter == "workbuddy" || dialogue_clock(adapter))
+                        (snapshot
+                            || indexed_jsonl(adapter)
+                            || adapter == "workbuddy"
+                            || dialogue_clock(adapter))
                             && full_reindex,
                     ) {
                         warn!(session = %delta.session_id, %error, "collector failed to register session");
@@ -680,21 +789,39 @@ pub fn spawn_passive_collector(
                     );
                 }
 
-                let newly_created = personal && !baseline && cursor == 0
+                let newly_created = personal
+                    && !baseline
+                    && cursor == 0
                     && fs::metadata(&path).is_ok_and(|file| {
                         file.created().is_ok_and(|time| time >= started_at)
                             && file.modified().is_ok_and(|time| time >= started_at)
                     });
-                let extract = !archive && queue_new_windows && (!personal
-                    || personal_live_change(baseline, cursor, delta.reset, newly_created));
+                let extract = !archive
+                    && queue_new_windows
+                    && (!personal
+                        || personal_live_change(baseline, cursor, delta.reset, newly_created));
                 let chunks = if extract {
-                    let user_turns: HashSet<_> = delta.turns.iter().filter(|turn| turn.role == "user")
-                        .filter_map(|turn| user_keyword_text(&turn.text)).collect();
-                    delta.chunks.into_iter().filter_map(|text| {
-                        let cleaned = transcript_text(&text);
-                        let user = cleaned.as_ref().is_some_and(|text| user_turns.contains(text));
-                        if personal || user { cleaned.map(|text| (text, user)) } else { Some((text, false)) }
-                    }).collect::<Vec<_>>()
+                    let user_turns: HashSet<_> = delta
+                        .turns
+                        .iter()
+                        .filter(|turn| turn.role == "user")
+                        .filter_map(|turn| user_keyword_text(&turn.text))
+                        .collect();
+                    delta
+                        .chunks
+                        .into_iter()
+                        .filter_map(|text| {
+                            let cleaned = transcript_text(&text);
+                            let user = cleaned
+                                .as_ref()
+                                .is_some_and(|text| user_turns.contains(text));
+                            if personal || user {
+                                cleaned.map(|text| (text, user))
+                            } else {
+                                Some((text, false))
+                            }
+                        })
+                        .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
@@ -739,18 +866,22 @@ pub fn spawn_passive_collector(
                                 delta.session_id.clone(),
                                 delta.agent_product.clone(),
                                 if adapter == "workbuddy" {
-                                    super::adapters::workbuddy_workspace(delta.workspace_path.as_deref()).map(str::to_owned)
+                                    super::adapters::workbuddy_workspace(
+                                        delta.workspace_path.as_deref(),
+                                    )
+                                    .map(str::to_owned)
                                 } else {
                                     delta.workspace_path.clone()
                                 },
                             )
                         });
-                        if window.workspace.is_none() {
-                            window.workspace = if adapter == "workbuddy" {
-                                super::adapters::workbuddy_workspace(delta.workspace_path.as_deref()).map(str::to_owned)
-                            } else {
-                                delta.workspace_path.clone()
-                            };
+                    if window.workspace.is_none() {
+                        window.workspace = if adapter == "workbuddy" {
+                            super::adapters::workbuddy_workspace(delta.workspace_path.as_deref())
+                                .map(str::to_owned)
+                        } else {
+                            delta.workspace_path.clone()
+                        };
                     }
                     window.append(chunks);
                     if let Err(error) = queue.save(&path_str, &window) {
@@ -807,9 +938,13 @@ pub fn spawn_passive_collector(
                 let parsed_index = snapshot || indexed_jsonl(adapter);
                 if personal && adapter != "trae-summary" && (observed || parsed_index) {
                     let update = parsed_index.then_some(NativeIndexDelta {
-                        previous_offset: cursor, offset: delta.new_offset, reset: delta.reset, turns: delta.turns,
+                        previous_offset: cursor,
+                        offset: delta.new_offset,
+                        reset: delta.reset,
+                        turns: delta.turns,
                     });
-                    refresh_transcript_search(&store, adapter, &path, &delta.session_id, update).await;
+                    refresh_transcript_search(&store, adapter, &path, &delta.session_id, update)
+                        .await;
                 }
             }
         }
@@ -829,25 +964,46 @@ fn dialogue_clock(adapter: &str) -> bool {
     matches!(adapter, "dsh" | "codex" | "grok-build" | "claude-code")
 }
 
-async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &std::path::Path, session: &str, update: Option<NativeIndexDelta>) {
+async fn refresh_transcript_search(
+    store: &SqliteStore,
+    adapter: &str,
+    path: &std::path::Path,
+    session: &str,
+    update: Option<NativeIndexDelta>,
+) {
     let store = store.clone();
     let adapter = adapter.to_owned();
     let path = path.to_owned();
     let session = session.to_owned();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let path_str = path.to_string_lossy();
-        let Some((preferred_adapter, preferred_path)) = store.session_source(&session)? else { return Ok(()) };
-        if adapter != preferred_adapter || path_str != preferred_path { return Ok(()); }
+        let Some((preferred_adapter, preferred_path)) = store.session_source(&session)? else {
+            return Ok(());
+        };
+        if adapter != preferred_adapter || path_str != preferred_path {
+            return Ok(());
+        }
         if indexed_jsonl(&adapter) {
             let current_offset = store.get_cursor(&path_str)?;
             let revision = format!("native-v1:{current_offset}");
-            if store.transcript_index_current(&session, &path_str, &revision)? { return Ok(()); }
+            if store.transcript_index_current(&session, &path_str, &revision)? {
+                return Ok(());
+            }
             if let Some(delta) = update.filter(|delta| delta.offset == current_offset) {
                 if delta.reset || delta.previous_offset == 0 {
                     return store.index_transcript(&session, &path_str, &revision, &delta.turns);
                 }
-                if store.transcript_index_current(&session, &path_str, &format!("native-v1:{}", delta.previous_offset))? {
-                    return store.append_transcript_index(&session, &path_str, &revision, &delta.turns);
+                if store.transcript_index_current(
+                    &session,
+                    &path_str,
+                    &format!("native-v1:{}", delta.previous_offset),
+                )? {
+                    return store.append_transcript_index(
+                        &session,
+                        &path_str,
+                        &revision,
+                        &delta.turns,
+                    );
                 }
             }
             let baseline = parse_log_delta(&adapter, &path, 0)?;
@@ -857,11 +1013,28 @@ async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &st
             return Ok(());
         }
         let metadata = path.metadata()?;
-        let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        let version = if dialogue_clock(&adapter) { "dialogue-v2" } else { "1" };
+        let modified = metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let version = if dialogue_clock(&adapter) {
+            "dialogue-v2"
+        } else {
+            "1"
+        };
         let revision = format!("{version}:{}:{modified}", metadata.len());
-        if store.transcript_index_current(&session, &path_str, &revision)? { return Ok(()); }
-        if matches!(adapter.as_str(), "gemini-cli" | project_logs::KIMI | project_logs::KIMI_WORK | super::antigravity::ADAPTER | super::kiro::ADAPTER | super::cline::ADAPTER) {
+        if store.transcript_index_current(&session, &path_str, &revision)? {
+            return Ok(());
+        }
+        if matches!(
+            adapter.as_str(),
+            "gemini-cli"
+                | project_logs::KIMI
+                | project_logs::KIMI_WORK
+                | super::antigravity::ADAPTER
+                | super::kiro::ADAPTER
+                | super::cline::ADAPTER
+        ) {
             if let Some(delta) = update {
                 if delta.offset == store.get_cursor(&path_str)? {
                     return store.index_transcript(&session, &path_str, &revision, &delta.turns);
@@ -870,17 +1043,23 @@ async fn refresh_transcript_search(store: &SqliteStore, adapter: &str, path: &st
         }
         let turns = super::adapters::read_transcript(&adapter, &path, &session)?;
         store.index_transcript(&session, &path_str, &revision, &turns)
-    }).await;
+    })
+    .await;
     if let Ok(Err(error)) = result {
         tracing::debug!(%error, "local transcript search index could not be refreshed");
     }
 }
 
-fn preferred_claude_sources(entries: &[(String, PathBuf)], paths: &[PathBuf]) -> HashMap<std::ffi::OsString, (PathBuf, bool)> {
+fn preferred_claude_sources(
+    entries: &[(String, PathBuf)],
+    paths: &[PathBuf],
+) -> HashMap<std::ffi::OsString, (PathBuf, bool)> {
     let mut selected = HashMap::new();
     for path in paths {
         if let Some((_, root)) = entries.iter().find(|(adapter, root)| {
-            adapter == "claude-code" && path.starts_with(root) && source_candidate(adapter, root, path)
+            adapter == "claude-code"
+                && path.starts_with(root)
+                && source_candidate(adapter, root, path)
         }) {
             select_claude_source(&mut selected, path, claude_archive(root));
         }
@@ -888,16 +1067,30 @@ fn preferred_claude_sources(entries: &[(String, PathBuf)], paths: &[PathBuf]) ->
     selected
 }
 
-fn select_claude_source(selected: &mut HashMap<std::ffi::OsString, (PathBuf, bool)>, path: &std::path::Path, archive: bool) -> bool {
-    let Some(name) = path.file_name() else { return false };
+fn select_claude_source(
+    selected: &mut HashMap<std::ffi::OsString, (PathBuf, bool)>,
+    path: &std::path::Path,
+    archive: bool,
+) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
     let rank = |file: &std::path::Path, archived: bool| {
         let metadata = file.metadata().ok();
-        (!archived, metadata.as_ref().map_or(0, |meta| meta.len()),
-            metadata.and_then(|meta| meta.modified().ok()), file.to_path_buf())
+        (
+            !archived,
+            metadata.as_ref().map_or(0, |meta| meta.len()),
+            metadata.and_then(|meta| meta.modified().ok()),
+            file.to_path_buf(),
+        )
     };
     if let Some((known, archived)) = selected.get(name) {
-        if known == path { return true; }
-        if known.is_file() && rank(known, *archived) >= rank(path, archive) { return false; }
+        if known == path {
+            return true;
+        }
+        if known.is_file() && rank(known, *archived) >= rank(path, archive) {
+            return false;
+        }
     }
     selected.insert(name.to_owned(), (path.to_owned(), archive));
     true
@@ -914,11 +1107,20 @@ mod source_tests {
         let pending = dir.join("pending").join("a.json");
         let ready = dir.join("ready").join("b.json");
         let tmp = dir.join("pending").join("a.tmp");
-        for file in [&pending, &ready, &tmp] { std::fs::write(file, b"{}").unwrap(); }
-        assert_eq!(super::legacy_windows(&dir).unwrap(), vec![ready.clone(), pending.clone()]);
+        for file in [&pending, &ready, &tmp] {
+            std::fs::write(file, b"{}").unwrap();
+        }
+        assert_eq!(
+            super::legacy_windows(&dir).unwrap(),
+            vec![ready.clone(), pending.clone()]
+        );
         assert_eq!(queue.pending_files().unwrap().len(), 1);
-        for file in [pending, ready, tmp] { std::fs::remove_file(file).unwrap(); }
-        for path in [dir.join("ready"), dir.join("pending"), dir] { std::fs::remove_dir(path).unwrap(); }
+        for file in [pending, ready, tmp] {
+            std::fs::remove_file(file).unwrap();
+        }
+        for path in [dir.join("ready"), dir.join("pending"), dir] {
+            std::fs::remove_dir(path).unwrap();
+        }
     }
 
     #[test]
@@ -933,22 +1135,40 @@ mod source_tests {
             (&live_session, "one"),
             (&live.join("project/root.meta.json"), "metadata"),
             (&live.join("project/root/subagents/agent-x.jsonl"), "child"),
-            (&backups.join("migration-1/projects/project/root.jsonl"), "longer copy"),
-            (&backups.join("other/projects/project/unrelated.jsonl"), "unrelated"),
+            (
+                &backups.join("migration-1/projects/project/root.jsonl"),
+                "longer copy",
+            ),
+            (
+                &backups.join("other/projects/project/unrelated.jsonl"),
+                "unrelated",
+            ),
             (&large_copy, "fuller conversation"),
             (&small_copy, "shorter"),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, data).unwrap();
         }
-        let entries = [("claude-code".to_owned(), live), ("claude-code".to_owned(), backups)];
+        let entries = [
+            ("claude-code".to_owned(), live),
+            ("claude-code".to_owned(), backups),
+        ];
         let paths = collect_initial_history_files(&entries);
         assert_eq!(paths.len(), 4);
         let preferred = preferred_claude_sources(&entries, &paths);
-        assert_eq!(preferred[std::ffi::OsStr::new("root.jsonl")], (live_session, false));
-        assert_eq!(preferred[std::ffi::OsStr::new("archived.jsonl")], (large_copy, true));
+        assert_eq!(
+            preferred[std::ffi::OsStr::new("root.jsonl")],
+            (live_session, false)
+        );
+        assert_eq!(
+            preferred[std::ffi::OsStr::new("archived.jsonl")],
+            (large_copy, true)
+        );
         // Files are contained under this test's unique temporary directory.
-        for path in [&small_copy, &preferred[std::ffi::OsStr::new("root.jsonl")].0] {
+        for path in [
+            &small_copy,
+            &preferred[std::ffi::OsStr::new("root.jsonl")].0,
+        ] {
             assert!(path.starts_with(&root));
         }
         fs::remove_dir_all(root).unwrap();

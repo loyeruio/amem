@@ -1,12 +1,12 @@
 use crate::config::{
-    expand_tilde, resolve_credentials, AppConfig, Credential, EmbeddingConfig, EmbeddingIndex, LlmConfig,
-    EMBEDDING_MAX_BATCH_SIZE, EMBEDDING_MAX_DIMENSIONS,
+    expand_tilde, resolve_credentials, AppConfig, Credential, EmbeddingConfig, EmbeddingIndex,
+    LlmConfig, EMBEDDING_MAX_BATCH_SIZE, EMBEDDING_MAX_DIMENSIONS,
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
 use crate::quality::redact;
-use std::borrow::Cow;
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -104,7 +104,9 @@ impl EmbeddingResponse {
         let vectors: Vec<Vec<f32>> = ordered
             .into_iter()
             .map(|vector| {
-                vector.ok_or_else(|| anyhow::anyhow!("EMBEDDING_INVALID_RESPONSE: missing vector index"))
+                vector.ok_or_else(|| {
+                    anyhow::anyhow!("EMBEDDING_INVALID_RESPONSE: missing vector index")
+                })
             })
             .collect::<Result<_>>()?;
         for vector in &vectors {
@@ -200,7 +202,11 @@ impl EmbeddingClient {
     }
 
     pub(crate) fn cached_embedding(&self, text: &str) -> Option<Vec<f32>> {
-        self.cache.lock().ok()?.get(&text.trim().to_lowercase()).cloned()
+        self.cache
+            .lock()
+            .ok()?
+            .get(&text.trim().to_lowercase())
+            .cloned()
     }
 
     pub async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -217,13 +223,17 @@ impl EmbeddingClient {
     }
 
     async fn request_batch(&self, texts: &[String], secret: &str) -> Result<Vec<Vec<f32>>> {
-        self.fetch_embeddings(texts, secret).await?.into_vectors(texts.len(), self.cfg.dimensions)
+        self.fetch_embeddings(texts, secret)
+            .await?
+            .into_vectors(texts.len(), self.cfg.dimensions)
     }
 
     // Discovery is limited to a single fixed probe and never populates the index or cache.
     pub(crate) async fn probe_dimensions(&self) -> Result<usize> {
         let secret = self.credential_or_error()?;
-        let parsed = self.fetch_embeddings(&["Amem model connection test".to_owned()], secret).await?;
+        let parsed = self
+            .fetch_embeddings(&["Amem model connection test".to_owned()], secret)
+            .await?;
         let size = parsed.data.first().map_or(0, |item| item.embedding.len());
         parsed.into_vectors(1, size)?;
         Ok(size)
@@ -239,23 +249,29 @@ impl EmbeddingClient {
         };
         let resp = self
             .http
-            .post(format!("{}/embeddings", self.cfg.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/embeddings",
+                self.cfg.base_url.trim_end_matches('/')
+            ))
             .bearer_auth(secret)
             .json(&req)
             .send()
             .await
             .map_err(|error| transport_error("EMBEDDING", &error))?;
         if !resp.status().is_success() {
-            bail!("EMBEDDING_HTTP_STATUS: model={} status={}", self.cfg.model, resp.status().as_u16());
+            bail!(
+                "EMBEDDING_HTTP_STATUS: model={} status={}",
+                self.cfg.model,
+                resp.status().as_u16()
+            );
         }
-        let parsed = resp
-            .json::<EmbeddingResponse>()
-            .await
-            .map_err(|error| if error.is_timeout() {
+        let parsed = resp.json::<EmbeddingResponse>().await.map_err(|error| {
+            if error.is_timeout() {
                 transport_error("EMBEDDING", &error)
             } else {
                 anyhow!("EMBEDDING_INVALID_RESPONSE: malformed JSON")
-            })?;
+            }
+        })?;
         Ok(parsed)
     }
 
@@ -279,7 +295,9 @@ fn transport_error(prefix: &str, error: &reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
         anyhow::anyhow!("{prefix}_TIMEOUT: model request exceeded its timeout")
     } else {
-        anyhow::anyhow!("{prefix}_TRANSPORT: model request failed before receiving a valid response")
+        anyhow::anyhow!(
+            "{prefix}_TRANSPORT: model request failed before receiving a valid response"
+        )
     }
 }
 
@@ -341,8 +359,19 @@ tokio::task_local! {
     static TASK_LLM_USAGE: Cell<LlmUsage>;
 }
 
-pub(crate) async fn with_llm_budget<T>(input_budget: Option<u64>, task: impl Future<Output = T>) -> T {
-    TASK_LLM_USAGE.scope(Cell::new(LlmUsage { input_budget, ..Default::default() }), task).await
+pub(crate) async fn with_llm_budget<T>(
+    input_budget: Option<u64>,
+    task: impl Future<Output = T>,
+) -> T {
+    TASK_LLM_USAGE
+        .scope(
+            Cell::new(LlmUsage {
+                input_budget,
+                ..Default::default()
+            }),
+            task,
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -356,12 +385,20 @@ pub(crate) fn task_llm_usage() -> Option<LlmUsage> {
 pub(crate) const INPUT_BUDGET_REACHED: &str = "INPUT_TOKEN_BUDGET_REACHED";
 
 pub(crate) fn request_input_estimate(system: &str, input: &str) -> u64 {
-    (system.len() as u64).saturating_add(input.len() as u64).saturating_add(64)
+    (system.len() as u64)
+        .saturating_add(input.len() as u64)
+        .saturating_add(64)
 }
 
 pub(crate) fn remaining_input_budget() -> Option<u64> {
     let usage = task_llm_usage()?;
-    Some(if usage.budget_denied { 0 } else { usage.input_budget?.saturating_sub(usage.accounted_input_tokens) })
+    Some(if usage.budget_denied {
+        0
+    } else {
+        usage
+            .input_budget?
+            .saturating_sub(usage.accounted_input_tokens)
+    })
 }
 
 pub(crate) fn input_budget_denied() -> bool {
@@ -369,26 +406,35 @@ pub(crate) fn input_budget_denied() -> bool {
 }
 
 pub(crate) fn reserve_model_request(estimated_input: u64) -> Result<()> {
-    TASK_LLM_USAGE.try_with(|usage| {
-        let mut total = usage.get();
-        if total.budget_denied || total.input_budget.is_some_and(|limit| total.accounted_input_tokens.saturating_add(estimated_input) > limit) {
-            total.budget_denied = true;
+    TASK_LLM_USAGE
+        .try_with(|usage| {
+            let mut total = usage.get();
+            if total.budget_denied
+                || total.input_budget.is_some_and(|limit| {
+                    total.accounted_input_tokens.saturating_add(estimated_input) > limit
+                })
+            {
+                total.budget_denied = true;
+                usage.set(total);
+                bail!(INPUT_BUDGET_REACHED);
+            }
+            total.requests = total.requests.saturating_add(1);
+            total.accounted_input_tokens =
+                total.accounted_input_tokens.saturating_add(estimated_input);
             usage.set(total);
-            bail!(INPUT_BUDGET_REACHED);
-        }
-        total.requests = total.requests.saturating_add(1);
-        total.accounted_input_tokens = total.accounted_input_tokens.saturating_add(estimated_input);
-        usage.set(total);
-        Ok(())
-    }).unwrap_or(Ok(()))
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
 }
 
 pub(crate) fn record_model_usage(estimated_input: u64, reported: &serde_json::Value) {
     let _ = TASK_LLM_USAGE.try_with(|usage| {
         let mut total = usage.get();
         if let Some(input) = total.record(reported) {
-            total.accounted_input_tokens = total.accounted_input_tokens
-                .saturating_sub(estimated_input).saturating_add(input);
+            total.accounted_input_tokens = total
+                .accounted_input_tokens
+                .saturating_sub(estimated_input)
+                .saturating_add(input);
         }
         usage.set(total);
     });
@@ -410,18 +456,25 @@ mod budget_tests {
     async fn budget_uses_reported_input_and_blocks_the_next_reservation() {
         with_llm_budget(Some(100), async {
             reserve_model_request(40).unwrap();
-            record_model_usage(40, &serde_json::json!({"prompt_tokens": 70, "completion_tokens": 9}));
+            record_model_usage(
+                40,
+                &serde_json::json!({"prompt_tokens": 70, "completion_tokens": 9}),
+            );
             assert_eq!(remaining_input_budget(), Some(30));
             reserve_model_request(25).unwrap();
             assert_eq!(remaining_input_budget(), Some(5));
-            assert_eq!(reserve_model_request(6).unwrap_err().to_string(), INPUT_BUDGET_REACHED);
+            assert_eq!(
+                reserve_model_request(6).unwrap_err().to_string(),
+                INPUT_BUDGET_REACHED
+            );
             assert!(reserve_model_request(1).is_err());
             record_local_cache_hit();
             let usage = task_llm_usage().unwrap();
             assert_eq!(usage.requests, 2);
             assert_eq!(usage.accounted_input_tokens, 95);
             assert_eq!(usage.local_cache_hits, 1);
-        }).await;
+        })
+        .await;
         assert!(task_llm_usage().is_none());
     }
 }
@@ -429,16 +482,19 @@ mod budget_tests {
 impl LlmUsage {
     fn record(&mut self, usage: &serde_json::Value) -> Option<u64> {
         let deepseek_hit = usage["prompt_cache_hit_tokens"].as_u64();
-        let input = usage["prompt_tokens"].as_u64().or_else(|| {
-            deepseek_hit?.checked_add(usage["prompt_cache_miss_tokens"].as_u64()?)
-        });
-        let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64().or(deepseek_hit);
+        let input = usage["prompt_tokens"]
+            .as_u64()
+            .or_else(|| deepseek_hit?.checked_add(usage["prompt_cache_miss_tokens"].as_u64()?));
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or(deepseek_hit);
         Self::add(&mut self.input_tokens, input);
         Self::add(&mut self.output_tokens, usage["completion_tokens"].as_u64());
         if let (Some(input), Some(cached)) = (input, cached) {
             if cached <= input {
                 Self::add(&mut self.cached_input_tokens, Some(cached));
-                self.cache_reported_input_tokens = self.cache_reported_input_tokens.saturating_add(input);
+                self.cache_reported_input_tokens =
+                    self.cache_reported_input_tokens.saturating_add(input);
             }
         }
         input
@@ -487,21 +543,35 @@ impl LlmClient {
         let Some(ca_file) = config.collector.remote_extraction_ca_file.as_deref() else {
             return Ok(Self::new(config.extraction_llm().clone()));
         };
-        let cfg = config.collector.extraction_llm.as_ref()
+        let cfg = config
+            .collector
+            .extraction_llm
+            .as_ref()
             .context("remote extraction requires a dedicated collector.extraction_llm")?;
-        let url = reqwest::Url::parse(cfg.base_url.trim()).context("invalid remote extraction URL")?;
-        ensure!(url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none(), "remote extraction requires a plain HTTPS base URL");
+        let url =
+            reqwest::Url::parse(cfg.base_url.trim()).context("invalid remote extraction URL")?;
+        ensure!(
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "remote extraction requires a plain HTTPS base URL"
+        );
         let mut credential = resolve_credentials(cfg.api_key.as_ref(), &cfg.api_key_env);
-        if !credential.is_configured() && cfg.base_url.trim_end_matches('/') == config.llm.base_url.trim_end_matches('/') {
+        if !credential.is_configured()
+            && cfg.base_url.trim_end_matches('/') == config.llm.base_url.trim_end_matches('/')
+        {
             credential = resolve_credentials(config.llm.api_key.as_ref(), &config.llm.api_key_env);
         }
-        let ca = std::fs::read(expand_tilde(ca_file)).context("cannot read the remote extraction CA")?;
+        let ca =
+            std::fs::read(expand_tilde(ca_file)).context("cannot read the remote extraction CA")?;
         let certificate = if ca.starts_with(b"-----BEGIN") {
             reqwest::Certificate::from_pem(&ca)
         } else {
             reqwest::Certificate::from_der(&ca)
-        }.context("invalid remote extraction CA certificate")?;
+        }
+        .context("invalid remote extraction CA certificate")?;
         let http = model_transport(cfg.timeout_ms, false)
             .https_only(true)
             .no_proxy()
@@ -510,7 +580,13 @@ impl LlmClient {
             .add_root_certificate(certificate)
             .build()
             .context("unable to configure remote extraction transport")?;
-        Ok(Self { cfg: cfg.clone(), credential, http, remote_extraction: true, prompts: Default::default() })
+        Ok(Self {
+            cfg: cfg.clone(),
+            credential,
+            http,
+            remote_extraction: true,
+            prompts: Default::default(),
+        })
     }
 
     pub(crate) fn can_extract_sessions(&self) -> bool {
@@ -519,19 +595,33 @@ impl LlmClient {
 
     pub(crate) fn for_confirmed_extraction(config: &AppConfig) -> Result<Self> {
         let cfg = config.extraction_llm().clone();
-        if config.collector.remote_extraction_ca_file.is_some() || is_loopback_model_url(&cfg.base_url) {
+        if config.collector.remote_extraction_ca_file.is_some()
+            || is_loopback_model_url(&cfg.base_url)
+        {
             return Self::for_extraction(config);
         }
         let url = reqwest::Url::parse(cfg.base_url.trim()).context("invalid extraction URL")?;
-        ensure!(url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none(), "confirmed extraction requires a plain HTTPS base URL");
+        ensure!(
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "confirmed extraction requires a plain HTTPS base URL"
+        );
         let credential = resolve_credentials(cfg.api_key.as_ref(), &cfg.api_key_env);
         let http = model_transport(cfg.timeout_ms, false)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("unable to configure extraction transport")?;
-        Ok(Self { cfg, credential, http, remote_extraction: true, prompts: Default::default() })
+        Ok(Self {
+            cfg,
+            credential,
+            http,
+            remote_extraction: true,
+            prompts: Default::default(),
+        })
     }
 
     pub(crate) fn can_extract_locally(&self) -> bool {
@@ -543,18 +633,31 @@ impl LlmClient {
     }
 
     pub(crate) fn configure_pi(&self, command: &mut Command) -> bool {
-        if !self.cfg.enabled { return false; }
-        let Some(key) = self.credential.secret() else { return false; };
-        command.env("AMEM_PI_RUNTIME_MODEL", &self.cfg.model)
-            .env("AMEM_PI_RUNTIME_BASE_URL", self.cfg.base_url.trim_end_matches('/'))
+        if !self.cfg.enabled {
+            return false;
+        }
+        let Some(key) = self.credential.secret() else {
+            return false;
+        };
+        command
+            .env("AMEM_PI_RUNTIME_MODEL", &self.cfg.model)
+            .env(
+                "AMEM_PI_RUNTIME_BASE_URL",
+                self.cfg.base_url.trim_end_matches('/'),
+            )
             .env("AMEM_PI_RUNTIME_KEY", key.as_str());
         true
     }
 
-    pub(crate) async fn complete_pi(&self, system: &str, prompt: &str, max_tokens: u32,
+    pub(crate) async fn complete_pi(
+        &self,
+        system: &str,
+        prompt: &str,
+        max_tokens: u32,
         mut on_text: impl FnMut(&str),
     ) -> Result<String> {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/pi/chat-turn.js");
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/pi/chat-turn.js");
         let mut command = Command::new("node");
         if !self.configure_pi(&mut command) {
             bail!("Pi response runtime unavailable");
@@ -562,9 +665,13 @@ impl LlmClient {
         if !script.is_file() {
             return self.complete(system, prompt).await;
         }
-        let child = command.arg(script)
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()).kill_on_drop(true).spawn();
+        let child = command
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
         let mut child = match child {
             Ok(child) => child,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -577,29 +684,50 @@ impl LlmClient {
             "max_tokens": max_tokens.min(self.cfg.max_tokens),
             "stream_output": true,
         }))?;
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("Pi stdin unavailable"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("Pi stdin unavailable"))?;
         stdin.write_all(&request).await?;
         stdin.shutdown().await?;
         drop(stdin);
         #[derive(Deserialize)]
-        struct PiAnswer { text: Option<String>, delta: Option<String> }
-        let stdout = child.stdout.take().ok_or_else(|| anyhow!("Pi stdout unavailable"))?;
+        struct PiAnswer {
+            text: Option<String>,
+            delta: Option<String>,
+        }
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("Pi stdout unavailable"))?;
         let mut lines = BufReader::new(stdout).lines();
         let mut final_text = None;
         while let Some(line) = lines.next_line().await? {
             let answer: PiAnswer = serde_json::from_str(&line)?;
-            if let Some(delta) = answer.delta { on_text(&delta); }
-            if let Some(text) = answer.text { final_text = Some(text); }
+            if let Some(delta) = answer.delta {
+                on_text(&delta);
+            }
+            if let Some(text) = answer.text {
+                final_text = Some(text);
+            }
         }
-        if !child.wait().await?.success() { bail!("Pi response turn failed"); }
-        final_text.filter(|text| !text.trim().is_empty()).ok_or_else(|| anyhow!("Pi returned an empty answer"))
+        if !child.wait().await?.success() {
+            bail!("Pi response turn failed");
+        }
+        final_text
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| anyhow!("Pi returned an empty answer"))
     }
 
     pub async fn complete(&self, system_prompt: &str, user_prompt: &str) -> Result<String> {
-        self.complete_with_cache_key(system_prompt, user_prompt, None).await
+        self.complete_with_cache_key(system_prompt, user_prompt, None)
+            .await
     }
 
-    pub(crate) async fn complete_with_cache_key(&self, system_prompt: &str, user_prompt: &str,
+    pub(crate) async fn complete_with_cache_key(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
         cache_key: Option<&str>,
     ) -> Result<String> {
         if !self.cfg.enabled {
@@ -615,7 +743,10 @@ impl LlmClient {
                     self.credential.reason().unwrap_or("credential unavailable")
                 )
             })?;
-        let url = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.cfg.base_url.trim_end_matches('/')
+        );
         let system_prompt = redact(system_prompt);
         let user_prompt = redact(user_prompt);
         let body = ChatRequest {
@@ -632,8 +763,11 @@ impl LlmClient {
             ],
             max_tokens: self.cfg.max_tokens,
             temperature: self.cfg.temperature,
-            prompt_cache_key: cache_key.filter(|_| reqwest::Url::parse(&self.cfg.base_url)
-                .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.openai.com"))),
+            prompt_cache_key: cache_key.filter(|_| {
+                reqwest::Url::parse(&self.cfg.base_url).is_ok_and(|url| {
+                    url.scheme() == "https" && url.host_str() == Some("api.openai.com")
+                })
+            }),
         };
         let estimated_input = request_input_estimate(&system_prompt, &user_prompt);
         reserve_model_request(estimated_input)?;
@@ -646,7 +780,11 @@ impl LlmClient {
             .await
             .map_err(|error| transport_error("LLM", &error))?;
         if !resp.status().is_success() {
-            bail!("LLM_HTTP_STATUS: model={} status={}", self.cfg.model, resp.status().as_u16());
+            bail!(
+                "LLM_HTTP_STATUS: model={} status={}",
+                self.cfg.model,
+                resp.status().as_u16()
+            );
         }
         let parsed = resp
             .json::<ChatResponse>()
@@ -670,16 +808,24 @@ impl LlmClient {
 
 pub(crate) fn is_loopback_model_url(value: &str) -> bool {
     reqwest::Url::parse(value).ok().is_some_and(|url| {
-        matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| {
-            host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        })
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
     })
 }
 
 pub(crate) fn is_ollama_url(value: &str) -> bool {
-    is_loopback_model_url(value) && reqwest::Url::parse(value)
-        .is_ok_and(|url| url.scheme() == "http" && url.port() == Some(11434) && url.path().trim_end_matches('/') == "/v1")
+    is_loopback_model_url(value)
+        && reqwest::Url::parse(value).is_ok_and(|url| {
+            url.scheme() == "http"
+                && url.port() == Some(11434)
+                && url.path().trim_end_matches('/') == "/v1"
+        })
 }
 
 fn model_credential(key: Option<&crate::config::ApiKey>, env: &str, local: bool) -> Credential {
@@ -694,7 +840,9 @@ fn model_credential(key: Option<&crate::config::ApiKey>, env: &str, local: bool)
 fn model_transport(timeout_ms: u64, local: bool) -> reqwest::ClientBuilder {
     let builder = Client::builder().timeout(Duration::from_millis(timeout_ms.max(1)));
     if local {
-        builder.no_proxy().redirect(reqwest::redirect::Policy::none())
+        builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .resolve("localhost", std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
     } else {
         builder
@@ -703,9 +851,9 @@ fn model_transport(timeout_ms: u64, local: bool) -> reqwest::ClientBuilder {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::EMBEDDING_DIMENSIONS;
     use super::*;
     use crate::config::ApiKey;
+    use crate::config::EMBEDDING_DIMENSIONS;
     use crate::embedding::test_support::{MockResponse, MockServer};
     use serde_json::json;
 
@@ -738,9 +886,7 @@ mod tests {
         let data: Vec<_> = inputs
             .iter()
             .enumerate()
-            .map(|(position, embedding)| {
-                json!({"index": position % 8, "embedding": embedding})
-            })
+            .map(|(position, embedding)| json!({"index": position % 8, "embedding": embedding}))
             .collect();
         let response: EmbeddingResponse = serde_json::from_value(json!({"data": data})).unwrap();
 
@@ -755,16 +901,34 @@ mod tests {
             MockResponse::json(200, embedding_response(vec![vector(1.0, 1024)])),
             MockResponse::json(200, embedding_response(vec![vector(1.0, 1024)])),
             MockResponse::json(200, embedding_response(vec![vector(1.0, 1536)])),
-        ]).await;
+        ])
+        .await;
         let config = EmbeddingConfig {
-            enabled: true, dimensions: 1024, base_url: server.base_url.clone(),
-            api_key: Some(ApiKey::from("test-key")), ..Default::default()
+            enabled: true,
+            dimensions: 1024,
+            base_url: server.base_url.clone(),
+            api_key: Some(ApiKey::from("test-key")),
+            ..Default::default()
         };
         let native = EmbeddingClient::new(config.clone());
-        let selectable = EmbeddingClient::new(EmbeddingConfig { request_dimensions: true, ..config });
+        let selectable = EmbeddingClient::new(EmbeddingConfig {
+            request_dimensions: true,
+            ..config
+        });
         assert_eq!(native.embed_one("native output").await.unwrap().len(), 1024);
-        assert_eq!(selectable.embed_one("requested output").await.unwrap().len(), 1024);
-        let error = selectable.embed_one("invalid output").await.unwrap_err().to_string();
+        assert_eq!(
+            selectable
+                .embed_one("requested output")
+                .await
+                .unwrap()
+                .len(),
+            1024
+        );
+        let error = selectable
+            .embed_one("invalid output")
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("expected 1024, received 1536"));
         let requests = server.requests();
         let native: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
@@ -796,7 +960,11 @@ mod tests {
         cfg.batch_size = 2;
         let client = EmbeddingClient::new(cfg);
 
-        let texts = vec!["first".to_string(), "second".to_string(), "third".to_string()];
+        let texts = vec![
+            "first".to_string(),
+            "second".to_string(),
+            "third".to_string(),
+        ];
         let vectors = client.embed_batch(&texts).await.unwrap();
         assert_eq!(vectors.len(), 3);
         assert_eq!(vectors[0], l2_normalize(vector(2.0, EMBEDDING_DIMENSIONS)));
@@ -810,7 +978,9 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|request| request.method == "POST"));
-        assert!(requests.iter().all(|request| request.path == "/v1/embeddings"));
+        assert!(requests
+            .iter()
+            .all(|request| request.path == "/v1/embeddings"));
         assert!(requests
             .iter()
             .all(|request| request.authorization.as_deref() == Some("Bearer yaml-secret")));
@@ -830,7 +1000,9 @@ mod tests {
                 index: 0,
             }],
         };
-        assert!(wrong_dimension.into_vectors(1, EMBEDDING_DIMENSIONS).is_err());
+        assert!(wrong_dimension
+            .into_vectors(1, EMBEDDING_DIMENSIONS)
+            .is_err());
 
         let duplicate_index = EmbeddingResponse {
             data: vec![
@@ -844,7 +1016,9 @@ mod tests {
                 },
             ],
         };
-        assert!(duplicate_index.into_vectors(2, EMBEDDING_DIMENSIONS).is_err());
+        assert!(duplicate_index
+            .into_vectors(2, EMBEDDING_DIMENSIONS)
+            .is_err());
 
         let zero_norm = EmbeddingResponse {
             data: vec![EmbeddingItem {
@@ -877,12 +1051,22 @@ mod tests {
             json!({"prompt_tokens": 40}),
             serde_json::Value::Null,
         ];
-        let server = MockServer::start(results.into_iter().map(|usage| {
-            MockResponse::json(200, json!({
-                "choices": [{"message": {"content": "fact"}}],
-                "usage": usage,
-            }).to_string())
-        }).collect()).await;
+        let server = MockServer::start(
+            results
+                .into_iter()
+                .map(|usage| {
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "choices": [{"message": {"content": "fact"}}],
+                            "usage": usage,
+                        })
+                        .to_string(),
+                    )
+                })
+                .collect(),
+        )
+        .await;
         let client = LlmClient::new(LlmConfig {
             enabled: true,
             base_url: server.base_url.clone(),
@@ -892,7 +1076,13 @@ mod tests {
 
         track_llm_usage(async {
             for _ in 0..4 {
-                assert_eq!(client.complete("Extract a fact", "Example source").await.unwrap(), "fact");
+                assert_eq!(
+                    client
+                        .complete("Extract a fact", "Example source")
+                        .await
+                        .unwrap(),
+                    "fact"
+                );
             }
             let usage = task_llm_usage().unwrap();
             assert_eq!(usage.requests, 4);
@@ -900,13 +1090,15 @@ mod tests {
             assert_eq!(usage.output_tokens, Some(14));
             assert_eq!(usage.cached_input_tokens, Some(60));
             assert_eq!(usage.cache_reported_input_tokens, 130);
-        }).await;
+        })
+        .await;
         assert!(task_llm_usage().is_none());
         track_llm_usage(async {
             let usage = task_llm_usage().unwrap();
             assert_eq!(usage.requests, 0);
             assert_eq!(usage.cached_input_tokens, None);
-        }).await;
+        })
+        .await;
         server.finish().await;
     }
 
@@ -928,15 +1120,24 @@ mod tests {
         let client = LlmClient::new(cfg);
 
         assert_eq!(
-            client.complete("system instruction", "source memory").await.unwrap(),
+            client
+                .complete("system instruction", "source memory")
+                .await
+                .unwrap(),
             "compressed memory"
         );
-        assert!(client.complete("system instruction", "source memory").await.is_err());
+        assert!(client
+            .complete("system instruction", "source memory")
+            .await
+            .is_err());
 
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].path, "/v1/chat/completions");
-        assert_eq!(requests[0].authorization.as_deref(), Some("Bearer llm-secret"));
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer llm-secret")
+        );
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(body["model"], "mock-chat");
         assert_eq!(body["max_tokens"], 8000);

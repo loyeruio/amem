@@ -47,7 +47,10 @@ pub(super) async fn overview(
         return Err(INVALID);
     }
     tokio::task::spawn_blocking(move || {
-        let projects = state.store.review_catalog(input.background).map_err(|_| FAILED)?;
+        let projects = state
+            .store
+            .review_catalog(input.background)
+            .map_err(|_| FAILED)?;
         let Some(id) = input.project else {
             return Ok(Json(json!({"projects":projects})));
         };

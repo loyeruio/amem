@@ -38,7 +38,9 @@ pub(super) fn read_messages(db: &Connection, id: &str) -> Result<Vec<TranscriptT
     while let Some(row) = rows.next()? {
         let msg_id: String = row.get(0)?;
         let text: Option<String> = row.get(3)?;
-        let Some(text) = text.as_deref().and_then(transcript_text) else { continue };
+        let Some(text) = text.as_deref().and_then(transcript_text) else {
+            continue;
+        };
         if msg_id == previous {
             if let Some(turn) = turns.last_mut() {
                 turn.text.push('\n');
@@ -46,7 +48,9 @@ pub(super) fn read_messages(db: &Connection, id: &str) -> Result<Vec<TranscriptT
             }
         } else {
             turns.push(TranscriptTurn {
-                turn_index: turns.len() + 1, role: row.get(2)?, text,
+                turn_index: turns.len() + 1,
+                role: row.get(2)?,
+                text,
                 timestamp: row.get::<_, Option<i64>>(1)?.map(|ms| ms / 1000),
             });
             previous = msg_id;
@@ -56,10 +60,18 @@ pub(super) fn read_messages(db: &Connection, id: &str) -> Result<Vec<TranscriptT
 }
 
 pub(super) fn read(path: &Path, session: &str) -> Result<Vec<TranscriptTurn>> {
-    let Some(id) = session.strip_prefix(PREFIX) else { anyhow::bail!("invalid OpenCode session ID") };
+    let Some(id) = session.strip_prefix(PREFIX) else {
+        anyhow::bail!("invalid OpenCode session ID")
+    };
     let db = open(path)?;
-    ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND parent_id IS NULL)",
-        [id], |row| row.get::<_, bool>(0))?, "OpenCode session is unavailable");
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND parent_id IS NULL)",
+            [id],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "OpenCode session is unavailable"
+    );
     read_messages(&db, id)
 }
 
@@ -86,14 +98,34 @@ pub(super) fn index_file(store: &SqliteStore, path: &Path) -> Result<usize> {
             continue;
         }
         let turns = read_messages(&db, &native_id)?;
-        if turns.is_empty() { continue; }
-        let name = title.as_deref().and_then(transcript_text).or_else(|| {
-            turns.iter().find(|turn| turn.role == "user").map(|turn| turn.text.chars().take(240).collect())
-        }).map(|title| title.chars().take(240).collect::<String>());
-        let progress = turns.iter().rev().find(|turn| turn.role == "assistant")
+        if turns.is_empty() {
+            continue;
+        }
+        let name = title
+            .as_deref()
+            .and_then(transcript_text)
+            .or_else(|| {
+                turns
+                    .iter()
+                    .find(|turn| turn.role == "user")
+                    .map(|turn| turn.text.chars().take(240).collect())
+            })
+            .map(|title| title.chars().take(240).collect::<String>());
+        let progress = turns
+            .iter()
+            .rev()
+            .find(|turn| turn.role == "assistant")
             .map(|turn| turn.text.chars().take(360).collect::<String>());
-        store.observe_session_with_times(&id, "opencode", workspace.as_deref(), name.as_deref(), progress.as_deref(),
-            Some("idle"), Some((started / 1000, updated / 1000)), true)?;
+        store.observe_session_with_times(
+            &id,
+            "opencode",
+            workspace.as_deref(),
+            name.as_deref(),
+            progress.as_deref(),
+            Some("idle"),
+            Some((started / 1000, updated / 1000)),
+            true,
+        )?;
         store.register_opencode_source(&id, &source)?;
         store.index_transcript(&id, &source, &revision, &turns)?;
         present.push(id);
@@ -125,10 +157,19 @@ mod tests {
         let turns = read(&path, "opencode:s1").unwrap();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].text, "cache policy");
-        assert_eq!(store.raw_session_matches("cache policy", Some("C:/Projects/Engine"), None).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .raw_session_matches("cache policy", Some("C:/Projects/Engine"), None)
+                .unwrap()
+                .len(),
+            1
+        );
         conn.execute("DELETE FROM session", []).unwrap();
         assert_eq!(index_file(&store, &path).unwrap(), 1);
-        assert!(store.raw_session_matches("cache policy", None, None).unwrap().is_empty());
+        assert!(store
+            .raw_session_matches("cache policy", None, None)
+            .unwrap()
+            .is_empty());
         drop(conn);
         std::fs::remove_file(path).unwrap();
     }

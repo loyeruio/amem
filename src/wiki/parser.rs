@@ -30,11 +30,7 @@ pub fn parse_wiki_markdown(wiki_root: &Path, file_path: &Path, raw: &str) -> Par
     }
     .to_string();
 
-    let mut title = slug
-        .rsplit('/')
-        .next()
-        .unwrap_or(&slug)
-        .replace('-', " ");
+    let mut title = slug.rsplit('/').next().unwrap_or(&slug).replace('-', " ");
     let mut summary = String::new();
     let mut tags: Vec<String> = Vec::new();
     let mut headings: Vec<String> = Vec::new();
@@ -69,14 +65,20 @@ pub fn parse_wiki_markdown(wiki_root: &Path, file_path: &Path, raw: &str) -> Par
     for line in body.lines() {
         let t = line.trim();
         if let Some(h1) = t.strip_prefix("# ") {
-            if !h1.trim().is_empty() && title == slug.rsplit('/').next().unwrap_or(&slug).replace('-', " ") {
+            if !h1.trim().is_empty()
+                && title == slug.rsplit('/').next().unwrap_or(&slug).replace('-', " ")
+            {
                 title = h1.trim().to_string();
             }
         } else if let Some(h2) = t.strip_prefix("## ") {
             headings.push(h2.trim().to_string());
         } else if let Some(h3) = t.strip_prefix("### ") {
             headings.push(h3.trim().to_string());
-        } else if summary.is_empty() && !t.is_empty() && !t.starts_with('#') && !t.starts_with("```") {
+        } else if summary.is_empty()
+            && !t.is_empty()
+            && !t.starts_with('#')
+            && !t.starts_with("```")
+        {
             summary = t.chars().take(160).collect();
         }
     }
@@ -122,7 +124,9 @@ pub fn extract_wikilinks(text: &str) -> Vec<String> {
 /// Extract a single Markdown section by heading name (H2/H3) for low-token progressive reading.
 pub fn extract_section(raw: &str, section_name: &str) -> Option<String> {
     let target = section_name.trim().to_lowercase();
-    if target.is_empty() { return None; }
+    if target.is_empty() {
+        return None;
+    }
     let mut fence: Option<(char, usize)> = None;
     let mut capturing = false;
     let mut capture_level = 0usize;
@@ -136,12 +140,17 @@ pub fn extract_section(raw: &str, section_name: &str) -> Option<String> {
             let width = trimmed.chars().take_while(|c| *c == mark).count();
             match fence {
                 None if width >= 3 => fence = Some((mark, width)),
-                Some((m, n)) if m == mark && width >= n && trimmed[width..].trim().is_empty() => fence = None,
+                Some((m, n)) if m == mark && width >= n && trimmed[width..].trim().is_empty() => {
+                    fence = None
+                }
                 _ => {}
             }
         }
         let heading_level = trimmed.bytes().take_while(|b| *b == b'#').count();
-        if !in_code && (1..=6).contains(&heading_level) && trimmed[heading_level..].starts_with(char::is_whitespace) {
+        if !in_code
+            && (1..=6).contains(&heading_level)
+            && trimmed[heading_level..].starts_with(char::is_whitespace)
+        {
             let h_text = trimmed.trim_start_matches('#').trim().to_lowercase();
             if capturing {
                 if heading_level <= capture_level {
@@ -167,36 +176,62 @@ pub fn extract_section(raw: &str, section_name: &str) -> Option<String> {
 }
 
 fn is_project_digest(value: &str) -> bool {
-    value.len() == 16 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub(crate) fn project_wiki_directory(workspace: &str) -> Option<String> {
-    if let Some(hash) = workspace.strip_prefix("repo:").filter(|hash| is_project_digest(hash)) {
+    if let Some(hash) = workspace
+        .strip_prefix("repo:")
+        .filter(|hash| is_project_digest(hash))
+    {
         Some(format!("projects/repo-{hash}/concepts"))
     } else if is_project_digest(workspace) {
         Some(format!("projects/ws-{workspace}/concepts"))
-    } else { None }
+    } else {
+        None
+    }
 }
 
 pub(crate) fn session_wiki_slug(session_id: &str) -> String {
-    format!("projects/session-{}/concepts/conversation", sha256_hex(session_id))
+    format!(
+        "projects/session-{}/concepts/conversation",
+        sha256_hex(session_id)
+    )
 }
 
 pub(crate) fn project_wiki_workspace(slug: &str) -> Option<String> {
     let mut parts = slug.split('/');
-    if parts.next()? != "projects" { return None; }
+    if parts.next()? != "projects" {
+        return None;
+    }
     let identity = parts.next()?;
-    if parts.next()? != "concepts" { return None; }
+    if parts.next()? != "concepts" {
+        return None;
+    }
     let page = parts.next()?;
-    if page.is_empty() || parts.next().is_some() { return None; }
+    if page.is_empty() || parts.next().is_some() {
+        return None;
+    }
     if let Some(hash) = identity.strip_prefix("session-").filter(|hash| {
-        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     }) {
         Some(format!("session:{hash}"))
-    } else if let Some(hash) = identity.strip_prefix("repo-").filter(|hash| is_project_digest(hash)) {
+    } else if let Some(hash) = identity
+        .strip_prefix("repo-")
+        .filter(|hash| is_project_digest(hash))
+    {
         Some(format!("repo:{hash}"))
     } else {
-        identity.strip_prefix("ws-").filter(|hash| is_project_digest(hash)).map(str::to_owned)
+        identity
+            .strip_prefix("ws-")
+            .filter(|hash| is_project_digest(hash))
+            .map(str::to_owned)
     }
 }
 
@@ -207,7 +242,10 @@ mod tests {
     #[test]
     fn section_lookup_never_returns_the_wrong_article() {
         let md = "## Rollout plan\nold\n~~~md\n## Rollout\n~~~\n## Rollout\nok\n#### Details\nmore\n## Next\nend";
-        assert_eq!(extract_section(md, " rollout ").as_deref(), Some("## Rollout\nok\n#### Details\nmore"));
+        assert_eq!(
+            extract_section(md, " rollout ").as_deref(),
+            Some("## Rollout\nok\n#### Details\nmore")
+        );
         for name in [" ", "missing", "plan", "Roll"] {
             assert!(extract_section(md, name).is_none());
         }

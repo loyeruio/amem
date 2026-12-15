@@ -215,14 +215,25 @@ mod transitions;
 pub(crate) use transitions::{incoming_conflict, project_changes, project_record};
 
 impl Row {
-    fn explicit_raw(&self, db:&Connection) -> Result<Option<String>> {
-        if self.mode!="explicit" || self.note.is_some() { return Ok(None); }
-        Ok(db.query_row("SELECT raw_content FROM memories WHERE id=?1",[&self.id], |r|r.get(0))?)
+    fn explicit_raw(&self, db: &Connection) -> Result<Option<String>> {
+        if self.mode != "explicit" || self.note.is_some() {
+            return Ok(None);
+        }
+        Ok(db.query_row(
+            "SELECT raw_content FROM memories WHERE id=?1",
+            [&self.id],
+            |r| r.get(0),
+        )?)
     }
 
     fn revision(&self, raw: Option<&str>) -> String {
-        memory_hash(&self.line,self.note.as_ref().map(|n|n.text.as_str())
-            .or(super::memory_body::MemoryBody::encoded(raw)))
+        memory_hash(
+            &self.line,
+            self.note
+                .as_ref()
+                .map(|n| n.text.as_str())
+                .or(super::memory_body::MemoryBody::encoded(raw)),
+        )
     }
 
     fn visible(&self, scope: &ProjectScope, session: Option<&str>) -> bool {
@@ -259,10 +270,13 @@ impl Row {
 // status independently, without following or exposing an out-of-scope ID.
 fn linked_summary(db: &Connection, row: &Row, now: i64) -> Result<Value> {
     let mut item = row.summary(now);
-    let outgoing: Option<String> = db.query_row(
-        "SELECT relation FROM memory_replacements WHERE old_memory_id=?1",
-        [&row.id], |r| r.get(0),
-    ).optional()?;
+    let outgoing: Option<String> = db
+        .query_row(
+            "SELECT relation FROM memory_replacements WHERE old_memory_id=?1",
+            [&row.id],
+            |r| r.get(0),
+        )
+        .optional()?;
     if outgoing.as_deref() == Some("conflict") || incoming_conflict(db, &row.id)? {
         item["state"] = json!("conflict");
     } else if outgoing.is_some() {
@@ -285,8 +299,8 @@ impl SqliteStore {
         let now = now_ts();
         let mut data = item.summary(now);
         let raw = item.explicit_raw(&db)?;
-        if item.mode=="explicit" && item.note.is_none() {
-            if let Some(body) = super::memory_body::MemoryBody::read(&item.line,raw.as_deref()) {
+        if item.mode == "explicit" && item.note.is_none() {
+            if let Some(body) = super::memory_body::MemoryBody::read(&item.line, raw.as_deref()) {
                 data["full_content"] = json!(body.full_content);
                 data["context"] = json!(body.context);
                 data["gotcha"] = json!(body.gotcha);
@@ -357,7 +371,9 @@ impl SqliteStore {
             next.push(link);
             seen.push(target);
         }
-        let incomplete = next.last().is_some_and(|last| last["state"] == "superseded");
+        let incomplete = next
+            .last()
+            .is_some_and(|last| last["state"] == "superseded");
         if let Some(first) = next.first() {
             data["state"] = json!(if first["relation"] == "conflict" {
                 "conflict"
@@ -372,9 +388,12 @@ impl SqliteStore {
             }
         }
         for step in &mut next {
-            step["requires_review"] = json!(step["state"] != "current"
-                || step["relation"] != "update" || step["inferred"] == true
-                || data["inferred"] == true);
+            step["requires_review"] = json!(
+                step["state"] != "current"
+                    || step["relation"] != "update"
+                    || step["inferred"] == true
+                    || data["inferred"] == true
+            );
         }
         data["next"] = json!(next);
         // Bound the walk per target, independently of the age of the change.
@@ -402,15 +421,25 @@ impl SqliteStore {
         previous.truncate(RELATIONS);
         // Do not promote a guess, a conflict, or an incomplete history into a decision.
         if let Some(links) = data["next"].as_array().filter(|v| !v.is_empty()) {
-            let disputed = data["state"] == "conflict" || links.iter().any(|link|
-                link["relation"] == "conflict" || link["state"] == "conflict");
-            let inferred = data["inferred"] == true || links.iter().any(|link| link["inferred"] == true);
-            let resolution = if disputed { "conflict" }
-                else if partial { "partial" }
-                else if links.iter().any(|link| link["relation"] != "update")
-                    || links.last().is_none_or(|link| link["state"] != "current") { "historical" }
-                else if inferred { "inferred" }
-                else { "updated" };
+            let disputed = data["state"] == "conflict"
+                || links
+                    .iter()
+                    .any(|link| link["relation"] == "conflict" || link["state"] == "conflict");
+            let inferred =
+                data["inferred"] == true || links.iter().any(|link| link["inferred"] == true);
+            let resolution = if disputed {
+                "conflict"
+            } else if partial {
+                "partial"
+            } else if links.iter().any(|link| link["relation"] != "update")
+                || links.last().is_none_or(|link| link["state"] != "current")
+            {
+                "historical"
+            } else if inferred {
+                "inferred"
+            } else {
+                "updated"
+            };
             data["resolution"] = json!(resolution);
         }
         data["previous"] = json!(previous);
@@ -610,10 +639,18 @@ mod tests {
         assert_eq!(get(&second)["previous"][0]["reason"], "port taken");
         assert_eq!(get(&second)["state"], "current");
         assert_eq!(get(&first)["resolution"], "inferred");
-        let third = store.write_passive_memory(
-            &fact("[PC5D] F:port 8234"), None,
-            SemanticAction::Replace { prior: &second, relation: "conflict", evidence: "disputed" },
-        ).unwrap().memory_id;
+        let third = store
+            .write_passive_memory(
+                &fact("[PC5D] F:port 8234"),
+                None,
+                SemanticAction::Replace {
+                    prior: &second,
+                    relation: "conflict",
+                    evidence: "disputed",
+                },
+            )
+            .unwrap()
+            .memory_id;
         let chain = get(&first);
         assert_eq!(chain["next"][0]["state"], "conflict");
         assert_eq!(chain["next"][1]["state"], "conflict");

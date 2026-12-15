@@ -236,7 +236,10 @@ pub(crate) fn ingest(conn: &mut Connection, input: &[HistorySession]) -> Result<
                 if existing {
                     clear_search.execute([&memory_id])?;
                 }
-                insert_search.execute(params![memory_id, crate::engine::lexical::index_body(&raw, hash.as_deref())])?;
+                insert_search.execute(params![
+                    memory_id,
+                    crate::engine::lexical::index_body(&raw, hash.as_deref())
+                ])?;
                 for term in &keywords {
                     let normalized = term.to_lowercase();
                     add_cue.execute(params![sha256_hex(&normalized), term, normalized, now])?;

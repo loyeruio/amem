@@ -22,20 +22,38 @@ pub(super) struct Draft<'a> {
 }
 
 pub(super) async fn write_batch(
-    store: &SqliteStore, embedder: &EmbeddingClient, llm: &LlmClient,
-    drafts: &[Draft<'_>], allowed: Option<&AtomicBool>,
+    store: &SqliteStore,
+    embedder: &EmbeddingClient,
+    llm: &LlmClient,
+    drafts: &[Draft<'_>],
+    allowed: Option<&AtomicBool>,
 ) -> Result<usize> {
     let can_write = || allowed.is_none_or(|flag| flag.load(Ordering::Relaxed));
-    let workspace = drafts.iter().find(|draft| draft.input.scope == "project")
+    let workspace = drafts
+        .iter()
+        .find(|draft| draft.input.scope == "project")
         .and_then(|draft| workspace_hash(draft.input.workspace_path));
-    if drafts.iter().filter(|draft| draft.input.scope == "project").count() < 2
-        || !embedder.is_configured() || workspace.is_none()
+    if drafts
+        .iter()
+        .filter(|draft| draft.input.scope == "project")
+        .count()
+        < 2
+        || !embedder.is_configured()
+        || workspace.is_none()
     {
         let mut inserted = 0;
         for draft in drafts {
             anyhow::ensure!(can_write(), "passive capture paused");
-            let outcome = write(store, embedder, llm, &draft.input, draft.fact, draft.source, allowed)
-                .await?;
+            let outcome = write(
+                store,
+                embedder,
+                llm,
+                &draft.input,
+                draft.fact,
+                draft.source,
+                allowed,
+            )
+            .await?;
             anyhow::ensure!(outcome.is_some(), "passive capture paused");
             inserted += usize::from(outcome.is_some_and(|item| !item.deduplicated));
         }
@@ -51,13 +69,24 @@ pub(super) async fn write_batch(
         let vector = if draft.input.scope == "project" {
             match index_and_embed(store, embedder, &model, &workspace, draft.fact).await {
                 Ok(vector) => Some(vector),
-                Err(error) => { tracing::warn!(%error, "semantic memory index unavailable"); None }
+                Err(error) => {
+                    tracing::warn!(%error, "semantic memory index unavailable");
+                    None
+                }
             }
-        } else { None };
-        let nearest = vector.as_deref().map(|v| store.nearest_project_memories(&workspace, &model, v))
-            .transpose()?.unwrap_or_default();
+        } else {
+            None
+        };
+        let nearest = vector
+            .as_deref()
+            .map(|v| store.nearest_project_memories(&workspace, &model, v))
+            .transpose()?
+            .unwrap_or_default();
         if local_decision(draft.fact, &nearest).is_none() {
-            let prior: Vec<_> = nearest.iter().map(|row| serde_json::json!({"id": row.id, "fact": fact_text(&row.line)})).collect();
+            let prior: Vec<_> = nearest
+                .iter()
+                .map(|row| serde_json::json!({"id": row.id, "fact": fact_text(&row.line)}))
+                .collect();
             cases.push(serde_json::json!({"case": index, "new_fact": draft.fact,
                 "new_source": draft.quote, "prior": prior}));
         }
@@ -74,7 +103,9 @@ pub(super) async fn write_batch(
             );
             let system = format!("{}\n{format}", guide.language.text(JUDGE_EN, JUDGE));
             let input = serde_json::json!({"cases": cases}).to_string();
-            llm.complete(&system, &input).await.ok()
+            llm.complete(&system, &input)
+                .await
+                .ok()
                 .and_then(|response| serde_json::from_str(json_body(&response)).ok())
                 .unwrap_or(serde_json::Value::Null)
         }
@@ -82,24 +113,38 @@ pub(super) async fn write_batch(
     let mut inserted = 0;
     for (index, (draft, (vector, prior))) in drafts.iter().zip(prepared).enumerate() {
         anyhow::ensure!(can_write(), "passive capture paused");
-        let nearest = vector.as_deref().map(|v| store.nearest_project_memories(&workspace, &model, v))
-            .transpose()?.unwrap_or_default();
+        let nearest = vector
+            .as_deref()
+            .map(|v| store.nearest_project_memories(&workspace, &model, v))
+            .transpose()?
+            .unwrap_or_default();
         let action = if let Some(action) = local_decision(draft.fact, &nearest) {
             action
-        } else if case_count > 1 && prior.iter().map(|row| (&row.id, &row.line))
-            .eq(nearest.iter().map(|row| (&row.id, &row.line))) {
+        } else if case_count > 1
+            && prior
+                .iter()
+                .map(|row| (&row.id, &row.line))
+                .eq(nearest.iter().map(|row| (&row.id, &row.line)))
+        {
             let judgment = decisions["judgments"].as_array().and_then(|items| {
-                let mut matches = items.iter().filter(|item| item["case"].as_u64() == Some(index as u64));
+                let mut matches = items
+                    .iter()
+                    .filter(|item| item["case"].as_u64() == Some(index as u64));
                 let item = matches.next()?;
                 matches.next().is_none().then_some(item)
             });
-            judgment.map(|item| validated_action(&item.to_string(), draft.fact, draft.source, &nearest))
+            judgment
+                .map(|item| validated_action(&item.to_string(), draft.fact, draft.source, &nearest))
                 .unwrap_or(SemanticAction::Insert)
         } else {
             decide(llm, draft.fact, draft.source, &nearest).await
         };
         anyhow::ensure!(can_write(), "passive capture paused");
-        let outcome = store.write_passive_memory(&draft.input, vector.as_deref().map(|v| (model.as_str(), v)), action)?;
+        let outcome = store.write_passive_memory(
+            &draft.input,
+            vector.as_deref().map(|v| (model.as_str(), v)),
+            action,
+        )?;
         inserted += usize::from(!outcome.deduplicated);
     }
     Ok(inserted)
@@ -191,21 +236,28 @@ async fn decide<'a>(
     evidence: &'a str,
     nearest: &'a [SemanticCandidate],
 ) -> SemanticAction<'a> {
-    if let Some(action) = local_decision(fact, nearest) { return action; }
+    if let Some(action) = local_decision(fact, nearest) {
+        return action;
+    }
     let candidates: Vec<_> = nearest
         .iter()
         .map(|row| serde_json::json!({"id": row.id, "fact": fact_text(&row.line)}))
         .collect();
     let input = serde_json::json!({"new_fact":fact,"new_source":evidence,"prior":candidates});
     let guide = llm.prompt_source().read();
-    let Ok(response) = llm.complete(guide.language.text(JUDGE_EN, JUDGE), &input.to_string()).await else {
+    let Ok(response) = llm
+        .complete(guide.language.text(JUDGE_EN, JUDGE), &input.to_string())
+        .await
+    else {
         return SemanticAction::Insert;
     };
     validated_action(response.trim(), fact, evidence, nearest)
 }
 
 fn local_decision<'a>(fact: &str, nearest: &'a [SemanticCandidate]) -> Option<SemanticAction<'a>> {
-    let Some(first) = nearest.first() else { return Some(SemanticAction::Insert) };
+    let Some(first) = nearest.first() else {
+        return Some(SemanticAction::Insert);
+    };
     if first.similarity >= SAME_SIMILARITY && safely_equivalent(fact, &first.line) {
         return Some(SemanticAction::Reuse(&first.id));
     }
@@ -214,8 +266,11 @@ fn local_decision<'a>(fact: &str, nearest: &'a [SemanticCandidate]) -> Option<Se
 
 fn fact_terms(text: &str) -> BTreeSet<String> {
     let text = text.to_lowercase();
-    let mut terms: BTreeSet<_> = text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .filter(|part| part.len() >= 3).map(str::to_owned).collect();
+    let mut terms: BTreeSet<_> = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|part| part.len() >= 3)
+        .map(str::to_owned)
+        .collect();
     let chars = text.chars().collect::<Vec<_>>();
     for pair in chars.windows(2) {
         if pair.iter().all(|ch| ch.is_alphanumeric() && !ch.is_ascii()) {
@@ -226,14 +281,19 @@ fn fact_terms(text: &str) -> BTreeSet<String> {
 }
 
 fn unrelated_by_similarity(fact: &str, nearest: &[SemanticCandidate]) -> bool {
-    if nearest.is_empty() || nearest.iter().any(|candidate| !candidate.similarity.is_finite() || candidate.similarity >= RELATED_SIMILARITY) {
+    if nearest.is_empty()
+        || nearest.iter().any(|candidate| {
+            !candidate.similarity.is_finite() || candidate.similarity >= RELATED_SIMILARITY
+        })
+    {
         return false;
     }
     let terms = fact_terms(fact);
     // Shared identifiers, versions or Chinese phrases keep the semantic judge in the loop.
-    !terms.is_empty() && nearest.iter().all(|candidate| {
-        terms.is_disjoint(&fact_terms(fact_text(&candidate.line)))
-    })
+    !terms.is_empty()
+        && nearest
+            .iter()
+            .all(|candidate| terms.is_disjoint(&fact_terms(fact_text(&candidate.line))))
 }
 
 fn validated_action<'a>(
@@ -274,7 +334,8 @@ fn validated_action<'a>(
 
 fn json_body(response: &str) -> &str {
     let response = response.trim();
-    response.strip_prefix("```json")
+    response
+        .strip_prefix("```json")
         .and_then(|body| body.trim_end().strip_suffix("```"))
         .map_or(response, str::trim)
 }
@@ -373,30 +434,87 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
         let embedder = EmbeddingClient::new(EmbeddingConfig {
-            enabled: true, model: "test".into(), dimensions: 2, base_url: base.clone(), ..Default::default()
+            enabled: true,
+            model: "test".into(),
+            dimensions: 2,
+            base_url: base.clone(),
+            ..Default::default()
         });
-        let llm = LlmClient::new(LlmConfig { enabled: true, model: "test".into(), base_url: base, ..Default::default() });
+        let llm = LlmClient::new(LlmConfig {
+            enabled: true,
+            model: "test".into(),
+            base_url: base,
+            ..Default::default()
+        });
         let store = SqliteStore::open(std::path::Path::new(":memory:")).unwrap();
         let workspace = "D:/Work";
-        let olds = ["[PC5D] F:Cache listens on port 4500", "[PC5D] F:Filter listens on port 8123"];
-        let prior: Vec<_> = olds.iter().map(|line| (
-            store.insert_memory_with_cues("[PC5D]", line, line, "project", Some(workspace), "codex", None, "explicit", 0.6, &[])
-                .unwrap().memory_id, (*line).to_owned(),
-        )).collect();
-        store.save_memory_embeddings(&embedder.memory_index_key(), &prior, &[vec![1.0, 0.0], vec![0.0, 1.0]]).unwrap();
+        let olds = [
+            "[PC5D] F:Cache listens on port 4500",
+            "[PC5D] F:Filter listens on port 8123",
+        ];
+        let prior: Vec<_> = olds
+            .iter()
+            .map(|line| {
+                (
+                    store
+                        .insert_memory_with_cues(
+                            "[PC5D]",
+                            line,
+                            line,
+                            "project",
+                            Some(workspace),
+                            "codex",
+                            None,
+                            "explicit",
+                            0.6,
+                            &[],
+                        )
+                        .unwrap()
+                        .memory_id,
+                    (*line).to_owned(),
+                )
+            })
+            .collect();
+        store
+            .save_memory_embeddings(
+                &embedder.memory_index_key(),
+                &prior,
+                &[vec![1.0, 0.0], vec![0.0, 1.0]],
+            )
+            .unwrap();
         let draft = |fact: &'static str, line: &'static str| Draft {
             input: MemoryInput {
-                compact_code: "[PC5D]", compact_line: line, raw_content: fact, scope: "project",
-                workspace_path: Some(workspace), source_agent: "codex", source_session_id: None,
-                ingest_mode: "passive", importance: 0.6, keywords: &[],
+                compact_code: "[PC5D]",
+                compact_line: line,
+                raw_content: fact,
+                scope: "project",
+                workspace_path: Some(workspace),
+                source_agent: "codex",
+                source_session_id: None,
+                ingest_mode: "passive",
+                importance: 0.6,
+                keywords: &[],
             },
-            fact, source: fact, quote: fact,
+            fact,
+            source: fact,
+            quote: fact,
         };
         let items = [
-            draft("Cache now listens on port 4501", "[PC5D] F:Cache now listens on port 4501"),
-            draft("Filter now listens on port 8124", "[PC5D] F:Filter now listens on port 8124"),
+            draft(
+                "Cache now listens on port 4501",
+                "[PC5D] F:Cache now listens on port 4501",
+            ),
+            draft(
+                "Filter now listens on port 8124",
+                "[PC5D] F:Filter now listens on port 8124",
+            ),
         ];
-        assert_eq!(write_batch(&store, &embedder, &llm, &items, None).await.unwrap(), 2);
+        assert_eq!(
+            write_batch(&store, &embedder, &llm, &items, None)
+                .await
+                .unwrap(),
+            2
+        );
         let result = received.lock().unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["cases"].as_array().unwrap().len(), 2);

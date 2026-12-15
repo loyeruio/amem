@@ -3,7 +3,12 @@ use super::{
     chain::{HAS_NATIVE_SESSION, PRIMARY_SESSION},
     sqlite::SqliteStore,
 };
-use crate::{config::workspace_hash, engine::lexical::{focus_question, has_han, lookup_plan}, protocol::types::SessionSummary, quality};
+use crate::{
+    config::workspace_hash,
+    engine::lexical::{focus_question, has_han, lookup_plan},
+    protocol::types::SessionSummary,
+    quality,
+};
 use anyhow::Result;
 use rusqlite::params;
 use std::collections::HashSet;
@@ -119,28 +124,58 @@ impl PassageQuery {
             let (keys, anchors) = lookup_plan(&literal);
             // Mixed project names and severity labels may be separated from
             // their Chinese context by punctuation or a paragraph break.
-            labels = literal.split(|c: char| !c.is_ascii_alphanumeric())
+            labels = literal
+                .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|s| s.len() >= 2 && s.bytes().any(|b| b.is_ascii_alphabetic()))
-                .take(4).map(str::to_owned).collect();
+                .take(4)
+                .map(str::to_owned)
+                .collect();
             // Longer fragments can mask two independent hits (ABC vs AB + CD).
             // Keep one two-character probe per position. Complete gaps caused
             // by the term limit, but do not reconstruct a removed spoken prefix.
-            let first = anchors.iter().chain(&keys)
+            let first = anchors
+                .iter()
+                .chain(&keys)
                 .filter(|s| has_han(s) && s.chars().count() == 2)
-                .filter_map(|s| literal.find(s)).min().unwrap_or(0);
+                .filter_map(|s| literal.find(s))
+                .min()
+                .unwrap_or(0);
             let mut indices = literal[first..].char_indices().peekable();
             while let Some((pos, ch)) = indices.next() {
-                let Some(&(next, tail)) = indices.peek() else { break };
+                let Some(&(next, tail)) = indices.peek() else {
+                    break;
+                };
                 let start = first + pos;
                 let mid = first + next;
                 let end = mid + tail.len_utf8();
                 let word = &literal[start..end];
-                if !has_han(&literal[start..mid]) || !has_han(&literal[mid..end])
-                    || matches!(word, "上次" | "之前" | "当时" | "记得" | "改了" | "了什"
-                        | "来着" | "最近" | "后来" | "这个" | "那个" | "一下" | "怎么"
-                        | "哪些" | "了哪" | "还在" | "在吗" | "什么")
-                    || ch == '的' || matches!(tail, '了' | '的')
-                    || words.iter().any(|(_, w)| w == word) {
+                if !has_han(&literal[start..mid])
+                    || !has_han(&literal[mid..end])
+                    || matches!(
+                        word,
+                        "上次"
+                            | "之前"
+                            | "当时"
+                            | "记得"
+                            | "改了"
+                            | "了什"
+                            | "来着"
+                            | "最近"
+                            | "后来"
+                            | "这个"
+                            | "那个"
+                            | "一下"
+                            | "怎么"
+                            | "哪些"
+                            | "了哪"
+                            | "还在"
+                            | "在吗"
+                            | "什么"
+                    )
+                    || ch == '的'
+                    || matches!(tail, '了' | '的')
+                    || words.iter().any(|(_, w)| w == word)
+                {
                     continue;
                 }
                 words.push((start, word.to_owned()));
@@ -166,15 +201,25 @@ impl PassageQuery {
     /// A bounded set of indexable terms for conversational queries. Never
     /// scan the whole transcript table for a global two-character term.
     pub(crate) fn search_alternatives(&self) -> Vec<String> {
-        if self.words.is_empty() || self.identifier.is_some() { return Vec::new(); }
-        let mut terms: Vec<_> = self.labels.iter().filter(|w| w.len() >= 3)
-            .map(|w| format!("\"{w}\"")).collect();
+        if self.words.is_empty() || self.identifier.is_some() {
+            return Vec::new();
+        }
+        let mut terms: Vec<_> = self
+            .labels
+            .iter()
+            .filter(|w| w.len() >= 3)
+            .map(|w| format!("\"{w}\""))
+            .collect();
         for (pos, word) in &self.words {
             let tail = &self.literal[pos + word.len()..];
-            let Some(next) = tail.chars().next() else { continue };
+            let Some(next) = tail.chars().next() else {
+                continue;
+            };
             if has_han(&tail[..next.len_utf8()]) {
                 terms.push(format!("\"{}{next}\"", word.replace('"', "\"\"")));
-                if terms.len() == 12 { break; }
+                if terms.len() == 12 {
+                    break;
+                }
             }
         }
         terms
@@ -195,7 +240,11 @@ impl PassageQuery {
             }
         }
         // Overlapping pairs only break ties after independent terms matched.
-        if count >= 2 { 2 * count + adjacent } else { 2 * count }
+        if count >= 2 {
+            2 * count + adjacent
+        } else {
+            2 * count
+        }
     }
 
     pub(crate) fn score(&self, passage: &str) -> usize {
@@ -216,12 +265,27 @@ impl PassageQuery {
         }
         // Require a local match before using the rest of the excerpt to
         // break ties. A title, finding and severity often occupy separate lines.
-        let best = lower.split(['。', '！', '？', '\n', '；'])
-            .filter(|sentence| self.identifier.as_ref().is_none_or(|id| sentence.contains(id)))
-            .map(|sentence| self.coverage(sentence)).max().unwrap_or_default();
-        if self.identifier.is_some() { return best; }
-        let labels = self.labels.iter().filter(|name| lower.contains(name.as_str())).count();
-        if best < 4 && (best < 2 || labels == 0) { return 0; }
+        let best = lower
+            .split(['。', '！', '？', '\n', '；'])
+            .filter(|sentence| {
+                self.identifier
+                    .as_ref()
+                    .is_none_or(|id| sentence.contains(id))
+            })
+            .map(|sentence| self.coverage(sentence))
+            .max()
+            .unwrap_or_default();
+        if self.identifier.is_some() {
+            return best;
+        }
+        let labels = self
+            .labels
+            .iter()
+            .filter(|name| lower.contains(name.as_str()))
+            .count();
+        if best < 4 && (best < 2 || labels == 0) {
+            return 0;
+        }
         best + 2 * labels + usize::from(self.coverage(&lower) >= best + 4)
     }
 }
@@ -408,8 +472,7 @@ mod tests {
         assert!(precise > plan.score("访客账号可以看操作记录。"));
         assert!(precise > plan.score("冻结后有记录。访客账号可以操作。"));
         let plan = PassageQuery::new("Orchid前端走查发现了哪些问题");
-        assert!(plan.score("前端与后端联合走查。Orchid")
-            > plan.score("Orchid 发布了版本说明。"));
+        assert!(plan.score("前端与后端联合走查。Orchid") > plan.score("Orchid 发布了版本说明。"));
     }
 
     #[test]

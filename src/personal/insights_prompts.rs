@@ -104,7 +104,11 @@ Return only one JSON object with this shape. The example numbers illustrate the 
 "#;
 
 pub(super) fn card_instructions(prompts: &PromptSource, zh: bool) -> String {
-    let language = if zh { PromptLanguage::Chinese } else { PromptLanguage::English };
+    let language = if zh {
+        PromptLanguage::Chinese
+    } else {
+        PromptLanguage::English
+    };
     let preference = prompts.read().localized(language).impression_card;
     let moment = if zh {
         "请当成朋友在聊天里问你，接触下来觉得他是个什么样的人。card_comment 最重要的是对人的评价。里面得有一句正面回答这个问题，能单拎出来说清你觉得他有什么性格、习惯、能力，或者待人处事怎么样。用平时聊天里最普通的说法。把你认定的特点直接说出来，哪怕这个词很常见。像平常回语音那样把话说完整，第一人称可以自然省略，别写成旁观者替他总结成绩。\n你是从什么事看出来的？自然地聊聊，让对方听着觉得确实有这么回事。前因讲清就够了。句子稍微长一点，重复几个字都没关系。语序和开头随意，各自用自己的话说。自己读一遍，删掉事情经过之后，还能看出你觉得他是什么样的人吗？只剩下我懂你、我佩服、我认同这种回应就是没回答。不必硬凑反差，结尾不用补一句夸奖或道理。别让人觉得他麻烦了你，别在短评里露出材料代号、工具调用、系统命令。\n核清谁做了什么。摘录里的「我」是用户，你在卡片上称他为「你」。用户对 AI 说的「你」才是写卡的「我」。安排别人去做，不等于自己做过。不猜动机和旁人反应，只有一次就聊那次给你的印象。"

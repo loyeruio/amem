@@ -1,5 +1,8 @@
 //! Run only against explicitly generated fixtures in target/unified-scale-*.
-use super::{graph_json, handle_list_sessions, handle_peek_session, handle_recall, trim_graph_response, AppState, GraphQuery};
+use super::{
+    graph_json, handle_list_sessions, handle_peek_session, handle_recall, trim_graph_response,
+    AppState, GraphQuery,
+};
 use crate::config::AppConfig;
 use crate::daemon::telemetry::TelemetryHub;
 use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
@@ -53,11 +56,34 @@ async fn ask(app: Router, query: &str, workspace: &str, session: &str) -> Value 
 #[tokio::test]
 async fn scoped_peek_checks_the_session_and_attached_memories() {
     let s = state(Path::new(":memory:"));
-    s.store.upsert_session("one", "agent", Some("work/one"), Some("test mission"),
-        Some("test digest"), "closed").unwrap();
-    for (workspace, text) in [("work/one", "expected evidence"), ("work/two", "separate evidence")] {
-        s.store.insert_memory_with_cues("[PCDF]", text, text, "project", Some(workspace),
-            "agent", Some("one"), "explicit", 0.5, &[]).unwrap();
+    s.store
+        .upsert_session(
+            "one",
+            "agent",
+            Some("work/one"),
+            Some("test mission"),
+            Some("test digest"),
+            "closed",
+        )
+        .unwrap();
+    for (workspace, text) in [
+        ("work/one", "expected evidence"),
+        ("work/two", "separate evidence"),
+    ] {
+        s.store
+            .insert_memory_with_cues(
+                "[PCDF]",
+                text,
+                text,
+                "project",
+                Some(workspace),
+                "agent",
+                Some("one"),
+                "explicit",
+                0.5,
+                &[],
+            )
+            .unwrap();
     }
     let app = Router::new()
         .route("/sessions", get(handle_list_sessions))
@@ -65,32 +91,63 @@ async fn scoped_peek_checks_the_session_and_attached_memories() {
         .route("/recall", post(handle_recall))
         .with_state(s);
     for (uri, status) in [
-        ("/sessions/one?workspace_path=work/two", StatusCode::NOT_FOUND),
-        ("/sessions/absent?workspace_path=work/one", StatusCode::NOT_FOUND),
+        (
+            "/sessions/one?workspace_path=work/two",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/sessions/absent?workspace_path=work/one",
+            StatusCode::NOT_FOUND,
+        ),
         ("/sessions/one", StatusCode::BAD_REQUEST),
-        ("/sessions/one?all_workspaces=true&workspace_path=work/two", StatusCode::BAD_REQUEST),
+        (
+            "/sessions/one?all_workspaces=true&workspace_path=work/two",
+            StatusCode::BAD_REQUEST,
+        ),
         ("/sessions/one?workspace_path=%20", StatusCode::BAD_REQUEST),
         ("/sessions?workspace_path=%20", StatusCode::BAD_REQUEST),
     ] {
-        let res = app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        let res = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(res.status(), status, "{uri}");
         let bytes = to_bytes(res.into_body(), 512).await.unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
-        assert!(!text.contains("mission") && !text.contains("digest") && !text.contains("evidence"));
+        assert!(
+            !text.contains("mission") && !text.contains("digest") && !text.contains("evidence")
+        );
     }
-    for (uri, count) in [("/sessions/one?workspace_path=work/one", 1), ("/sessions/one?all_workspaces=true", 2)] {
-        let res = app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+    for (uri, count) in [
+        ("/sessions/one?workspace_path=work/one", 1),
+        ("/sessions/one?all_workspaces=true", 2),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 16384).await.unwrap()).unwrap();
+        let v: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 16384).await.unwrap()).unwrap();
         assert_eq!(v["session"]["rolling_digest"], "test digest");
         assert_eq!(v["recent_memories"].as_array().unwrap().len(), count);
         assert_eq!(v.to_string().contains("separate evidence"), count == 2);
     }
-    let req = Request::post("/recall").header("Content-Type", "application/json")
-        .body(Body::from(r#"{"query":"test","top_k":0,"include_session_excerpt":true}"#)).unwrap();
+    let req = Request::post("/recall")
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            r#"{"query":"test","top_k":0,"include_session_excerpt":true}"#,
+        ))
+        .unwrap();
     let res = app.oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    assert!(std::str::from_utf8(&to_bytes(res.into_body(), 128).await.unwrap()).unwrap().contains("top_k"));
+    assert!(
+        std::str::from_utf8(&to_bytes(res.into_body(), 128).await.unwrap())
+            .unwrap()
+            .contains("top_k")
+    );
 }
 
 fn percentile(samples: &[u128], p: usize) -> u128 {
@@ -527,8 +584,10 @@ async fn language_gate(s: &AppState, app: Router) -> bool {
                 assert_eq!(v["session_excerpts"][0]["session_id"], "A");
             }
             if let Some(excerpts) = v["session_excerpts"].as_array() {
-                assert!(excerpts.iter().all(|e| e["session_id"]=="A" &&
-                    e["rolling_digest"].as_str().is_some_and(|s| !s.trim().is_empty())));
+                assert!(excerpts.iter().all(|e| e["session_id"] == "A"
+                    && e["rolling_digest"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())));
             }
         } else if i < 10 {
             println!("MISS zh={index} result={result}");

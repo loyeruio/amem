@@ -442,9 +442,12 @@ pub(super) fn analyze(
     before: Option<usize>,
 ) -> Option<ReviewPage> {
     // Keep original turn numbers. A client continuation belongs to the same task.
-    let turns: Vec<_> = turns.into_iter().filter(|turn| {
-        turn.role != "user" || !crate::quality::answer_text(&turn.text).trim().is_empty()
-    }).collect();
+    let turns: Vec<_> = turns
+        .into_iter()
+        .filter(|turn| {
+            turn.role != "user" || !crate::quality::answer_text(&turn.text).trim().is_empty()
+        })
+        .collect();
     // Anchor on the original user turn so appends don't shift older pages.
     // Never accept a cursor in the middle of a task.
     let end = match before {

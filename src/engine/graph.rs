@@ -121,14 +121,16 @@ impl NeuronGraph {
         for m in snap.memories {
             let idx = self.mem_meta.len() as u32;
             self.mem_id_to_idx.insert(m.id.clone(), idx);
-            self.lexical.insert(NodeRef::Memory(idx), &[&m.compact_line]);
+            self.lexical
+                .insert(NodeRef::Memory(idx), &[&m.compact_line]);
             self.mem_meta.push(m);
             self.mem_adj.push(Vec::new());
         }
         for w in snap.wikis {
             let idx = self.wiki_meta.len() as u32;
             self.wiki_id_to_idx.insert(w.id.clone(), idx);
-            self.lexical.insert(NodeRef::Wiki(idx), &[&w.title, &w.compact_summary]);
+            self.lexical
+                .insert(NodeRef::Wiki(idx), &[&w.title, &w.compact_summary]);
             self.wiki_meta.push(w);
             self.wiki_adj.push(Vec::new());
         }
@@ -148,9 +150,14 @@ impl NeuronGraph {
         for links in &mut self.cue_adj {
             links.retain(|link| !matches!(link.target, NodeRef::Cue(_)));
         }
-        let has_vector = |id: &str| self.cue_id_to_idx.get(id).is_some_and(|&index| self.cue_vectors[index as usize].is_some());
-        links.retain(|edge| edge.edge_type != "synonym"
-            || has_vector(&edge.src_id) && has_vector(&edge.dst_id));
+        let has_vector = |id: &str| {
+            self.cue_id_to_idx
+                .get(id)
+                .is_some_and(|&index| self.cue_vectors[index as usize].is_some())
+        };
+        links.retain(|edge| {
+            edge.edge_type != "synonym" || has_vector(&edge.src_id) && has_vector(&edge.dst_id)
+        });
         self.extend_links(links);
     }
 
@@ -175,13 +182,20 @@ impl NeuronGraph {
         }
         for index in synonym_sources {
             let neighbors = &mut self.cue_adj[index as usize];
-            let mut ranked: Vec<_> = neighbors.iter().filter_map(|edge| match edge.target {
-                NodeRef::Cue(target) => Some((target, edge.weight)),
-                _ => None,
-            }).collect();
+            let mut ranked: Vec<_> = neighbors
+                .iter()
+                .filter_map(|edge| match edge.target {
+                    NodeRef::Cue(target) => Some((target, edge.weight)),
+                    _ => None,
+                })
+                .collect();
             if ranked.len() > SYNONYM_LIMIT {
                 ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let retained: HashSet<_> = ranked.into_iter().take(SYNONYM_LIMIT).map(|(target, _)| target).collect();
+                let retained: HashSet<_> = ranked
+                    .into_iter()
+                    .take(SYNONYM_LIMIT)
+                    .map(|(target, _)| target)
+                    .collect();
                 neighbors.retain(|edge| match edge.target {
                     NodeRef::Cue(target) => retained.contains(&target),
                     _ => true,
@@ -208,7 +222,10 @@ impl NeuronGraph {
         if let Some(existing) = adj.iter_mut().find(|e| e.target == dst) {
             existing.weight = existing.weight.max(weight);
         } else {
-            adj.push(AdjEdge { target: dst, weight });
+            adj.push(AdjEdge {
+                target: dst,
+                weight,
+            });
         }
     }
 
@@ -238,12 +255,21 @@ impl NeuronGraph {
     }
 
     /// Cosine similarity via dot product (vectors are stored L2-normalized).
-    pub fn top_k_similar_cues(&self, query_vec: &[f32], top_k: usize, threshold: f32) -> Vec<(u32, f32)> {
+    pub fn top_k_similar_cues(
+        &self,
+        query_vec: &[f32],
+        top_k: usize,
+        threshold: f32,
+    ) -> Vec<(u32, f32)> {
         self.top_k_cues_where(query_vec, top_k, threshold, |_| true)
     }
 
     pub(crate) fn top_k_cues_where(
-        &self, query_vec: &[f32], top_k: usize, threshold: f32, eligible: impl Fn(u32) -> bool,
+        &self,
+        query_vec: &[f32],
+        top_k: usize,
+        threshold: f32,
+        eligible: impl Fn(u32) -> bool,
     ) -> Vec<(u32, f32)> {
         let mut scored: Vec<(u32, f32)> = Vec::new();
         for (i, opt_v) in self.cue_vectors.iter().enumerate() {
@@ -269,21 +295,29 @@ mod quality_tests {
 
     #[test]
     fn keeps_only_strong_synonyms_and_excludes_cooccurrence_from_recall() {
-        let cues = (0..10).map(|value| StoredCueRow {
-            id: value.to_string(),
-            term: value.to_string(),
-            norm_term: value.to_string(),
-            embedding: None,
-            degree: 0,
-        }).collect();
-        let synapses = (1..10).map(|target| StoredSynapseRow {
-            src_type: "cue".into(),
-            src_id: "0".into(),
-            dst_type: "cue".into(),
-            dst_id: target.to_string(),
-            edge_type: if target == 9 { "co_occur".into() } else { "synonym".into() },
-            weight: 0.78 + target as f32 * 0.025,
-        }).collect();
+        let cues = (0..10)
+            .map(|value| StoredCueRow {
+                id: value.to_string(),
+                term: value.to_string(),
+                norm_term: value.to_string(),
+                embedding: None,
+                degree: 0,
+            })
+            .collect();
+        let synapses = (1..10)
+            .map(|target| StoredSynapseRow {
+                src_type: "cue".into(),
+                src_id: "0".into(),
+                dst_type: "cue".into(),
+                dst_id: target.to_string(),
+                edge_type: if target == 9 {
+                    "co_occur".into()
+                } else {
+                    "synonym".into()
+                },
+                weight: 0.78 + target as f32 * 0.025,
+            })
+            .collect();
         let graph = NeuronGraph::from_snapshot(GraphSnapshot {
             cues,
             memories: Vec::new(),
@@ -292,7 +326,9 @@ mod quality_tests {
         });
         let neighbors = graph.neighbors(NodeRef::Cue(0));
         assert_eq!(neighbors.len(), SYNONYM_LIMIT);
-        assert!(neighbors.iter().all(|edge| matches!(edge.target, NodeRef::Cue(4..=8))));
+        assert!(neighbors
+            .iter()
+            .all(|edge| matches!(edge.target, NodeRef::Cue(4..=8))));
     }
 
     #[test]
@@ -307,7 +343,9 @@ mod quality_tests {
         }
         let norm = |v: &mut [f32]| {
             let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            for x in v.iter_mut() { *x /= n; }
+            for x in v.iter_mut() {
+                *x /= n;
+            }
         };
         norm(&mut a);
         norm(&mut b);

@@ -8,7 +8,10 @@ pub(super) const DEFAULT_PROFILE_BUDGET: u64 = 400_000;
 
 pub(super) fn input_budget(form: Option<u64>, default: u64) -> Api<u64> {
     match form.unwrap_or(default) {
-        0 => Err((StatusCode::BAD_REQUEST, "Input token budget must be a positive integer")),
+        0 => Err((
+            StatusCode::BAD_REQUEST,
+            "Input token budget must be a positive integer",
+        )),
         limit => Ok(limit),
     }
 }
@@ -47,11 +50,20 @@ impl Estimate {
         let config = model.configuration();
         let endpoint = reqwest::Url::parse(&config.base_url).ok();
         let price = if crate::embedding::openai_compat::is_ollama_url(&config.base_url) {
-            Some(Price { currency: "USD", minimum: 0.0, maximum: 0.0, source: None })
-        } else if endpoint.as_ref().is_some_and(|url| url.scheme() == "https" && url.host_str() == Some("api.deepseek.com")) {
+            Some(Price {
+                currency: "USD",
+                minimum: 0.0,
+                maximum: 0.0,
+                source: None,
+            })
+        } else if endpoint.as_ref().is_some_and(|url| {
+            url.scheme() == "https" && url.host_str() == Some("api.deepseek.com")
+        }) {
             // Official USD rates per million tokens, observed 2026-12-09.
             let rates = match config.model.as_str() {
-                "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => Some((0.15, 0.30, 1.20)),
+                "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
+                    Some((0.15, 0.30, 1.20))
+                }
                 "deepseek-v4-pro" => Some((0.66, 1.32, 3.96)),
                 _ => None,
             };
@@ -59,12 +71,18 @@ impl Estimate {
                 currency: "USD",
                 minimum: self.estimated_input_tokens_min as f64 * input_floor / 1_000_000.0,
                 maximum: (self.estimated_input_tokens_max as f64 * input_peak
-                    + self.requests_max as f64 * config.max_tokens.max(3000) as f64 * output_peak) / 1_000_000.0,
+                    + self.requests_max as f64 * config.max_tokens.max(3000) as f64 * output_peak)
+                    / 1_000_000.0,
                 source: Some("https://api-docs.deepseek.com/quick_start/pricing/"),
             })
         } else {
             None
         };
-        Preview { estimate: self, model: config.model.clone(), max_input_tokens_budget, price }
+        Preview {
+            estimate: self,
+            model: config.model.clone(),
+            max_input_tokens_budget,
+            price,
+        }
     }
 }

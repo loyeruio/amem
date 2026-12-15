@@ -1,6 +1,6 @@
 use super::server::AppState;
-use crate::protocol::types::SessionSummary;
 use crate::collector::adapters::{self, TranscriptTurn};
+use crate::protocol::types::SessionSummary;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -17,36 +17,47 @@ const MAX_PAGE_TURNS: usize = 24;
 pub(crate) fn local_source(state: &AppState, id: &str) -> Option<(String, PathBuf)> {
     let (adapter, path) = state.store.session_source(id).ok().flatten()?;
     let path = PathBuf::from(path);
-    let canonical = path.canonicalize().or_else(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound && matches!(adapter.as_str(), "codex" | "dsh") {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            let base = name.strip_suffix(".zstd").or_else(|| name.strip_suffix(".zst")).unwrap_or(name);
-            if base.ends_with(".jsonl") || adapter == "dsh" && base.ends_with(".ndjson") {
-                for suffix in ["", ".zst", ".zstd"] {
-                    let candidate = path.with_file_name(format!("{base}{suffix}"));
-                    if candidate != path {
-                        match candidate.canonicalize() {
-                            Ok(found) => return Ok(found),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
+    let canonical = path
+        .canonicalize()
+        .or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(adapter.as_str(), "codex" | "dsh")
+            {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let base = name
+                    .strip_suffix(".zstd")
+                    .or_else(|| name.strip_suffix(".zst"))
+                    .unwrap_or(name);
+                if base.ends_with(".jsonl") || adapter == "dsh" && base.ends_with(".ndjson") {
+                    for suffix in ["", ".zst", ".zstd"] {
+                        let candidate = path.with_file_name(format!("{base}{suffix}"));
+                        if candidate != path {
+                            match candidate.canonicalize() {
+                                Ok(found) => return Ok(found),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 }
             }
-        }
-        Err(error)
-    }).ok()?;
+            Err(error)
+        })
+        .ok()?;
     crate::collector::watcher::source_roots(&state.cfg)
         .into_iter()
         .any(|(source, path)| {
             source == adapter
-                && path
-                    .canonicalize()
-                    .is_ok_and(|root| if matches!(adapter.as_str(), "claude-history" | "opencode") {
+                && path.canonicalize().is_ok_and(|root| {
+                    if matches!(adapter.as_str(), "claude-history" | "opencode") {
                         canonical == root
                     } else {
                         canonical.starts_with(root)
-                    })
+                    }
+                })
         })
         .then_some((adapter, canonical))
 }
@@ -61,7 +72,7 @@ pub(crate) fn load_visible(
     } else {
         adapters::read_transcript(adapter, path, id)
     }
-        .map_err(|_| (StatusCode::NOT_FOUND, "The session log is unavailable"))?;
+    .map_err(|_| (StatusCode::NOT_FOUND, "The session log is unavailable"))?;
     if adapter == "workbuddy" {
         for turn in &mut turns {
             if turn.role != "user" {
@@ -88,14 +99,28 @@ pub(crate) fn load_visible(
 
 // FTS indexes text, not roles. Only expand verified local questions. Avoid
 // decoding a large log or an archive on every lookup; session_read remains available.
-pub(crate) fn append_reply(entry: &mut SessionSummary, index: usize, adapter: &str, path: &std::path::Path) {
+pub(crate) fn append_reply(
+    entry: &mut SessionSummary,
+    index: usize,
+    adapter: &str,
+    path: &std::path::Path,
+) {
     const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
-    if path.extension().is_some_and(|ext| ext == "zst" || ext == "zstd")
-        || !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES) {
+    if path
+        .extension()
+        .is_some_and(|ext| ext == "zst" || ext == "zstd")
+        || !path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
+    {
         return;
     }
-    let Ok(turns) = load_visible(adapter, path, &entry.session_id) else { return };
-    let Some((_, text)) = entry.rolling_digest.split_once("] ") else { return };
+    let Ok(turns) = load_visible(adapter, path, &entry.session_id) else {
+        return;
+    };
+    let Some((_, text)) = entry.rolling_digest.split_once("] ") else {
+        return;
+    };
     if let Some(answer) = adjacent_reply(&turns, index, text) {
         let visible = crate::quality::answer_text(text);
         entry.rolling_digest = format!("[turn {index}] {visible}{answer}");
@@ -105,19 +130,28 @@ pub(crate) fn append_reply(entry: &mut SessionSummary, index: usize, adapter: &s
 fn adjacent_reply(turns: &[TranscriptTurn], index: usize, excerpt: &str) -> Option<String> {
     let mut dialogue = turns.iter().filter(|turn| is_dialogue(turn));
     let anchor = dialogue.find(|turn| turn.turn_index == index)?;
-    if anchor.role != "user" || excerpt.is_empty() || !crate::quality::redact(&anchor.text).contains(excerpt) {
+    if anchor.role != "user"
+        || excerpt.is_empty()
+        || !crate::quality::redact(&anchor.text).contains(excerpt)
+    {
         return None;
     }
     // A progress acknowledgement may precede the actual answer. Preserve
     // the first and last reply with their own turn numbers and a shared budget.
-    let mut responses = dialogue.take_while(|turn| turn.role == "assistant").take(8)
-        .filter_map(|turn| crate::quality::session_digest(&turn.text).map(|text| (turn.turn_index, text)));
+    let mut responses = dialogue
+        .take_while(|turn| turn.role == "assistant")
+        .take(8)
+        .filter_map(|turn| {
+            crate::quality::session_digest(&turn.text).map(|text| (turn.turn_index, text))
+        });
     let first = responses.next()?;
     let last = responses.last();
     let mut answer = String::new();
     for (num, text) in std::iter::once(first).chain(last) {
         let remaining = 480usize.saturating_sub(answer.chars().count());
-        if remaining == 0 { break; }
+        if remaining == 0 {
+            break;
+        }
         answer.push_str(&format!("\n[turn {num}] assistant: "));
         answer.extend(text.chars().take(remaining.min(320)));
     }
@@ -202,14 +236,19 @@ fn read_window(
     let descending = match query.order.as_deref().unwrap_or("asc") {
         "asc" => false,
         "desc" => true,
-        _ => return Err((StatusCode::BAD_REQUEST,"order must be asc or desc")),
+        _ => return Err((StatusCode::BAD_REQUEST, "order must be asc or desc")),
     };
-    if query.tail.is_some_and(|n| !(1..=MAX_PAGE_TURNS).contains(&n)
-        || query.q.as_deref().is_some_and(|q| !q.trim().is_empty())) {
+    if query.tail.is_some_and(|n| {
+        !(1..=MAX_PAGE_TURNS).contains(&n)
+            || query.q.as_deref().is_some_and(|q| !q.trim().is_empty())
+    }) {
         return Err((StatusCode::BAD_REQUEST, "Use tail=1..24 without query"));
     }
-    let mut turns: Vec<_> = turns.into_iter().filter(is_dialogue)
-        .filter(|turn| turn.role != "user" || !crate::quality::answer_text(&turn.text).is_empty()).collect();
+    let mut turns: Vec<_> = turns
+        .into_iter()
+        .filter(is_dialogue)
+        .filter(|turn| turn.role != "user" || !crate::quality::answer_text(&turn.text).is_empty())
+        .collect();
     let mut page = SessionReadPage {
         session_id: id,
         partial: false,
@@ -221,7 +260,9 @@ fn read_window(
     };
     // Work in traversal order, retaining the original turn numbers and
     // forward character offsets even within a very long descending page.
-    if descending { turns.reverse(); }
+    if descending {
+        turns.reverse();
+    }
     let turns = match query.tail {
         Some(n) if descending => &turns[..n.min(turns.len())],
         Some(n) => &turns[turns.len().saturating_sub(n)..],
@@ -237,14 +278,22 @@ fn read_window(
             .filter(|(turn, _)| *turn > 0)
             .ok_or((StatusCode::BAD_REQUEST, "Invalid transcript cursor"))?,
     };
-    let start = turns.partition_point(|turn| if descending {
-        turn.turn_index > start_turn
-    } else { turn.turn_index < start_turn });
+    let start = turns.partition_point(|turn| {
+        if descending {
+            turn.turn_index > start_turn
+        } else {
+            turn.turn_index < start_turn
+        }
+    });
     let terms = query.q.unwrap_or_default().to_lowercase();
     let terms: Vec<_> = terms.split_whitespace().collect();
     if terms.is_empty() {
         let mut remaining = PAGE_CHARS;
-        let limit = query.limit.or(query.tail).unwrap_or(10).clamp(1, MAX_PAGE_TURNS);
+        let limit = query
+            .limit
+            .or(query.tail)
+            .unwrap_or(10)
+            .clamp(1, MAX_PAGE_TURNS);
         for turn in turns.iter().skip(start) {
             let offset = if turn.turn_index == start_turn {
                 start_char
@@ -320,9 +369,17 @@ pub(crate) async fn read(
     }
     if let Some(path) = query.workspace_path.as_deref() {
         let scope = state.store.projects.scope(Some(path));
-        if state.store.context_member(&scope, &id).map_err(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "Could not load session owner")
-        })?.is_none() {
+        if state
+            .store
+            .context_member(&scope, &id)
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not load session owner",
+                )
+            })?
+            .is_none()
+        {
             return Err((StatusCode::NOT_FOUND, "Session is not in this project"));
         }
     }
@@ -338,10 +395,17 @@ pub(crate) async fn read(
                 turn.source_signature = None;
             }
         }
-        let bindings: Vec<_> = page.turns.iter().map(|t|
-            (t.turn_index,t.role.as_str(),t.source_signature.as_deref())).collect();
-        page.related_notes = state.store.page_notes(&id,&bindings)
-            .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"Could not load related notes"))?;
+        let bindings: Vec<_> = page
+            .turns
+            .iter()
+            .map(|t| (t.turn_index, t.role.as_str(), t.source_signature.as_deref()))
+            .collect();
+        page.related_notes = state.store.page_notes(&id, &bindings).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load related notes",
+            )
+        })?;
         Ok(Json(page))
     })
     .await
@@ -354,8 +418,17 @@ mod tests {
 
     #[test]
     fn reply_window_observes_roles_and_source_identity() {
-        let mut turns = dialogue(&["原问题", "去查一下", "tool body", "已确认", "另一个问题", "其他内容"]);
-        for i in [1, 3, 5] { turns[i].role = "assistant".into(); }
+        let mut turns = dialogue(&[
+            "原问题",
+            "去查一下",
+            "tool body",
+            "已确认",
+            "另一个问题",
+            "其他内容",
+        ]);
+        for i in [1, 3, 5] {
+            turns[i].role = "assistant".into();
+        }
         turns[2].role = "tool".into();
         let answer = adjacent_reply(&turns, 1, "原问题").unwrap();
         assert!(answer.contains("[turn 2]") && answer.contains("[turn 4] assistant: 已确认"));
@@ -375,7 +448,10 @@ mod tests {
         let page = slice_turn(&turn, 1, 2);
         assert_eq!(page.text, "七步");
         assert_eq!(page.end_char, 3);
-        assert_eq!(page.source_signature, Some(crate::config::sha256_hex(&turn.text)));
+        assert_eq!(
+            page.source_signature,
+            Some(crate::config::sha256_hex(&turn.text))
+        );
         turn.role = "assistant".into();
         assert_eq!(visible_message(&turn), turn.text);
     }

@@ -51,7 +51,8 @@ fn header(path: &Path) -> Option<SessionHeader> {
 }
 
 pub(crate) fn find_rollout(cfg: &AppConfig, rollout: &str) -> Option<(String, PathBuf)> {
-    crate::collector::watcher::source_roots(cfg).into_iter()
+    crate::collector::watcher::source_roots(cfg)
+        .into_iter()
         .filter(|(adapter, _)| adapter == "codex")
         .filter_map(|(_, root)| root.canonicalize().ok())
         .find_map(|root| rollout_in(&root, rollout))
@@ -64,9 +65,13 @@ fn rollout_in(root: &Path, rollout: &str) -> Option<(String, PathBuf)> {
     let mut pending = vec![root.to_path_buf()];
     let mut seen = HashSet::from([root.to_path_buf()]);
     while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(directory) else { continue; };
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else { continue; };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
             if kind.is_file() {
                 if let Some(source) = matching_rollout(&path, root, rollout) {
@@ -86,7 +91,11 @@ fn rollout_in(root: &Path, rollout: &str) -> Option<(String, PathBuf)> {
 
 fn matching_rollout(path: &Path, root: &Path, rollout: &str) -> Option<(String, PathBuf)> {
     let stem = codex_rollout_stem(path)?;
-    if stem != rollout && !stem.strip_suffix(rollout).is_some_and(|prefix| prefix.ends_with(['-', '_'])) {
+    if stem != rollout
+        && !stem
+            .strip_suffix(rollout)
+            .is_some_and(|prefix| prefix.ends_with(['-', '_']))
+    {
         return None;
     }
     let canonical = path.canonicalize().ok()?;
@@ -121,11 +130,15 @@ pub(crate) fn read(
                 break;
             };
             // Only stitch rotations of the same logical thread. Forks can belong to another project.
-            if !source_header.id.eq_ignore_ascii_case(&thread_id) || !seen.insert(source_path.clone()) {
+            if !source_header.id.eq_ignore_ascii_case(&thread_id)
+                || !seen.insert(source_path.clone())
+            {
                 incomplete = true;
                 break;
             }
-            let Ok(turns) = read_codex_transcript(&source_path, &source_id, Some(base.end_byte_offset)) else {
+            let Ok(turns) =
+                read_codex_transcript(&source_path, &source_id, Some(base.end_byte_offset))
+            else {
                 incomplete = true;
                 break;
             };
@@ -140,17 +153,30 @@ pub(crate) fn read(
         for mut turn in messages {
             let source_turn_index = turn.turn_index;
             turn.turn_index = turns.len() + 1;
-            turns.push(SourceTurn { turn, source_session_id: source_session_id.clone(), source_turn_index });
+            turns.push(SourceTurn {
+                turn,
+                source_session_id: source_session_id.clone(),
+                source_turn_index,
+            });
         }
         segment_ids.push(source_session_id);
     }
-    Ok(CodexHistory { turns, segment_ids, history_incomplete: incomplete })
+    Ok(CodexHistory {
+        turns,
+        segment_ids,
+        history_incomplete: incomplete,
+    })
 }
 
 fn valid_id(id: &str) -> bool {
-    id.len() == 36 && id.bytes().enumerate().all(|(index, byte)| {
-        if [8, 13, 18, 23].contains(&index) { byte == b'-' } else { byte.is_ascii_hexdigit() }
-    })
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if [8, 13, 18, 23].contains(&index) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
 
 #[cfg(test)]
@@ -163,7 +189,9 @@ mod tests {
     const CHILD: &str = "22222222-2222-4222-8222-222222222222";
 
     fn rollout(id: &str, history: Option<serde_json::Value>, messages: &[&str]) -> String {
-        let mut lines = vec![json!({"type":"session_meta","payload":{"id":id,"history_base":history}}).to_string()];
+        let mut lines = vec![
+            json!({"type":"session_meta","payload":{"id":id,"history_base":history}}).to_string(),
+        ];
         lines.extend(messages.iter().map(|text| {
             json!({"type":"event_msg","payload":{"type":"user_message","message":text}}).to_string()
         }));
@@ -178,12 +206,28 @@ mod tests {
         let child = root.join(format!("{CHILD}.jsonl"));
         let prefix = rollout(THREAD, None, &["First request"]);
         let history = json!({"thread_id":THREAD,"end_byte_offset":prefix.len()});
-        fs::write(&parent, rollout(THREAD, None, &["First request", "Abandoned parent retry"])).unwrap();
-        fs::write(&child, rollout(THREAD, Some(history), &["Continued request"])).unwrap();
-        let resolve = |id: &str| (id == THREAD).then(|| (format!("codex:{THREAD}"), parent.clone()));
+        fs::write(
+            &parent,
+            rollout(THREAD, None, &["First request", "Abandoned parent retry"]),
+        )
+        .unwrap();
+        fs::write(
+            &child,
+            rollout(THREAD, Some(history), &["Continued request"]),
+        )
+        .unwrap();
+        let resolve =
+            |id: &str| (id == THREAD).then(|| (format!("codex:{THREAD}"), parent.clone()));
         let result = read(&format!("codex:{CHILD}"), &child, resolve).unwrap();
         assert!(!result.history_incomplete);
-        assert_eq!(result.turns.iter().map(|row| row.turn.text.as_str()).collect::<Vec<_>>(), ["First request", "Continued request"]);
+        assert_eq!(
+            result
+                .turns
+                .iter()
+                .map(|row| row.turn.text.as_str())
+                .collect::<Vec<_>>(),
+            ["First request", "Continued request"]
+        );
         assert_eq!(result.turns[1].turn.turn_index, 2);
         assert_eq!(result.turns[1].source_turn_index, 1);
         assert_eq!(result.turns[0].source_session_id, format!("codex:{THREAD}"));
@@ -206,22 +250,38 @@ mod tests {
         let child = root.join(format!("{CHILD}.jsonl"));
         let prefix = rollout(THREAD, None, &["First request"]);
         let archived = rollout(THREAD, None, &["First request", "Abandoned parent retry"]);
-        fs::write(&parent, zstd::stream::encode_all(archived.as_bytes(), 1).unwrap()).unwrap();
+        fs::write(
+            &parent,
+            zstd::stream::encode_all(archived.as_bytes(), 1).unwrap(),
+        )
+        .unwrap();
         let history = json!({"thread_id":THREAD,"end_byte_offset":prefix.len()});
-        fs::write(&child, rollout(THREAD, Some(history), &["Continued request"])).unwrap();
+        fs::write(
+            &child,
+            rollout(THREAD, Some(history), &["Continued request"]),
+        )
+        .unwrap();
 
-        let archive = crate::collector::adapters::read_transcript("codex", &parent, &source_id).unwrap();
+        let archive =
+            crate::collector::adapters::read_transcript("codex", &parent, &source_id).unwrap();
         assert_eq!(archive.len(), 2);
         let result = read(&format!("codex:{CHILD}"), &child, |id| {
             rollout_in(&root.canonicalize().unwrap(), id)
-        }).unwrap();
+        })
+        .unwrap();
         assert!(!result.history_incomplete);
-        let messages: Vec<_> = result.turns.iter().map(|item| item.turn.text.as_str()).collect();
+        let messages: Vec<_> = result
+            .turns
+            .iter()
+            .map(|item| item.turn.text.as_str())
+            .collect();
         assert_eq!(messages, ["First request", "Continued request"]);
         assert_eq!(result.turns[0].source_session_id, source_id);
         assert_eq!(result.turns[0].source_turn_index, 1);
         assert!(read_codex_transcript(&parent, &source_id, Some(prefix.len() as u64 - 1)).is_err());
-        assert!(read_codex_transcript(&parent, &source_id, Some(archived.len() as u64 + 1)).is_err());
+        assert!(
+            read_codex_transcript(&parent, &source_id, Some(archived.len() as u64 + 1)).is_err()
+        );
         assert!(!archive_dir.join(format!("{stem}.jsonl")).exists());
 
         let alternate = parent.with_extension("zstd");
@@ -230,10 +290,17 @@ mod tests {
         assert!(delta.reset);
         assert_eq!(delta.session_id, source_id);
         assert_eq!(delta.health.valid, 3);
-        let tail = crate::collector::adapters::parse_log_delta("codex", &alternate, delta.new_offset).unwrap();
+        let tail =
+            crate::collector::adapters::parse_log_delta("codex", &alternate, delta.new_offset)
+                .unwrap();
         assert_eq!(tail.new_offset, delta.new_offset);
         assert_eq!(tail.health.valid, 0);
-        assert_eq!(crate::collector::adapters::read_transcript("codex", &alternate, &source_id).unwrap().len(), 2);
+        assert_eq!(
+            crate::collector::adapters::read_transcript("codex", &alternate, &source_id)
+                .unwrap()
+                .len(),
+            2
+        );
         fs::remove_file(alternate).unwrap();
         fs::remove_file(child).unwrap();
         fs::remove_dir(archive_dir).unwrap();

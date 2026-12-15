@@ -19,9 +19,14 @@ pub(super) fn is_source(path: &Path) -> bool {
 }
 
 fn session_id(path: &Path) -> io::Result<String> {
-    let task = path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+    let task = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty() && name.len() <= 128)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Cline task has no identifier"))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Cline task has no identifier")
+        })?;
     Ok(format!("{ADAPTER}:{task}"))
 }
 
@@ -29,11 +34,18 @@ fn messages(path: &Path) -> io::Result<Vec<Value>> {
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid Cline message file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Cline message file",
+        ));
     }
     let mut bytes = Vec::new();
-    File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?)
+    File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(
+        bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+    )?)
 }
 
 fn display_turns(rows: Vec<Value>) -> Vec<TranscriptTurn> {
@@ -44,14 +56,29 @@ fn display_turns(rows: Vec<Value>) -> Vec<TranscriptTurn> {
         let role = match (kind, tag) {
             ("say", "task" | "user_feedback" | "user_message") => "user",
             ("say", "text") if index == 0 => "user",
-            ("say", "text" | "completion_result" | "plan_mode_response") | ("ask", "followup" | "completion_result") => "assistant",
+            ("say", "text" | "completion_result" | "plan_mode_response")
+            | ("ask", "followup" | "completion_result") => "assistant",
             _ => continue,
         };
         let raw = item["text"].as_str().unwrap_or_default();
         let structured = (tag == "followup" || tag == "plan_mode_response")
-            .then(|| serde_json::from_str::<Value>(raw).ok()).flatten();
-        let text = structured.as_ref().and_then(|value| value["question"].as_str().or_else(|| value["response"].as_str())).unwrap_or(raw);
-        let time = item["ts"].as_i64().filter(|ts| *ts > 0).map(|ts| if ts >= 100_000_000_000 { ts / 1000 } else { ts });
+            .then(|| serde_json::from_str::<Value>(raw).ok())
+            .flatten();
+        let text = structured
+            .as_ref()
+            .and_then(|value| {
+                value["question"]
+                    .as_str()
+                    .or_else(|| value["response"].as_str())
+            })
+            .unwrap_or(raw);
+        let time = item["ts"].as_i64().filter(|ts| *ts > 0).map(|ts| {
+            if ts >= 100_000_000_000 {
+                ts / 1000
+            } else {
+                ts
+            }
+        });
         push(&mut turns, role, text, time);
     }
     turns
@@ -60,28 +87,56 @@ fn display_turns(rows: Vec<Value>) -> Vec<TranscriptTurn> {
 fn api_turns(rows: Vec<Value>) -> Vec<TranscriptTurn> {
     let mut turns = Vec::new();
     for row in rows {
-        let Some(role @ ("user" | "assistant")) = row["role"].as_str() else { continue };
+        let Some(role @ ("user" | "assistant")) = row["role"].as_str() else {
+            continue;
+        };
         let content = &row["content"];
         let text;
         let raw = if let Some(content) = content.as_str() {
             content
         } else if let Some(content) = content.as_array() {
-            text = content.iter().filter(|part| part["type"] == "text")
-                .filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join("\n\n");
+            text = content
+                .iter()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
             &text
-        } else { continue };
-        let raw = raw.split_once("<environment_details>").map_or(raw, |(visible, _)| visible).trim();
-        let raw = raw.strip_prefix("<task>").and_then(|task| task.strip_suffix("</task>")).unwrap_or(raw);
+        } else {
+            continue;
+        };
+        let raw = raw
+            .split_once("<environment_details>")
+            .map_or(raw, |(visible, _)| visible)
+            .trim();
+        let raw = raw
+            .strip_prefix("<task>")
+            .and_then(|task| task.strip_suffix("</task>"))
+            .unwrap_or(raw);
         push(&mut turns, role, raw, transcript_timestamp(&row));
     }
     turns
 }
 
 fn push(turns: &mut Vec<TranscriptTurn>, role: &str, text: &str, timestamp: Option<i64>) {
-    let Some(text) = transcript_text(text) else { return };
-    if turns.is_empty() && role != "user" { return; }
-    if turns.last().is_some_and(|turn| turn.role == role && turn.text == text) { return; }
-    turns.push(TranscriptTurn { turn_index: turns.len() + 1, role: role.into(), text, timestamp });
+    let Some(text) = transcript_text(text) else {
+        return;
+    };
+    if turns.is_empty() && role != "user" {
+        return;
+    }
+    if turns
+        .last()
+        .is_some_and(|turn| turn.role == role && turn.text == text)
+    {
+        return;
+    }
+    turns.push(TranscriptTurn {
+        turn_index: turns.len() + 1,
+        role: role.into(),
+        text,
+        timestamp,
+    });
 }
 
 pub(super) fn workspace(path: &Path) -> Option<String> {
@@ -130,7 +185,10 @@ fn load(path: &Path) -> io::Result<Vec<TranscriptTurn>> {
 
 pub(super) fn read(path: &Path, session: &str) -> io::Result<Vec<TranscriptTurn>> {
     if session_id(path)? != session {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Log belongs to another Cline task"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Log belongs to another Cline task",
+        ));
     }
     load(path)
 }
@@ -142,9 +200,18 @@ pub(super) fn parse(path: &Path, previous: u64) -> io::Result<ParsedLogDelta> {
     fresh.len().hash(&mut hash);
     fresh.modified()?.hash(&mut hash);
     let revision = (hash.finish() & ((1 << 52) - 1)).max(1);
-    let turns = if revision == previous { Vec::new() } else { load(path)? };
-    let fallback = path.parent().and_then(Path::file_name).and_then(|name| name.to_str())
-        .and_then(|name| name.parse::<i64>().ok()).filter(|ts| *ts >= 100_000_000_000).map(|ts| ts / 1000);
+    let turns = if revision == previous {
+        Vec::new()
+    } else {
+        load(path)?
+    };
+    let fallback = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse::<i64>().ok())
+        .filter(|ts| *ts >= 100_000_000_000)
+        .map(|ts| ts / 1000);
     let mut times = turns.iter().filter_map(|turn| turn.timestamp);
     let first = times.next().or(fallback);
     Ok(ParsedLogDelta {
@@ -152,12 +219,19 @@ pub(super) fn parse(path: &Path, previous: u64) -> io::Result<ParsedLogDelta> {
         agent_product: ADAPTER.into(),
         workspace_path: (revision != previous).then(|| workspace(path)).flatten(),
         mission: turns.first().map(|turn| turn.text.clone()),
-        progress: turns.iter().rev().find(|turn| turn.role == "assistant").map(|turn| turn.text.clone()),
+        progress: turns
+            .iter()
+            .rev()
+            .find(|turn| turn.role == "assistant")
+            .map(|turn| turn.text.clone()),
         status: (!turns.is_empty()).then_some("idle"),
         chunks: Vec::new(),
         new_offset: revision,
         reset: previous != 0 && previous != revision,
-        health: ParseActivity { valid: turns.len() as i64, ..Default::default() },
+        health: ParseActivity {
+            valid: turns.len() as i64,
+            ..Default::default()
+        },
         times: first.map(|start| (start, times.last().unwrap_or(start).max(start))),
         turns,
     })
@@ -179,9 +253,18 @@ mod tests {
             json!({"type":"say","say":"user_feedback","text":"Yes, keep compatibility"}),
         ];
         let turns = display_turns(rows);
-        assert_eq!(turns.iter().map(|turn| turn.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "assistant", "user"]);
+        assert_eq!(
+            turns
+                .iter()
+                .map(|turn| turn.role.as_str())
+                .collect::<Vec<_>>(),
+            ["user", "assistant", "assistant", "user"]
+        );
         assert_eq!(turns[0].timestamp, Some(1739029971));
         assert_eq!(turns[2].text, "Update the export?");
-        assert_eq!(session_id(Path::new("tasks/1739029971497/ui_messages.json")).unwrap(), "cline:1739029971497");
+        assert_eq!(
+            session_id(Path::new("tasks/1739029971497/ui_messages.json")).unwrap(),
+            "cline:1739029971497"
+        );
     }
 }

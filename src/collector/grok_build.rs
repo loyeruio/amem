@@ -132,7 +132,9 @@ pub(super) fn workspace(path: &Path, id: &str) -> Option<String> {
         &host_root(path)?.join("data.sqlite"),
         &format!("agentHostDaemon:execConfig:{id}"),
     )?;
-    let [root] = metadata["workspacePaths"].as_array()?.as_slice() else {return None};
+    let [root] = metadata["workspacePaths"].as_array()?.as_slice() else {
+        return None;
+    };
     super::workspace::local_path(root.as_str()?)
 }
 

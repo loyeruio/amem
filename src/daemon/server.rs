@@ -1,26 +1,27 @@
 #[cfg(test)]
 #[path = "capacity.rs"]
 mod capacity;
-use crate::storage::sqlite::bounded::View;
-use std::collections::HashSet;
-use crate::daemon::desk;
 use crate::collector::extractor::{process, Window};
 use crate::collector::watcher::{queue_depth, spawn_passive_collector};
 use crate::config::{db_path, load_or_create_token, now_ts, AppConfig};
+use crate::daemon::desk;
+use crate::daemon::telemetry::{graph_snapshot, wiki_graph, TelemetryEvent, TelemetryHub};
 use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
 use crate::embedding::reranker::RerankerClient;
 use crate::engine::compressor::{
     build_compact_code, extract_fallback_keywords, format_compact_line, is_valuable_signal,
 };
-use crate::engine::consolidator::{embed_pending_cues, run_consolidation, run_consolidation_with_progress};
+use crate::engine::consolidator::{
+    embed_pending_cues, run_consolidation, run_consolidation_with_progress,
+};
 use crate::engine::graph::NeuronGraph;
 use crate::engine::preferences::PreferenceTopic;
-use crate::daemon::telemetry::{graph_snapshot, wiki_graph, TelemetryEvent, TelemetryHub};
 use crate::engine::spreading::duplex_recall;
 use crate::hub::edge::{self, EdgeLink};
 use crate::protocol::types::*;
 use crate::quality::{omit_context, redact};
 use crate::storage::overview::PassageQuery;
+use crate::storage::sqlite::bounded::View;
 use crate::storage::sqlite::{MemoryInput, SqliteStore};
 use crate::wiki::parser::extract_section;
 use crate::wiki::watcher::{spawn_wiki_watcher, sync_wiki_directory};
@@ -33,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{body::Bytes, Extension, Json, Router};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs;
 use std::sync::{Arc, RwLock};
@@ -64,9 +66,17 @@ async fn maintain_personal_search_index(state: AppState) {
         return;
     }
     loop {
-        let delay = match embed_pending_cues(&state.store, &state.graph, &state.embedder, 24).await {
+        let delay = match embed_pending_cues(&state.store, &state.graph, &state.embedder, 24).await
+        {
             Ok(count) if count > 0 => Duration::from_millis(400),
-            Ok(_) if state.store.take_pending_cues(1, state.embedder.index()).is_ok_and(|pending| !pending.is_empty()) => Duration::from_secs(8),
+            Ok(_)
+                if state
+                    .store
+                    .take_pending_cues(1, state.embedder.index())
+                    .is_ok_and(|pending| !pending.is_empty()) =>
+            {
+                Duration::from_secs(8)
+            }
             Ok(_) => Duration::from_secs(90),
             Err(error) => {
                 warn!(%error, "personal cue indexing postponed");
@@ -77,10 +87,15 @@ async fn maintain_personal_search_index(state: AppState) {
     }
 }
 
-pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: Option<crate::personal::Runtime>) -> Result<()> {
+pub(crate) async fn run_local(
+    cfg: AppConfig,
+    link: Option<EdgeLink>,
+    personal: Option<crate::personal::Runtime>,
+) -> Result<()> {
     // Reject a duplicate start before spawning collectors or starting replication.
     let addr = format!("{}:{}", cfg.daemon.host, cfg.daemon.port);
-    let listener = tokio::net::TcpListener::bind((cfg.daemon.host.as_str(), cfg.daemon.port)).await?;
+    let listener =
+        tokio::net::TcpListener::bind((cfg.daemon.host.as_str(), cfg.daemon.port)).await?;
     let token = load_or_create_token()?;
     let mut store = SqliteStore::open(&db_path())?;
     if let Some(runtime) = &personal {
@@ -88,10 +103,15 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
         store.roles.seed(&cfg);
         store.evidence_dir = Some(db_path().with_extension("evidence"));
     }
-    let sync = link.map(|link| edge::setup(&link).map(|(replication, allowed)| (link, replication, allowed))).transpose()?;
+    let sync = link
+        .map(|link| edge::setup(&link).map(|(replication, allowed)| (link, replication, allowed)))
+        .transpose()?;
     let embedder = Arc::new(EmbeddingClient::new(cfg.embedding.clone()));
     let reranker = Arc::new(RerankerClient::new(cfg.reranker.clone()));
-    let prompts = personal.as_ref().map(|runtime| runtime.prompts.clone()).unwrap_or_default();
+    let prompts = personal
+        .as_ref()
+        .map(|runtime| runtime.prompts.clone())
+        .unwrap_or_default();
     let llm = Arc::new(LlmClient::new(cfg.llm.clone()).with_prompts(prompts.clone()));
     let initial_snap = store.load_graph_snapshot(embedder.index())?;
     let graph = Arc::new(RwLock::new(NeuronGraph::from_snapshot(initial_snap)));
@@ -179,7 +199,12 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
         .route("/v1/chat", post(desk::chat))
         .route("/v1/memory/history/:id", get(desk::history))
         .route("/v1/remember", post(handle_remember))
-        .route("/v1/memories/:id", get(handle_editable_memory).patch(handle_update_memory).delete(handle_delete_memory))
+        .route(
+            "/v1/memories/:id",
+            get(handle_editable_memory)
+                .patch(handle_update_memory)
+                .delete(handle_delete_memory),
+        )
         .route("/v1/reinforce", post(handle_reinforce))
         .route("/v1/sessions", get(handle_list_sessions))
         .route("/v1/sessions/:id", get(handle_peek_session))
@@ -188,7 +213,12 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
         .route("/v1/wiki/sync", post(handle_sync_wiki))
         .route("/v1/wiki-library", get(super::wiki_browser::library))
         .route("/v1/wiki-document", get(super::wiki_browser::document))
-        .route("/v1/wiki/*slug", get(handle_read_wiki).patch(crate::wiki::editor::update).delete(crate::wiki::editor::delete))
+        .route(
+            "/v1/wiki/*slug",
+            get(handle_read_wiki)
+                .patch(crate::wiki::editor::update)
+                .delete(crate::wiki::editor::delete),
+        )
         .route("/v1/consolidate", post(handle_consolidate))
         .route("/v1/ingest/hook", post(handle_hook_ingest));
 
@@ -196,18 +226,42 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
     if let Some(runtime) = personal {
         let socket = listener.local_addr()?;
         let app = app
-            .route("/v1/personal/project-context", post(super::project_context::context))
-            .route("/v1/personal/project-context/review", post(super::project_context::review))
-            .route("/v1/personal/project-review", get(super::project_review::overview))
-            .route("/v1/personal/project-review/import", post(crate::wiki::editor::import_topic))
-            .route("/v1/personal/project-review/tasks", get(super::project_review::tasks))
+            .route(
+                "/v1/personal/project-context",
+                post(super::project_context::context),
+            )
+            .route(
+                "/v1/personal/project-context/review",
+                post(super::project_context::review),
+            )
+            .route(
+                "/v1/personal/project-review",
+                get(super::project_review::overview),
+            )
+            .route(
+                "/v1/personal/project-review/import",
+                post(crate::wiki::editor::import_topic),
+            )
+            .route(
+                "/v1/personal/project-review/tasks",
+                get(super::project_review::tasks),
+            )
             .route("/v1/personal/evidence/:id", get(super::evidence::owner))
             .route("/v1/personal/evidence", post(super::evidence::agent))
-            .route("/v1/personal/source-report", get(crate::personal::source_report::read))
+            .route(
+                "/v1/personal/source-report",
+                get(crate::personal::source_report::read),
+            )
             .route("/v1/memory/chain", get(crate::personal::overview))
             .route("/v1/memory/chain/:id", get(crate::personal::session))
-            .route("/v1/sessions/:id/transcript", get(crate::personal::transcript))
-            .route("/v1/sessions/:id/annotations", post(crate::personal::annotate_turn))
+            .route(
+                "/v1/sessions/:id/transcript",
+                get(crate::personal::transcript),
+            )
+            .route(
+                "/v1/sessions/:id/annotations",
+                post(crate::personal::annotate_turn),
+            )
             .merge(crate::personal::annotations::routes())
             .merge(crate::personal::insights::routes())
             .with_state(state.clone())
@@ -226,26 +280,38 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
             result = tokio::signal::ctrl_c() => result?,
         }
     } else {
-        let app = app.route("/v1/memory/chain", get(desk::overview))
+        let app = app
+            .route("/v1/memory/chain", get(desk::overview))
             .route("/v1/memory/chain/:id", get(desk::session))
-            .layer(middleware::from_fn_with_state(state.clone(), auth_guard)).with_state(state);
+            .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
+            .with_state(state);
         axum::serve(listener, app).await?;
     }
     Ok(())
 }
 
-async fn handle_pi_sessions() -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let output = tokio::time::timeout(Duration::from_secs(8), Command::new("node")
-        .arg("list-sessions.js")
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/pi"))
-        .kill_on_drop(true)
-        .output()).await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "Pi history timed out".into()))?
-        .map_err(|error| internal_err(error.into()))?;
+async fn handle_pi_sessions() -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)>
+{
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        Command::new("node")
+            .arg("list-sessions.js")
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/pi"))
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "Pi history timed out".into()))?
+    .map_err(|error| internal_err(error.into()))?;
     if !output.status.success() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "Pi history is unavailable".into()));
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pi history is unavailable".into(),
+        ));
     }
-    serde_json::from_slice(&output.stdout).map(Json).map_err(|error| internal_err(error.into()))
+    serde_json::from_slice(&output.stdout)
+        .map(Json)
+        .map_err(|error| internal_err(error.into()))
 }
 
 async fn auth_guard(
@@ -271,7 +337,10 @@ async fn handle_health(
     personal: Option<Extension<crate::personal::annotations::Jobs>>,
 ) -> std::result::Result<Json<HealthResponse>, (StatusCode, String)> {
     let mut health = state.store.health_stats().map_err(internal_err)?;
-    health.collector_sources = state.store.collector_source_health(&state.cfg.collector).map_err(internal_err)?;
+    health.collector_sources = state
+        .store
+        .collector_source_health(&state.cfg.collector)
+        .map_err(internal_err)?;
     if state.cfg.collector.enabled {
         health.collector_pending_windows = queue_depth(personal.is_some()).ok();
     }
@@ -289,13 +358,23 @@ async fn handle_recall(
     Ok(Json(response))
 }
 
-pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Result<(DuplexRecallResponse, String)> {
+pub(crate) async fn observed_recall(
+    state: &AppState,
+    req: &RecallRequest,
+) -> Result<(DuplexRecallResponse, String)> {
     let started = Instant::now();
     let mut scoped = None;
-    if req.workspace_path.as_deref().is_none_or(|path| path.trim().is_empty()) {
+    if req
+        .workspace_path
+        .as_deref()
+        .is_none_or(|path| path.trim().is_empty())
+    {
         if let Some(session) = req.session_id.as_deref() {
             if let Some(workspace) = state.store.session_workspace(session)? {
-                scoped = Some(RecallRequest { workspace_path: Some(workspace), ..req.clone() });
+                scoped = Some(RecallRequest {
+                    workspace_path: Some(workspace),
+                    ..req.clone()
+                });
             }
         }
     }
@@ -307,34 +386,72 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
         return Ok((outcome.response, trace_id));
     }
     if let Some((project, activity)) = desk::project_activity(
-        state, &req.query, &[], req.workspace_path.as_deref(), req.session_id.as_deref(),
+        state,
+        &req.query,
+        &[],
+        req.workspace_path.as_deref(),
+        req.session_id.as_deref(),
     )? {
-        let sessions: Vec<_> = project.sessions.into_iter().map(|item| {
-            let mut session = item.session;
-            session.mission = redact(super::continuation::task_mission(&session.mission)).chars().take(360).collect();
-            let progress = super::continuation::recorded_progress(&session.rolling_digest);
-            session.rolling_digest = crate::quality::session_digest(progress)
-                .map(|text| text.chars().take(720).collect())
-                .or_else(|| item.latest_memory.as_deref().and_then(crate::quality::session_digest)
-                    .map(|text| format!("关联的索引证据（会话进展摘要缺失）：{}", text.chars().take(400).collect::<String>())))
-                .unwrap_or_default();
-            session
-        }).collect();
+        let sessions: Vec<_> = project
+            .sessions
+            .into_iter()
+            .map(|item| {
+                let mut session = item.session;
+                session.mission = redact(super::continuation::task_mission(&session.mission))
+                    .chars()
+                    .take(360)
+                    .collect();
+                let progress = super::continuation::recorded_progress(&session.rolling_digest);
+                session.rolling_digest = crate::quality::session_digest(progress)
+                    .map(|text| text.chars().take(720).collect())
+                    .or_else(|| {
+                        item.latest_memory
+                            .as_deref()
+                            .and_then(crate::quality::session_digest)
+                            .map(|text| {
+                                format!(
+                                    "关联的索引证据（会话进展摘要缺失）：{}",
+                                    text.chars().take(400).collect::<String>()
+                                )
+                            })
+                    })
+                    .unwrap_or_default();
+                session
+            })
+            .collect();
         let latency_ms = started.elapsed().as_millis() as u64;
         observer.finish(RecallTrace {
-            trace_id: trace_id.clone(), created_at: now_ts(), query: req.query.clone(),
-            source_agent: req.source_agent.clone(), session_id: req.session_id.clone(),
-            workspace_path: req.workspace_path.clone(), latency_ms, degraded_mode: false,
-            seeds: Vec::new(), waves: Vec::new(), rerank: Vec::new(), memory_hits: Vec::new(),
-            wiki_hits: Vec::new(), continuity_sessions: sessions.clone(), continuation: None,
+            trace_id: trace_id.clone(),
+            created_at: now_ts(),
+            query: req.query.clone(),
+            source_agent: req.source_agent.clone(),
+            session_id: req.session_id.clone(),
+            workspace_path: req.workspace_path.clone(),
+            latency_ms,
+            degraded_mode: false,
+            seeds: Vec::new(),
+            waves: Vec::new(),
+            rerank: Vec::new(),
+            memory_hits: Vec::new(),
+            wiki_hits: Vec::new(),
+            continuity_sessions: sessions.clone(),
+            continuation: None,
         });
-        return Ok((DuplexRecallResponse {
-            memory_hits: Vec::new(), wiki_hits: Vec::new(), peer_sessions: Vec::new(),
-            continuity_sessions: sessions, project_activity: Some(activity),
-            session_excerpts: Vec::new(),
-            progress_tail: None,
-            continuation: None, latency_ms, degraded_mode: false,
-        }, trace_id));
+        return Ok((
+            DuplexRecallResponse {
+                memory_hits: Vec::new(),
+                wiki_hits: Vec::new(),
+                peer_sessions: Vec::new(),
+                continuity_sessions: sessions,
+                project_activity: Some(activity),
+                session_excerpts: Vec::new(),
+                progress_tail: None,
+                continuation: None,
+                latency_ms,
+                degraded_mode: false,
+            },
+            trace_id,
+        ));
     }
     let mut outcome = duplex_recall(
         &state.store,
@@ -349,25 +466,49 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
     .await?;
     if req.include_session_excerpt {
         let plan = PassageQuery::new(&req.query);
-        let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
+        let workspace = req
+            .workspace_path
+            .as_deref()
+            .filter(|path| !path.trim().is_empty());
         let purpose = crate::storage::overview::asks_purpose(&req.query);
         if !(workspace.is_some() && purpose) && (workspace.is_some() || req.session_id.is_none()) {
-            outcome.response.session_excerpts = recall_session_excerpts(state, req, &plan, &outcome.response.memory_hits)?;
+            outcome.response.session_excerpts =
+                recall_session_excerpts(state, req, &plan, &outcome.response.memory_hits)?;
         }
         let mcp = req.source_agent == "mcp";
-        let handoff = outcome.response.memory_hits.iter()
-            .any(|h| h.triggered_by.iter().any(|reason| reason == "project_handoff"));
+        let handoff = outcome.response.memory_hits.iter().any(|h| {
+            h.triggered_by
+                .iter()
+                .any(|reason| reason == "project_handoff")
+        });
         let compare = mcp && !handoff && plan.probes().is_some();
         if (outcome.response.session_excerpts.is_empty() || compare)
-            && (workspace.is_some() || req.session_id.is_some() || mcp || req.source_agent == "observatory")
+            && (workspace.is_some()
+                || req.session_id.is_some()
+                || mcp
+                || req.source_agent == "observatory")
         {
             let exact_session = req.session_id.as_deref().filter(|_| workspace.is_none());
             let scope = state.store.projects.scope(workspace);
             let mut sources = Vec::new();
-            for path in scope.paths.iter().map(|s| Some(s.as_str())).chain(workspace.is_none().then_some(None)) {
-                for (entry, turn) in state.store.source_passages(&req.query, &plan, path, exact_session)? {
-                    if !scope.allows_path(entry.workspace_path.as_deref()) { continue; }
-                    let Some(source) = super::transcript::local_source(state, &entry.session_id) else { continue };
+            for path in scope
+                .paths
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .chain(workspace.is_none().then_some(None))
+            {
+                for (entry, turn) in
+                    state
+                        .store
+                        .source_passages(&req.query, &plan, path, exact_session)?
+                {
+                    if !scope.allows_path(entry.workspace_path.as_deref()) {
+                        continue;
+                    }
+                    let Some(source) = super::transcript::local_source(state, &entry.session_id)
+                    else {
+                        continue;
+                    };
                     sources.push((plan.score(&entry.rolling_digest), entry, turn, source));
                 }
             }
@@ -375,31 +516,61 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
             if let Some(&(best, ..)) = sources.first() {
                 let excerpts = &mut outcome.response.session_excerpts;
                 // Only displace a cited digest when direct evidence is at least as strong.
-                if excerpts.iter().all(|s| plan.score(&s.rolling_digest) <= best) {
-                    *excerpts = sources.into_iter().take(4).map(|(_, mut entry, turn, (adapter, path))| {
-                        if let Some(index) = turn.filter(|_| mcp) {
-                            super::transcript::append_reply(&mut entry, index, &adapter, &path);
-                        }
-                        entry
-                    }).collect();
+                if excerpts
+                    .iter()
+                    .all(|s| plan.score(&s.rolling_digest) <= best)
+                {
+                    *excerpts = sources
+                        .into_iter()
+                        .take(4)
+                        .map(|(_, mut entry, turn, (adapter, path))| {
+                            if let Some(index) = turn.filter(|_| mcp) {
+                                super::transcript::append_reply(&mut entry, index, &adapter, &path);
+                            }
+                            entry
+                        })
+                        .collect();
                 }
                 if plan.probes().is_some() && !purpose {
                     // Keep non-lexical evidence and explicit preferences. A common
                     // phrase alone should not outweigh several matching details.
-                    let minimum = if compare { best.min(12).div_ceil(2).max(1) } else { 1 };
-                    outcome.response.memory_hits.retain(|h| h.scope != "project"
-                        || h.triggered_by.as_slice() != ["lexical"]
-                        || plan.score(&h.compact_line) >= minimum);
-                    outcome.trace.memory_hits.clone_from(&outcome.response.memory_hits);
+                    let minimum = if compare {
+                        best.min(12).div_ceil(2).max(1)
+                    } else {
+                        1
+                    };
+                    outcome.response.memory_hits.retain(|h| {
+                        h.scope != "project"
+                            || h.triggered_by.as_slice() != ["lexical"]
+                            || plan.score(&h.compact_line) >= minimum
+                    });
+                    outcome
+                        .trace
+                        .memory_hits
+                        .clone_from(&outcome.response.memory_hits);
                 }
             }
         }
     }
     if super::continuation::seeks_later_evidence(&req.query) {
-        if let Some(anchor) = outcome.response.memory_hits.iter().find(|hit| hit.scope == "project") {
-            let candidates = outcome.response.memory_hits.iter().filter(|hit| hit.scope == "project")
-                .take(12).map(|hit| hit.memory_id.as_str()).collect::<Vec<_>>();
-            outcome.response.progress_tail = state.store.progress_tail(&anchor.memory_id, &req.query, &candidates, now_ts())?;
+        if let Some(anchor) = outcome
+            .response
+            .memory_hits
+            .iter()
+            .find(|hit| hit.scope == "project")
+        {
+            let candidates = outcome
+                .response
+                .memory_hits
+                .iter()
+                .filter(|hit| hit.scope == "project")
+                .take(12)
+                .map(|hit| hit.memory_id.as_str())
+                .collect::<Vec<_>>();
+            outcome.response.progress_tail =
+                state
+                    .store
+                    .progress_tail(&anchor.memory_id, &req.query, &candidates, now_ts())?;
         }
     }
     if req.include_session_excerpt || outcome.response.progress_tail.is_some() {
@@ -410,12 +581,23 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
     Ok((outcome.response, trace_id))
 }
 
-fn recall_session_excerpts(state: &AppState, req: &RecallRequest, plan: &PassageQuery, hits: &[MemoryHit]) -> Result<Vec<SessionSummary>> {
+fn recall_session_excerpts(
+    state: &AppState,
+    req: &RecallRequest,
+    plan: &PassageQuery,
+    hits: &[MemoryHit],
+) -> Result<Vec<SessionSummary>> {
     let scoped_workspace = state.store.projects.scope(req.workspace_path.as_deref());
-    let hits = hits.iter()
-        .filter(|hit| !hit.triggered_by.iter().any(|reason| reason == "user_preference"))
+    let hits = hits
+        .iter()
+        .filter(|hit| {
+            !hit.triggered_by
+                .iter()
+                .any(|reason| reason == "user_preference")
+        })
         .filter(|hit| hit.source_session_id.is_some())
-        .take(6).collect::<Vec<_>>();
+        .take(6)
+        .collect::<Vec<_>>();
     if hits.is_empty() {
         return Ok(Vec::new());
     }
@@ -426,20 +608,32 @@ fn recall_session_excerpts(state: &AppState, req: &RecallRequest, plan: &Passage
             continue;
         };
         if !scoped_workspace.allows_path(session.workspace_path.as_deref())
-            || (scoped_workspace.hashes.is_empty() && session.workspace_path.is_some() && hit.scope != "project")
+            || (scoped_workspace.hashes.is_empty()
+                && session.workspace_path.is_some()
+                && hit.scope != "project")
             || req.session_id.as_deref() == Some(session.session_id.as_str())
             || seen.contains(&session.session_id)
         {
             continue;
         }
-        session.mission = redact(super::continuation::task_mission(&session.mission)).chars().take(180).collect();
-        session.rolling_digest = crate::quality::session_digest(super::continuation::recorded_progress(&session.rolling_digest))
-            .map(|text| text.chars().take(300).collect()).unwrap_or_default();
+        session.mission = redact(super::continuation::task_mission(&session.mission))
+            .chars()
+            .take(180)
+            .collect();
+        session.rolling_digest = crate::quality::session_digest(
+            super::continuation::recorded_progress(&session.rolling_digest),
+        )
+        .map(|text| text.chars().take(300).collect())
+        .unwrap_or_default();
         // For a handoff the scoped lookup already matched the requested
         // mission title. The progress itself rarely repeats that title.
-        let handoff = hit.triggered_by.iter().any(|reason| reason == "project_handoff");
+        let handoff = hit
+            .triggered_by
+            .iter()
+            .any(|reason| reason == "project_handoff");
         if !crate::storage::overview::useful(&session.rolling_digest, &req.query)
-            || (!handoff && plan.score(&session.rolling_digest) == 0) {
+            || (!handoff && plan.score(&session.rolling_digest) == 0)
+        {
             // The hit already carries source_session_id. Do not spend an
             // excerpt slot on an unrelated or absent progress report.
             continue;
@@ -449,7 +643,9 @@ fn recall_session_excerpts(state: &AppState, req: &RecallRequest, plan: &Passage
         }
         seen.insert(session.session_id.clone());
         excerpts.push(session);
-        if excerpts.len() == 3 { break; }
+        if excerpts.len() == 3 {
+            break;
+        }
     }
     Ok(excerpts)
 }
@@ -478,8 +674,14 @@ impl GraphQuery {
             "all" | "hippocampus" | "neocortex" | "wiki"
         ) && self.q.as_ref().is_none_or(|s| s.len() <= 1024)
             && self.focus.as_ref().is_none_or(|s| s.len() <= 512)
-            && self.workspace.as_ref().is_none_or(|s| !s.trim().is_empty() && s.len() <= 4096)
-            && self.machine.as_ref().is_none_or(|s| !s.trim().is_empty() && s.len() <= 256)
+            && self
+                .workspace
+                .as_ref()
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 4096)
+            && self
+                .machine
+                .as_ref()
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 256)
     }
 }
 
@@ -519,7 +721,14 @@ pub(crate) fn graph_response(
         })?;
         let edges = page.synapses.clone();
         let graph = NeuronGraph::from_snapshot(page);
-        let mut result = graph_snapshot(&graph, &query.scope, None, limit, query.focus.as_deref(), None);
+        let mut result = graph_snapshot(
+            &graph,
+            &query.scope,
+            None,
+            limit,
+            query.focus.as_deref(),
+            None,
+        );
         let visible: HashSet<_> = result.nodes.iter().map(|n| n.id.as_str()).collect();
         result.links = edges
             .into_iter()
@@ -603,22 +812,32 @@ fn trim_graph_response(value: &mut serde_json::Value) -> Result<()> {
     let mut buf = Vec::new();
     let mut visible = HashSet::new();
     for field in ["nodes", "links"] {
-        let Some(items) = value[field].as_array_mut() else { continue };
+        let Some(items) = value[field].as_array_mut() else {
+            continue;
+        };
         let mut keep = 0;
         for i in 0..items.len() {
             let item = &items[i];
-            if field == "links" && ["source", "target"].iter().any(|key| {
-                !item[*key].as_str().is_some_and(|id| visible.contains(id))
-            }) { continue; }
+            if field == "links"
+                && ["source", "target"]
+                    .iter()
+                    .any(|key| !item[*key].as_str().is_some_and(|id| visible.contains(id)))
+            {
+                continue;
+            }
             buf.clear();
             serde_json::to_writer(&mut buf, item)?;
-            if buf.len()+1 > remaining { break; }
-            remaining -= buf.len()+1;
-            if field == "nodes" {
-                if let Some(id) = item["id"].as_str() { visible.insert(id.to_owned()); }
+            if buf.len() + 1 > remaining {
+                break;
             }
-            items.swap(i,keep);
-            keep+=1;
+            remaining -= buf.len() + 1;
+            if field == "nodes" {
+                if let Some(id) = item["id"].as_str() {
+                    visible.insert(id.to_owned());
+                }
+            }
+            items.swap(i, keep);
+            keep += 1;
         }
         items.truncate(keep);
     }
@@ -633,7 +852,8 @@ async fn handle_graph_snapshot(
     if !query.valid() || query.machine.is_some() {
         return Err((StatusCode::BAD_REQUEST, "invalid graph scope".to_string()));
     }
-    let plain = query.workspace.is_none() && query.q.as_deref().unwrap_or("").trim().is_empty()
+    let plain = query.workspace.is_none()
+        && query.q.as_deref().unwrap_or("").trim().is_empty()
         && !state.store.paged().map_err(internal_err)?;
     let user_keywords = match personal.as_ref() {
         Some(runtime) if plain && matches!(query.scope.as_str(), "all" | "hippocampus") => {
@@ -643,18 +863,28 @@ async fn handle_graph_snapshot(
     };
     tokio::task::spawn_blocking(move || {
         let value = graph_json(&state, &query, false, user_keywords.as_deref())?;
-        if personal.is_some() && plain && query.scope == "all" && query.focus.is_none()
-            && value["nodes"].as_array().is_some_and(Vec::is_empty) {
-            let limit = if query.limit == 0 { 500 } else { query.limit.min(500) };
+        if personal.is_some()
+            && plain
+            && query.scope == "all"
+            && query.focus.is_none()
+            && value["nodes"].as_array().is_some_and(Vec::is_empty)
+        {
+            let limit = if query.limit == 0 {
+                500
+            } else {
+                query.limit.min(500)
+            };
             let sessions = state.store.list_sessions(None, None, limit)?;
-            return Ok(serde_json::to_value(super::local_skeleton::from_sessions(&sessions, limit))?);
+            return Ok(serde_json::to_value(super::local_skeleton::from_sessions(
+                &sessions, limit,
+            ))?);
         }
         Ok::<_, anyhow::Error>(value)
     })
-        .await
-        .map_err(|e| internal_err(e.into()))?
-        .map(Json)
-        .map_err(internal_err)
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map(Json)
+    .map_err(internal_err)
 }
 
 async fn handle_wiki_graph(
@@ -685,10 +915,13 @@ async fn handle_event_stream(
         event.unwrap_or_else(|_| TelemetryEvent::new("recall_desync", serde_json::json!({})))
     });
     let connected = tokio_stream::once(TelemetryEvent::new("connected", serde_json::json!({})));
-    let events = connected.chain(tokio_stream::iter(progress)).chain(stream).map(|event| {
-        let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
-        Ok(Event::default().event(event.kind).data(data))
-    });
+    let events = connected
+        .chain(tokio_stream::iter(progress))
+        .chain(stream)
+        .map(|event| {
+            let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+            Ok(Event::default().event(event.kind).data(data))
+        });
     Sse::new(events).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
@@ -722,17 +955,33 @@ impl Drop for PiChildGuard {
     }
 }
 
-async fn handle_pi_rpc(State(state): State<AppState>, Json(req): Json<PiRpcRequest>) -> std::result::Result<Response, (StatusCode, String)> {
+async fn handle_pi_rpc(
+    State(state): State<AppState>,
+    Json(req): Json<PiRpcRequest>,
+) -> std::result::Result<Response, (StatusCode, String)> {
     if let Some(session_id) = req.session_id {
         let command = req.command.ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, "missing Pi RPC command".to_string())
+            (
+                StatusCode::BAD_REQUEST,
+                "missing Pi RPC command".to_string(),
+            )
         })?;
         let stdin = PI_STDIN
             .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Pi registry poisoned".to_string()))?
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Pi registry poisoned".to_string(),
+                )
+            })?
             .get(&session_id)
             .cloned()
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "Pi RPC session not found".to_string()))?;
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "Pi RPC session not found".to_string(),
+                )
+            })?;
         let mut line = serde_json::to_string(&command)
             .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
         line.push('\n');
@@ -755,8 +1004,14 @@ async fn handle_pi_rpc(State(state): State<AppState>, Json(req): Json<PiRpcReque
         .arg("pio.js")
         .args(req.args)
         .env("AMEM_DATA_DIR", crate::config::data_dir())
-        .env("AMEM_DAEMON_URL", format!("http://{}:{}", state.cfg.daemon.host, state.cfg.daemon.port))
-        .env("AMEM_PI_PERSIST_SESSION", if req.persist { "1" } else { "0" })
+        .env(
+            "AMEM_DAEMON_URL",
+            format!("http://{}:{}", state.cfg.daemon.host, state.cfg.daemon.port),
+        )
+        .env(
+            "AMEM_PI_PERSIST_SESSION",
+            if req.persist { "1" } else { "0" },
+        )
         .current_dir(harness_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -765,15 +1020,26 @@ async fn handle_pi_rpc(State(state): State<AppState>, Json(req): Json<PiRpcReque
         .spawn()
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let stdin = child.stdin.take().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "Pi stdin unavailable".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Pi stdin unavailable".to_string(),
+        )
     })?;
     let stdout = child.stdout.take().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "Pi stdout unavailable".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Pi stdout unavailable".to_string(),
+        )
     })?;
     let session_id = ulid::Ulid::new().to_string();
     PI_STDIN
         .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Pi registry poisoned".to_string()))?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Pi registry poisoned".to_string(),
+            )
+        })?
         .insert(session_id.clone(), Arc::new(tokio::sync::Mutex::new(stdin)));
     let guard = PiChildGuard {
         id: session_id.clone(),
@@ -817,29 +1083,52 @@ async fn handle_remember(
     remember(&state, req).map(Json)
 }
 
-pub(crate) fn remember(state: &AppState, req: RememberRequest) -> std::result::Result<RememberResponse, (StatusCode, String)> {
+pub(crate) fn remember(
+    state: &AppState,
+    req: RememberRequest,
+) -> std::result::Result<RememberResponse, (StatusCode, String)> {
     remember_with_policy(state, req, false)
 }
 
 pub(crate) fn preference_value(content: &str) -> Option<String> {
     let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    ((4..=175).contains(&content.chars().count()) && redact(&content) == content
-        && ![" | C:", " | G:", " | W:"].iter().any(|marker| content.contains(marker)))
-        .then_some(content)
+    ((4..=175).contains(&content.chars().count())
+        && redact(&content) == content
+        && ![" | C:", " | G:", " | W:"]
+            .iter()
+            .any(|marker| content.contains(marker)))
+    .then_some(content)
 }
 
-pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, only_if_unset: bool) -> std::result::Result<RememberResponse, (StatusCode, String)> {
-    let topic = req.preference_topic.as_deref().map(|key| {
-        PreferenceTopic::from_key(key).ok_or((StatusCode::BAD_REQUEST, "请选择写作、评审、排查、协作或开发环境偏好。".to_string()))
-    }).transpose()?;
+pub(crate) fn remember_with_policy(
+    state: &AppState,
+    mut req: RememberRequest,
+    only_if_unset: bool,
+) -> std::result::Result<RememberResponse, (StatusCode, String)> {
+    let topic = req
+        .preference_topic
+        .as_deref()
+        .map(|key| {
+            PreferenceTopic::from_key(key).ok_or((
+                StatusCode::BAD_REQUEST,
+                "请选择写作、评审、排查、协作或开发环境偏好。".to_string(),
+            ))
+        })
+        .transpose()?;
     if let Some(topic) = topic {
-        req.content = preference_value(&req.content)
-            .ok_or((StatusCode::BAD_REQUEST, "请用 4–175 个字说明长期偏好，避免包含凭据或记忆字段标记。".into()))?;
+        req.content = preference_value(&req.content).ok_or((
+            StatusCode::BAD_REQUEST,
+            "请用 4–175 个字说明长期偏好，避免包含凭据或记忆字段标记。".into(),
+        ))?;
         req.scope = "global".into();
         req.domain = "pref".into();
         req.mem_type = "rule".into();
         req.ingest_mode = "explicit".into();
-        if req.source_session_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+        if req
+            .source_session_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
             req.source_session_id = Some(format!("preference:{}", ulid::Ulid::new()));
         }
         req.context = Some(topic.cue().into());
@@ -849,7 +1138,11 @@ pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, o
         req.keywords = vec![topic.cue().into()];
     }
     req.content = redact(&req.content).into_owned();
-    for field in [&mut req.context, &mut req.gotcha].into_iter().flatten().chain(req.keywords.iter_mut()) {
+    for field in [&mut req.context, &mut req.gotcha]
+        .into_iter()
+        .flatten()
+        .chain(req.keywords.iter_mut())
+    {
         *field = redact(field).into_owned();
     }
     let mut kws = req.keywords.clone();
@@ -866,13 +1159,29 @@ pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, o
     );
 
     let outcome = if let Some(topic) = topic {
-        state.store.write_personal_preference(topic, &MemoryInput {
-            compact_code: &code, compact_line: &line, raw_content: &req.content,
-            scope: &req.scope, workspace_path: None, source_agent: &req.source_agent,
-            source_session_id: req.source_session_id.as_deref(), ingest_mode: &req.ingest_mode,
-            importance: req.importance, keywords: &kws,
-        }, only_if_unset).map_err(internal_err)?
-            .ok_or((StatusCode::CONFLICT, "已有生效偏好，需要用户明确更新。".into()))?
+        state
+            .store
+            .write_personal_preference(
+                topic,
+                &MemoryInput {
+                    compact_code: &code,
+                    compact_line: &line,
+                    raw_content: &req.content,
+                    scope: &req.scope,
+                    workspace_path: None,
+                    source_agent: &req.source_agent,
+                    source_session_id: req.source_session_id.as_deref(),
+                    ingest_mode: &req.ingest_mode,
+                    importance: req.importance,
+                    keywords: &kws,
+                },
+                only_if_unset,
+            )
+            .map_err(internal_err)?
+            .ok_or((
+                StatusCode::CONFLICT,
+                "已有生效偏好，需要用户明确更新。".into(),
+            ))?
     } else {
         let raw = if req.ingest_mode == "explicit" {
             crate::storage::sqlite::memory_body::MemoryBody {
@@ -880,22 +1189,27 @@ pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, o
                 context: req.context,
                 gotcha: req.gotcha,
                 incomplete_fields: vec![],
-            }.encode().map_err(internal_err)?
+            }
+            .encode()
+            .map_err(internal_err)?
         } else {
             req.content
         };
-        state.store.insert_memory_with_cues(
-            &code,
-            &line,
-            &raw,
-            &req.scope,
-            req.workspace_path.as_deref(),
-            &req.source_agent,
-            req.source_session_id.as_deref(),
-            &req.ingest_mode,
-            req.importance,
-            &kws,
-        ).map_err(internal_err)?
+        state
+            .store
+            .insert_memory_with_cues(
+                &code,
+                &line,
+                &raw,
+                &req.scope,
+                req.workspace_path.as_deref(),
+                &req.source_agent,
+                req.source_session_id.as_deref(),
+                &req.ingest_mode,
+                req.importance,
+                &kws,
+            )
+            .map_err(internal_err)?
     };
 
     if !outcome.deduplicated {
@@ -943,7 +1257,6 @@ pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, o
     Ok(response)
 }
 
-
 #[derive(Deserialize)]
 struct UpdateMemoryRequest {
     compact_line: Option<String>,
@@ -955,9 +1268,13 @@ struct UpdateMemoryRequest {
 }
 
 async fn handle_editable_memory(
-    State(state): State<AppState>, AxumPath(id): AxumPath<String>,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    state.store.editable_memory(&id).map_err(internal_err)?
+    state
+        .store
+        .editable_memory(&id)
+        .map_err(internal_err)?
         .map(|item| Json(serde_json::json!(item)))
         .ok_or((StatusCode::NOT_FOUND, "Memory not found".into()))
 }
@@ -968,37 +1285,65 @@ async fn handle_update_memory(
     Json(req): Json<UpdateMemoryRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let updated = if let Some(edit) = req.edit {
-        if edit.text.trim().is_empty() || edit.text.chars().count() > 4000
-            || [&edit.context, &edit.gotcha, &edit.reason, &edit.verification].into_iter().flatten().any(|text| text.chars().count() > 400) {
+        if edit.text.trim().is_empty()
+            || edit.text.chars().count() > 4000
+            || [
+                &edit.context,
+                &edit.gotcha,
+                &edit.reason,
+                &edit.verification,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|text| text.chars().count() > 400)
+        {
             return Err((StatusCode::BAD_REQUEST, "Invalid memory text length".into()));
         }
-        if !state.store.edit_memory_content(&id, edit).map_err(internal_err)? {
-            return Err((StatusCode::CONFLICT, "This memory changed. Reopen it and try again.".into()));
+        if !state
+            .store
+            .edit_memory_content(&id, edit)
+            .map_err(internal_err)?
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "This memory changed. Reopen it and try again.".into(),
+            ));
         }
         true
     } else if let Some(undo) = req.undo {
-        if !matches!(undo.previous_status.as_str(), "active" | "compacted" | "consolidated")
-            || !state.store.undo_memory_delete(&id, undo).map_err(internal_err)? {
-            return Err((StatusCode::CONFLICT, "This memory is no longer available to undo.".into()));
+        if !matches!(
+            undo.previous_status.as_str(),
+            "active" | "compacted" | "consolidated"
+        ) || !state
+            .store
+            .undo_memory_delete(&id, undo)
+            .map_err(internal_err)?
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "This memory is no longer available to undo.".into(),
+            ));
         }
         true
     } else {
-        state.store.update_memory(
-            &id,
-            req.compact_line.as_deref(),
-            req.scope.as_deref(),
-            req.status.as_deref(),
-            req.importance,
-        ).map_err(internal_err)?
+        state
+            .store
+            .update_memory(
+                &id,
+                req.compact_line.as_deref(),
+                req.scope.as_deref(),
+                req.status.as_deref(),
+                req.importance,
+            )
+            .map_err(internal_err)?
     };
     if !updated {
         return Err((StatusCode::NOT_FOUND, format!("memory not found: {id}")));
     }
     reload_graph_async(&state).await.map_err(internal_err)?;
-    state.telemetry.publish(
-        "memory_updated",
-        serde_json::json!({ "memory_id": id }),
-    );
+    state
+        .telemetry
+        .publish("memory_updated", serde_json::json!({ "memory_id": id }));
     Ok(Json(serde_json::json!({ "ok": true, "memory_id": id })))
 }
 
@@ -1007,14 +1352,18 @@ async fn handle_delete_memory(
     AxumPath(id): AxumPath<String>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let Some(undo) = state.store.archive_memory(&id).map_err(internal_err)? else {
-        return Err((StatusCode::NOT_FOUND, format!("memory not found or already archived: {id}")));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("memory not found or already archived: {id}"),
+        ));
     };
     reload_graph_async(&state).await.map_err(internal_err)?;
-    state.telemetry.publish(
-        "memory_deleted",
-        serde_json::json!({ "memory_id": id }),
-    );
-    Ok(Json(serde_json::json!({ "ok": true, "memory_id": id, "status": "archived", "undo": undo })))
+    state
+        .telemetry
+        .publish("memory_deleted", serde_json::json!({ "memory_id": id }));
+    Ok(Json(
+        serde_json::json!({ "ok": true, "memory_id": id, "status": "archived", "undo": undo }),
+    ))
 }
 
 async fn handle_reinforce(
@@ -1061,7 +1410,10 @@ impl SessionListQuery {
     fn workspace(&self) -> std::result::Result<Option<&str>, (StatusCode, String)> {
         let path = self.workspace_path.as_deref().map(str::trim);
         if path.is_some_and(|p| p.is_empty() || p.len() > 2048 || self.all_workspaces) {
-            return Err((StatusCode::BAD_REQUEST, "Invalid or conflicting workspace_path".into()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid or conflicting workspace_path".into(),
+            ));
         }
         Ok(path)
     }
@@ -1091,18 +1443,28 @@ async fn handle_peek_session(
     let missing = || (StatusCode::NOT_FOUND, "Session not found".to_owned());
     let scope = workspace.map(|path| state.store.projects.scope(Some(path)));
     if let Some(scope) = &scope {
-        state.store.context_member(scope, &id).map_err(internal_err)?.ok_or_else(missing)?;
+        state
+            .store
+            .context_member(scope, &id)
+            .map_err(internal_err)?
+            .ok_or_else(missing)?;
     }
-    let mut detail = state.store.get_session_detail(&id).map_err(internal_err)?.ok_or_else(missing)?;
+    let mut detail = state
+        .store
+        .get_session_detail(&id)
+        .map_err(internal_err)?
+        .ok_or_else(missing)?;
     if let Some(scope) = scope {
         // Check the retrieved row as well in case the source moved between reads.
         if !scope.allows_path(detail.session.workspace_path.as_deref()) {
             return Err(missing());
         }
-        detail.recent_memories.retain(|m| match m.workspace_path.as_deref() {
-            Some(path) => scope.allows_path(Some(path)),
-            None => m.scope != "project",
-        });
+        detail
+            .recent_memories
+            .retain(|m| match m.workspace_path.as_deref() {
+                Some(path) => scope.allows_path(Some(path)),
+                None => m.scope != "project",
+            });
     }
     Ok(Json(detail))
 }
@@ -1132,7 +1494,12 @@ async fn handle_read_wiki(
         .store
         .get_wiki_by_slug(clean_slug)
         .map_err(internal_err)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("wiki not found: {}", clean_slug)))?;
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("wiki not found: {}", clean_slug),
+            )
+        })?;
 
     let full_path = state.cfg.resolved_wiki_dir().join(&row.rel_path);
     let raw = fs::read_to_string(&full_path)
@@ -1160,8 +1527,11 @@ async fn handle_read_wiki(
 async fn handle_sync_wiki(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let updated = sync_wiki_directory(&state.cfg, &state.store, &state.graph).map_err(internal_err)?;
-    state.telemetry.publish("wiki", serde_json::json!({ "updated_pages": updated }));
+    let updated =
+        sync_wiki_directory(&state.cfg, &state.store, &state.graph).map_err(internal_err)?;
+    state
+        .telemetry
+        .publish("wiki", serde_json::json!({ "updated_pages": updated }));
     Ok(Json(serde_json::json!({ "updated_pages": updated })))
 }
 
@@ -1169,7 +1539,11 @@ async fn handle_consolidate(
     State(state): State<AppState>,
     Json(req): Json<ConsolidateRequest>,
 ) -> std::result::Result<Json<ConsolidateResponse>, (StatusCode, String)> {
-    Ok(Json(execute_consolidation(&state, req, None).await.map_err(internal_err)?))
+    Ok(Json(
+        execute_consolidation(&state, req, None)
+            .await
+            .map_err(internal_err)?,
+    ))
 }
 
 pub(crate) async fn execute_consolidation(
@@ -1208,21 +1582,35 @@ async fn handle_hook_ingest(
     let payload = omit_context(&req.payload);
     let relevant = is_valuable_signal(payload);
     let prompts = state.llm.prompt_source();
-    let should_extract = relevant || (prompts.read().uses_custom_extraction() && !crate::quality::is_noise(payload));
+    let should_extract =
+        relevant || (prompts.read().uses_custom_extraction() && !crate::quality::is_noise(payload));
     let digest = relevant.then(|| {
-        let progress = payload.rsplit_once("\n\nAssistant: ").map(|(_, text)| text)
+        let progress = payload
+            .rsplit_once("\n\nAssistant: ")
+            .map(|(_, text)| text)
             .or_else(|| payload.strip_prefix("Assistant: "))
             .unwrap_or(payload);
         redact(progress).chars().take(500).collect::<String>()
     });
-    let user_prompts = payload.split("\n\nUser: ").last()
+    let user_prompts = payload
+        .split("\n\nUser: ")
+        .last()
         .map(|text| text.strip_prefix("User: ").unwrap_or(text))
         .and_then(|text| text.split_once("\n\nAssistant: ").map(|(user, _)| user));
     let continuation_only = user_prompts.is_some_and(|user| {
-        state.telemetry.is_continuation_turn(&req.agent_product, &req.session_id, user)
+        state
+            .telemetry
+            .is_continuation_turn(&req.agent_product, &req.session_id, user)
     });
-    let mission = req.mission.as_deref().filter(|text| !text.trim().is_empty())
-        .or_else(|| (!continuation_only && payload.starts_with("User: ")).then_some(user_prompts).flatten())
+    let mission = req
+        .mission
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            (!continuation_only && payload.starts_with("User: "))
+                .then_some(user_prompts)
+                .flatten()
+        })
         .map(|text| redact(text).chars().take(240).collect::<String>());
     state
         .store
@@ -1237,19 +1625,33 @@ async fn handle_hook_ingest(
         .map_err(internal_err)?;
 
     let mut created = 0;
-    let dedicated = if should_extract && (state.cfg.collector.extraction_llm.is_some()
-        || state.cfg.collector.remote_extraction_ca_file.is_some()) {
-        Some(LlmClient::for_extraction(&state.cfg).map_err(internal_err)?.with_prompts(prompts))
+    let dedicated = if should_extract
+        && (state.cfg.collector.extraction_llm.is_some()
+            || state.cfg.collector.remote_extraction_ca_file.is_some())
+    {
+        Some(
+            LlmClient::for_extraction(&state.cfg)
+                .map_err(internal_err)?
+                .with_prompts(prompts),
+        )
     } else {
         None
     };
     let extractor = dedicated.as_ref().unwrap_or(&state.llm);
     if should_extract && extractor.can_extract_sessions() {
-        let mut window = Window::new(req.session_id.clone(), req.agent_product.clone(), req.workspace_path.clone());
-        let user_text = req.user_text.as_deref().filter(|text| payload.contains(text))
+        let mut window = Window::new(
+            req.session_id.clone(),
+            req.agent_product.clone(),
+            req.workspace_path.clone(),
+        );
+        let user_text = req
+            .user_text
+            .as_deref()
+            .filter(|text| payload.contains(text))
             .and_then(crate::collector::adapters::user_keyword_text);
-        window.append(std::iter::once((payload.to_owned(), false))
-            .chain(user_text.map(|text| (text, true))));
+        window.append(
+            std::iter::once((payload.to_owned(), false)).chain(user_text.map(|text| (text, true))),
+        );
         match process(extractor, &state.embedder, &state.store, &window, None).await {
             Ok(count) => created = count,
             Err(error) => warn!(agent = %req.agent_product, %error, "hook extraction rejected"),
@@ -1276,7 +1678,10 @@ async fn handle_hook_ingest(
             "memories_created": created,
         }),
     );
-    Ok(Json(HookIngestResponse { accepted: true, memories_created: created }))
+    Ok(Json(HookIngestResponse {
+        accepted: true,
+        memories_created: created,
+    }))
 }
 
 fn internal_err(e: anyhow::Error) -> (StatusCode, String) {

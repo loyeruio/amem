@@ -1,7 +1,9 @@
 use crate::config::{expand_tilde, AppConfig};
 use crate::mcp::stdio_server::{format_compact_recall, recall_has_context};
 use crate::protocol::http_client::DaemonClient;
-use crate::protocol::types::{ContinuationContext, DuplexRecallResponse, HookIngestRequest, RecallRequest};
+use crate::protocol::types::{
+    ContinuationContext, DuplexRecallResponse, HookIngestRequest, RecallRequest,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::fs::{self, File};
@@ -210,7 +212,10 @@ fn extract_turn_payload(event: &Value) -> (String, Option<String>) {
     let mut assistant_text = direct_assistant.to_string();
 
     if (user_text.is_empty() || assistant_text.is_empty())
-        && event.get("transcript_path").and_then(|v| v.as_str()).is_some()
+        && event
+            .get("transcript_path")
+            .and_then(|v| v.as_str())
+            .is_some()
     {
         if let Some(path) = event.get("transcript_path").and_then(|v| v.as_str()) {
             let (u, a) = read_last_turn_from_transcript(Path::new(path));
@@ -292,7 +297,8 @@ fn read_last_turn_from_transcript(path: &Path) -> (String, String) {
                         .and_then(|v| v.as_str())
                         == Some("UserMessage")
                 {
-                    if let Some(txt) = extract_message_text(payload.get("item").unwrap_or(payload)) {
+                    if let Some(txt) = extract_message_text(payload.get("item").unwrap_or(payload))
+                    {
                         last_user = txt;
                     }
                 }
@@ -345,9 +351,9 @@ pub fn cmd_install(agent: &str, dry_run: bool) -> Result<()> {
         "claude-code" => expand_tilde("~/.claude/settings.json"),
         "codex" => super::codex_install::settings_dir().join("hooks.json"),
         "cursor" => expand_tilde("~/.cursor/hooks.json"),
-        other => bail!(
-            "Unsupported agent '{other}'. Supported targets: claude-code, codex, cursor"
-        ),
+        other => {
+            bail!("Unsupported agent '{other}'. Supported targets: claude-code, codex, cursor")
+        }
     };
 
     let existing: Value = if target_path.exists() {
@@ -365,16 +371,22 @@ pub fn cmd_install(agent: &str, dry_run: bool) -> Result<()> {
 
     let merged = merge_hook_config(existing, normalized, &exe)?;
     let pretty = serde_json::to_string_pretty(&merged)? + "\n";
-    let mcp_path = (normalized == "codex")
-        .then(|| super::codex_install::settings_dir().join("config.toml"));
-    let mcp = mcp_path.as_ref().map(|path| super::codex_install::merged_mcp_config(path, &exe))
-        .transpose()?.flatten();
+    let mcp_path =
+        (normalized == "codex").then(|| super::codex_install::settings_dir().join("config.toml"));
+    let mcp = mcp_path
+        .as_ref()
+        .map(|path| super::codex_install::merged_mcp_config(path, &exe))
+        .transpose()?
+        .flatten();
 
     if dry_run {
         println!("# Dry run: would write to {}", target_path.display());
         println!("{pretty}");
         if let Some(path) = mcp_path.as_ref().filter(|_| mcp.is_some()) {
-            println!("# Would configure missing read-only tool approvals in {}", path.display());
+            println!(
+                "# Would configure missing read-only tool approvals in {}",
+                path.display()
+            );
         }
         return Ok(());
     }
@@ -495,7 +507,10 @@ mod tests {
         assert_eq!(once, twice);
         assert_eq!(twice["model"], "claude-sonnet");
         assert_eq!(twice["hooks"]["Stop"].as_array().unwrap().len(), 2);
-        assert_eq!(twice["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            twice["hooks"]["UserPromptSubmit"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(twice["hooks"]["PreCompact"].as_array().unwrap().len(), 1);
     }
 

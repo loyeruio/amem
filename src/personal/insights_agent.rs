@@ -1,6 +1,6 @@
 use super::editorial::SharePrivacy;
-use super::review;
 use super::observations::guidance::{Perspectives, Plan};
+use super::review;
 use super::{
     build_agent_impression, editorial_prompts, extract_json_block, load_insights_store,
     parse_mbti_archetype, pi, save_insights_store, set_activity, AgentCorpus, AgentImpression,
@@ -247,7 +247,8 @@ async fn research_card(
     let instructions = editorial_prompts::card_instructions(&model.prompt_source(), zh);
     let system = editorial_prompts::card_prompt(brief, &instructions, zh);
     let profile = load_insights_store();
-    let public_portrait = [profile.persona_title, profile.one_liner].into_iter()
+    let public_portrait = [profile.persona_title, profile.one_liner]
+        .into_iter()
         .filter(|text| !text.trim().is_empty() && privacy.safe(text))
         .map(|text| text.chars().take(124).collect::<String>())
         .collect::<Vec<_>>();
@@ -261,10 +262,14 @@ async fn research_card(
         })).collect::<Vec<_>>(),
     });
     for attempt in 0..WRITE_ATTEMPTS {
-        input["excerpts"] = json!(evidence.iter().enumerate().map(|(index, turn)| json!({
-            "ref": index + 1, "session_id": turn.session_id, "turn_index": turn.turn_index,
-            "text": turn.text, "perspective": perspectives.interpretation(turn),
-        })).collect::<Vec<_>>());
+        input["excerpts"] = json!(evidence
+            .iter()
+            .enumerate()
+            .map(|(index, turn)| json!({
+                "ref": index + 1, "session_id": turn.session_id, "turn_index": turn.turn_index,
+                "text": turn.text, "perspective": perspectives.interpretation(turn),
+            }))
+            .collect::<Vec<_>>());
         if let Some(turns) = input["excerpts"].as_array_mut() {
             super::voice::annotate(turns, zh);
         }
@@ -285,17 +290,33 @@ async fn research_card(
         }
         match card_from_reply(&reply.text, agent, &evidence, privacy, zh) {
             Ok(impression) => {
-                let anchor = impression.evidence_sessions.last().ok_or_else(|| anyhow!("PI_NO_SOURCES"))?;
+                let anchor = impression
+                    .evidence_sessions
+                    .last()
+                    .ok_or_else(|| anyhow!("PI_NO_SOURCES"))?;
                 let case = review::card(
                     format!("{}\n{}", impression.card_comment, impression.summary),
-                    &evidence, &anchor.session_id,
+                    &evidence,
+                    &anchor.session_id,
                     anchor.turn_index.ok_or_else(|| anyhow!("PI_NO_SOURCES"))?,
-                ).ok_or_else(|| anyhow!("PI_NO_SOURCES"))?;
-                let verdict = review::check(research, model, jobs, keep_running, zh, "card-review", &[case]).await?;
+                )
+                .ok_or_else(|| anyhow!("PI_NO_SOURCES"))?;
+                let verdict = review::check(
+                    research,
+                    model,
+                    jobs,
+                    keep_running,
+                    zh,
+                    "card-review",
+                    &[case],
+                )
+                .await?;
                 if verdict[0].keep {
                     return Ok(impression);
                 }
-                if attempt + 1 == WRITE_ATTEMPTS { return Err(anyhow!("PI_REVIEW_HELD")); }
+                if attempt + 1 == WRITE_ATTEMPTS {
+                    return Err(anyhow!("PI_REVIEW_HELD"));
+                }
                 jobs.0.lock().expect("insights job lock").status.stage = "card-writing".into();
                 input["disputed_draft_excerpt"] = json!(verdict[0].disputed);
                 input["revision_note"] = json!(if zh {

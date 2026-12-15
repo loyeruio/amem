@@ -46,8 +46,7 @@ impl RerankResponse {
             if result.index >= expected_count || !seen.insert(result.index) {
                 bail!("RERANK_INVALID_RESPONSE: out-of-range or duplicate result index");
             }
-            if !result.relevance_score.is_finite()
-                || !(0.0..=1.0).contains(&result.relevance_score)
+            if !result.relevance_score.is_finite() || !(0.0..=1.0).contains(&result.relevance_score)
             {
                 bail!("RERANK_INVALID_RESPONSE: relevance_score must be finite and in 0..=1");
             }
@@ -149,7 +148,11 @@ mod tests {
         cfg.base_url = server.base_url.clone();
         cfg.api_key = Some(crate::config::ApiKey::from("rerank-secret"));
         let client = RerankerClient::new(cfg);
-        let documents = vec!["memory".to_string(), "wiki one".to_string(), "wiki two".to_string()];
+        let documents = vec![
+            "memory".to_string(),
+            "wiki one".to_string(),
+            "wiki two".to_string(),
+        ];
 
         assert_eq!(
             client.rerank("query text", &documents).await.unwrap(),
@@ -159,7 +162,10 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/v1/rerank");
-        assert_eq!(requests[0].authorization.as_deref(), Some("Bearer rerank-secret"));
+        assert_eq!(
+            requests[0].authorization.as_deref(),
+            Some("Bearer rerank-secret")
+        );
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(body["model"], "Qwen/Qwen3-VL-Reranker-8B");
         assert_eq!(body["query"], "query text");
@@ -186,7 +192,10 @@ mod tests {
         cfg.timeout_ms = 20;
         let client = RerankerClient::new(cfg);
         let started = Instant::now();
-        let error = client.rerank("query", &["document".to_string()]).await.unwrap_err();
+        let error = client
+            .rerank("query", &["document".to_string()])
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("RERANK_TIMEOUT"));
         assert!(started.elapsed() < Duration::from_millis(120));
         assert_eq!(server.requests().len(), 1);
@@ -267,7 +276,10 @@ impl RerankerClient {
         };
         let response = self
             .http
-            .post(format!("{}/rerank", self.cfg.base_url.trim_end_matches('/')))
+            .post(format!(
+                "{}/rerank",
+                self.cfg.base_url.trim_end_matches('/')
+            ))
             .bearer_auth(secret)
             .json(&request)
             .send()

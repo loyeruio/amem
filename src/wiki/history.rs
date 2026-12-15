@@ -98,7 +98,11 @@ pub(crate) async fn build(
         saved.localized(language)
     };
     let language = prompts.language;
-    let system = Arc::new(format!("{}\n\n{}", language.text(PROMPT_EN, PROMPT), prompts.wiki));
+    let system = Arc::new(format!(
+        "{}\n\n{}",
+        language.text(PROMPT_EN, PROMPT),
+        prompts.wiki
+    ));
     let repository = WikiRepository::open(&root, cfg.wiki.git_versioning)?;
     let pages = group_material(store.history_wiki_material()?);
     let mut report = WikiReport {
@@ -201,9 +205,13 @@ pub(crate) async fn build(
                     row.excerpt.chars().take(300).collect::<String>()
                 ));
             }
-            let input = format!("{} {}\n\n{}\n{}",
-                language.text("Knowledge page", "知识页"), page.title,
-                language.text("Conversation excerpts", "会话摘录"), redact(&sources));
+            let input = format!(
+                "{} {}\n\n{}\n{}",
+                language.text("Knowledge page", "知识页"),
+                page.title,
+                language.text("Conversation excerpts", "会话摘录"),
+                redact(&sources)
+            );
             let mut answer = None;
             for attempt in 0..3 {
                 if attempt > 0 {
@@ -354,7 +362,9 @@ fn write_page(
     repository: Option<&WikiRepository<'_>>,
 ) -> Result<()> {
     let _lock = super::editor::lock_writes();
-    if archived(store, &page.slug)? { return Ok(()); }
+    if archived(store, &page.slug)? {
+        return Ok(());
+    }
     let (title, summary, marker) = if draft {
         (
             page.title.replace("会话知识", "会话索引"),
@@ -368,15 +378,19 @@ fn write_page(
             "amem_history_digest",
         )
     };
-    let tags: Vec<_> = page.rows.first()
+    let tags: Vec<_> = page
+        .rows
+        .first()
         .and_then(|row| project_name(Some(&row.workspace)))
         .filter(|topic| is_discovery_keyword(topic) && !topic.contains([',', '"', '\n', '\r']))
         .into_iter()
         .collect();
     let mut markdown = format!(
         "---\ntitle: {}\nsummary: {}\ntags: {}\n{marker}: {}\n---\n\n{body}\n\n## 会话来源\n\n",
-        serde_json::to_string(&title)?, serde_json::to_string(summary)?,
-        serde_json::to_string(&tags)?, page.signature,
+        serde_json::to_string(&title)?,
+        serde_json::to_string(summary)?,
+        serde_json::to_string(&tags)?,
+        page.signature,
     );
     for (index, row) in page.rows.iter().enumerate() {
         markdown.push_str(&format!(
@@ -410,7 +424,9 @@ fn write_page(
 }
 
 fn archived(store: &SqliteStore, slug: &str) -> Result<bool> {
-    Ok(store.wiki_row(slug, true)?.is_some_and(|page| page.rel_path.starts_with(".amem-trash/")))
+    Ok(store
+        .wiki_row(slug, true)?
+        .is_some_and(|page| page.rel_path.starts_with(".amem-trash/")))
 }
 
 fn publish_page(

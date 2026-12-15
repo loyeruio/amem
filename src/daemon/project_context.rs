@@ -9,7 +9,9 @@ use crate::engine::lexical::{
 };
 use crate::quality::{omit_context, redact};
 use crate::storage::project_identity::ProjectScope;
-use crate::storage::sqlite::project_context::project_hops::review_hints::{follow_up, review_reason};
+use crate::storage::sqlite::project_context::project_hops::review_hints::{
+    follow_up, review_reason,
+};
 use crate::storage::sqlite::{project_context::NoteHit, SqliteStore};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -19,10 +21,10 @@ use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::path::Path;
 
-#[path = "project_rank.rs"]
-mod project_rank;
 #[path = "project_focus.rs"]
 mod project_focus;
+#[path = "project_rank.rs"]
+mod project_rank;
 
 type Error = (StatusCode, &'static str);
 type Reply = Result<Json<Value>, Error>;
@@ -571,12 +573,19 @@ fn records(
         }
         let mut record = json!({"changes":changes,"wiki_slugs":wikis,"memory_id":note.id,"kind":kind,"text":excerpt(&text,hit.offset),
             "basis":e["basis"],"history_partial":e["partial"],"agent":e["agent"],"state":status,"valid_from":e["valid_from"],"valid_to":e["valid_to"]});
-        if truncated { record["history_partial"] = json!(true); }
-        if e["resolution"].is_string() && e["next"].as_array().is_some_and(|steps|
-            steps.iter().all(|step| step["scope"] == "project")) {
+        if truncated {
+            record["history_partial"] = json!(true);
+        }
+        if e["resolution"].is_string()
+            && e["next"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().all(|step| step["scope"] == "project"))
+        {
             record["resolution"] = if truncated && e["resolution"] != "conflict" {
                 json!("partial")
-            } else { e["resolution"].clone() };
+            } else {
+                e["resolution"].clone()
+            };
         }
         out.conflict |= status == "conflict" || record["resolution"] == "conflict";
         if e["partial"] == true {
@@ -603,13 +612,21 @@ fn records(
         } else {
             &mut out.cautions
         };
-        if section.len() < limit || status == "needs_review" || record["review_reason"] == "possible_withdrawal" {
+        if section.len() < limit
+            || status == "needs_review"
+            || record["review_reason"] == "possible_withdrawal"
+        {
             section.push(record);
         } else {
             out.capped = true;
         }
     }
-    out.cautions.sort_by_key(|row| (row["review_reason"] != "possible_withdrawal", row["state"] != "needs_review"));
+    out.cautions.sort_by_key(|row| {
+        (
+            row["review_reason"] != "possible_withdrawal",
+            row["state"] != "needs_review",
+        )
+    });
     out.capped |= out.cautions.len() > limit;
     out.cautions.truncate(limit);
     Ok(out)
@@ -618,7 +635,10 @@ fn records(
 pub(super) async fn context(State(state): State<AppState>, Json(input): Json<Question>) -> Reply {
     let query = input.query.trim();
     let limit = input.limit.unwrap_or(3);
-    if !(2..=240).contains(&query.chars().count()) || !(1..=5).contains(&limit) || input.depth().is_none() {
+    if !(2..=240).contains(&query.chars().count())
+        || !(1..=5).contains(&limit)
+        || input.depth().is_none()
+    {
         return Err(INVALID);
     }
     let permit = READS.acquire().await.map_err(|_| FAILED)?;
@@ -709,7 +729,8 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
         limited_topics || notes.capped || found.capped || found.sessions.len() > MAX_LOGS;
     let mut unavailable = 0;
     let mut hits = Vec::new();
-    let dialogue = input.depth().is_some_and(|n| n >= 2) && literal.chars().count() >= 8 && has_han(literal);
+    let dialogue =
+        input.depth().is_some_and(|n| n >= 2) && literal.chars().count() >= 8 && has_han(literal);
     let mut total = 0;
     let mut keep = |hit| {
         total += 1;
@@ -827,19 +848,41 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
         let auto = matches!(input.hops, Some(HopRequest::Mode(_)));
         // An unrelated open question is not a conflict. It stays in cautions
         // and is never used as an anchor. History and warnings still block retries.
-        let blocked = notes.conflict || notes.cautions.iter().any(|r|
-            r["kind"] != "open" || r["state"] != "current" || r["review_reason"].is_string());
+        let blocked = notes.conflict
+            || notes.cautions.iter().any(|r| {
+                r["kind"] != "open" || r["state"] != "current" || r["review_reason"].is_string()
+            });
         let mut expansion = if blocked {
-            state.store.project_hops(&scope, &notes.current, &input.query, hops, limit, open_question)
+            state.store.project_hops(
+                &scope,
+                &notes.current,
+                &input.query,
+                hops,
+                limit,
+                open_question,
+            )
         } else {
-            state.store.anchored_hops(&scope, &notes.current, &input.query, hops, limit, open_question, |trial| {
-                // Auto can replace the primary result only if one path explains
-                // all direct hits independently and remains on topic.
-                !auto || (trial.middle.iter().any(|m| m["memory_ids"].as_array().is_some_and(
-                    |ids| notes.current.iter().all(|s| ids.contains(&s["memory_id"]))))
-                    && project_focus::focus(trial, &notes.current, false, &input.query) == 0)
-            })
-        }.map_err(|_| FAILED)?;
+            state.store.anchored_hops(
+                &scope,
+                &notes.current,
+                &input.query,
+                hops,
+                limit,
+                open_question,
+                |trial| {
+                    // Auto can replace the primary result only if one path explains
+                    // all direct hits independently and remains on topic.
+                    !auto
+                        || (trial.middle.iter().any(|m| {
+                            m["memory_ids"].as_array().is_some_and(|ids| {
+                                notes.current.iter().all(|s| ids.contains(&s["memory_id"]))
+                            })
+                        }) && project_focus::focus(trial, &notes.current, false, &input.query)
+                            == 0)
+                },
+            )
+        }
+        .map_err(|_| FAILED)?;
         let boundary = project_focus::focus(&mut expansion, &notes.current, auto, &input.query);
         if boundary > 0 {
             response["coverage"]["topic_boundary"] = json!({"candidates":boundary,"pruned":auto});
@@ -939,8 +982,12 @@ fn inspect(state: &AppState, input: Reference) -> Reply {
         .iter()
         .position(|r| r.role == "user")
         .map_or(turns.len(), |n| pos + 1 + n);
-    let context_turn = turns[..start].iter().rev().find(|r| r.role == "user")
-        .unwrap_or(&turns[start]).turn_index;
+    let context_turn = turns[..start]
+        .iter()
+        .rev()
+        .find(|r| r.role == "user")
+        .unwrap_or(&turns[start])
+        .turn_index;
     let task = analyze(turns.drain(start..end).collect(), events, partial, None)
         .and_then(|page| page.tasks.into_iter().next())
         .ok_or(MISSING)?;

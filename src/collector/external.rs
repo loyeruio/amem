@@ -12,7 +12,15 @@ use std::path::{Path, PathBuf};
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const QCLAW: &str = "qclaw";
 pub(crate) const QWEN_WORK: &str = "qwen-work";
-const ADAPTERS: &[&str] = &["openclaw", "hermes", "zcode", "mimo-code", "minimax-code", QCLAW, QWEN_WORK];
+const ADAPTERS: &[&str] = &[
+    "openclaw",
+    "hermes",
+    "zcode",
+    "mimo-code",
+    "minimax-code",
+    QCLAW,
+    QWEN_WORK,
+];
 
 #[path = "qwen_work.rs"]
 mod qwen_work;
@@ -145,7 +153,9 @@ pub(super) fn candidate(adapter: &str, root: &Path, path: &Path) -> bool {
     match (adapter, parts.as_slice()) {
         ("openclaw" | QCLAW, [_, dir, _] | [dir, _]) if dir == &"agent" => database(adapter, path),
         ("openclaw" | QCLAW, [_, dir, _] | [dir, _]) if dir == &"sessions" => is_jsonl(path),
-        ("openclaw" | QCLAW, [_]) if root.file_name().is_some_and(|name| name == "sessions") => is_jsonl(path),
+        ("openclaw" | QCLAW, [_]) if root.file_name().is_some_and(|name| name == "sessions") => {
+            is_jsonl(path)
+        }
         (QWEN_WORK, [dir, _]) if dir == &"data" => database(adapter, path),
         (QWEN_WORK, [_]) => database(adapter, path),
         ("hermes", [_] | [_, _]) | ("mimo-code", [_]) | ("zcode", [_]) => database(adapter, path),
@@ -724,11 +734,24 @@ mod tests {
         assert_eq!(index(&store, &path, QWEN_WORK).unwrap(), 2);
         let turns = read(&path, QWEN_WORK, "qwen-work:new").unwrap();
         assert_eq!(turns[1].text, "Budget is ready");
-        assert_eq!(read(&path, QWEN_WORK, "qwen-work:old").unwrap()[0].text, "Legacy task");
-        producer.execute("INSERT INTO messages VALUES('new','user',NULL,'Revised budget',3)", []).unwrap();
+        assert_eq!(
+            read(&path, QWEN_WORK, "qwen-work:old").unwrap()[0].text,
+            "Legacy task"
+        );
+        producer
+            .execute(
+                "INSERT INTO messages VALUES('new','user',NULL,'Revised budget',3)",
+                [],
+            )
+            .unwrap();
         assert_eq!(index(&store, &path, QWEN_WORK).unwrap(), 1);
-        assert_eq!(read(&path, QWEN_WORK, "qwen-work:new").unwrap()[2].text, "Revised budget");
-        producer.execute("UPDATE chats SET deleted_at=1", []).unwrap();
+        assert_eq!(
+            read(&path, QWEN_WORK, "qwen-work:new").unwrap()[2].text,
+            "Revised budget"
+        );
+        producer
+            .execute("UPDATE chats SET deleted_at=1", [])
+            .unwrap();
         assert!(index(&store, &path, QWEN_WORK).unwrap() > 0);
         assert!(read(&path, QWEN_WORK, "qwen-work:new").unwrap().is_empty());
         drop(store);

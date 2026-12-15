@@ -1,12 +1,12 @@
 use super::server::AppState;
 use crate::collector::memory_gate::fact_text;
 use crate::config::now_ts;
-use crate::storage::project_identity::ProjectScope;
 use crate::protocol::types::{
     ContinuationChoice, ContinuationContext, DuplexRecallOutcome, DuplexRecallResponse, MemoryHit,
     RecallRequest, RecallTrace, SessionSummary,
 };
 use crate::quality::{is_noise, redact};
+use crate::storage::project_identity::ProjectScope;
 use anyhow::Result;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -17,22 +17,63 @@ const MAX_CHOICES: usize = 3;
 
 pub(super) fn seeks_later_evidence(text: &str) -> bool {
     let query = text.to_ascii_lowercase();
-    ["最新进展", "后续进展", "有没有后续", "有没有解决", "后来解决", "后来怎样",
-        "现在到哪一步", "现在进展到哪", "目前到哪一步", "做到哪一步", "做到哪里了", "what happened next", "latest update"]
-        .iter().any(|part| query.contains(part))
+    [
+        "最新进展",
+        "后续进展",
+        "有没有后续",
+        "有没有解决",
+        "后来解决",
+        "后来怎样",
+        "现在到哪一步",
+        "现在进展到哪",
+        "目前到哪一步",
+        "做到哪一步",
+        "做到哪里了",
+        "what happened next",
+        "latest update",
+    ]
+    .iter()
+    .any(|part| query.contains(part))
 }
 
 pub(super) fn bare_reference(text: &str) -> bool {
     let text = folded(text);
-    let first_clause = text.split(['，', ',', '。', '?', '？']).next().unwrap_or_default().trim();
-    let suffix = text[first_clause.len()..].trim_matches(|ch: char| ch.is_whitespace() || "，,。?？".contains(ch)).replace("哪儿", "哪");
-    if matches!(suffix.as_str(), "" | "先告诉我做到哪了" | "先说做到哪了" | "先说说做到哪了" | "做到哪了" | "咱们做到哪了" | "记得做到哪了吗") {
-        let clause = first_clause.trim_start_matches(["帮我", "咱们", "我们"].into_iter()
-            .find(|prefix| first_clause.starts_with(*prefix)).unwrap_or(""));
-        for subject in ["上回那件事", "上次那件事", "之前那件事", "上回的事", "上次的事"] {
+    let first_clause = text
+        .split(['，', ',', '。', '?', '？'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let suffix = text[first_clause.len()..]
+        .trim_matches(|ch: char| ch.is_whitespace() || "，,。?？".contains(ch))
+        .replace("哪儿", "哪");
+    if matches!(
+        suffix.as_str(),
+        "" | "先告诉我做到哪了"
+            | "先说做到哪了"
+            | "先说说做到哪了"
+            | "做到哪了"
+            | "咱们做到哪了"
+            | "记得做到哪了吗"
+    ) {
+        let clause = first_clause.trim_start_matches(
+            ["帮我", "咱们", "我们"]
+                .into_iter()
+                .find(|prefix| first_clause.starts_with(*prefix))
+                .unwrap_or(""),
+        );
+        for subject in [
+            "上回那件事",
+            "上次那件事",
+            "之前那件事",
+            "上回的事",
+            "上次的事",
+        ] {
             if ["接着来", "接着弄", "接着做", "继续", "继续做", "接着处理"]
-                .iter().any(|verb| clause.strip_prefix(subject) == Some(*verb)
-                    || clause.strip_prefix(*verb) == Some(subject))
+                .iter()
+                .any(|verb| {
+                    clause.strip_prefix(subject) == Some(*verb)
+                        || clause.strip_prefix(*verb) == Some(subject)
+                })
             {
                 return true;
             }
@@ -116,7 +157,10 @@ pub(super) fn recall(
     let started = Instant::now();
     let now = now_ts();
     let bare = bare_reference(&req.query);
-    let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
+    let workspace = req
+        .workspace_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty());
     let scope = state.store.projects.scope(workspace);
     let pending = req
         .session_id
@@ -327,10 +371,16 @@ fn choice(session: &SessionSummary) -> ContinuationChoice {
         .filter(|name| !name.is_empty())
         .or_else(|| mentioned_project(mission))
         .map(|name| excerpt(name, 32));
-    let path_line = mission.lines().next().unwrap_or_default().trim_matches(['"', '`']);
+    let path_line = mission
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(['"', '`']);
     let standalone_path = path_line.as_bytes().get(1) == Some(&b':')
         && path_line.contains(['/', '\\'])
-        && [".md", ".txt", ".json", ".yaml", ".pdf"].iter().any(|ext| path_line.ends_with(ext));
+        && [".md", ".txt", ".json", ".yaml", ".pdf"]
+            .iter()
+            .any(|ext| path_line.ends_with(ext));
     let topic = if standalone_path {
         path_line.rsplit(['\\', '/']).next().unwrap_or(path_line)
     } else if mission.starts_with('"') {
@@ -359,13 +409,24 @@ fn choice(session: &SessionSummary) -> ContinuationChoice {
             })
     } else {
         let action = task_mission(mission);
-        if action.is_empty() { recorded_progress(&session.rolling_digest) } else { action }
+        if action.is_empty() {
+            recorded_progress(&session.rolling_digest)
+        } else {
+            action
+        }
     };
-    let label = topic.split('`').enumerate().map(|(index, part)| {
-        if index % 2 == 1 && (part.contains('\\') || part.starts_with('/')) {
-            part.rsplit(['/', '\\']).next().unwrap_or(part)
-        } else { part }
-    }).collect::<String>().replace("**", "");
+    let label = topic
+        .split('`')
+        .enumerate()
+        .map(|(index, part)| {
+            if index % 2 == 1 && (part.contains('\\') || part.starts_with('/')) {
+                part.rsplit(['/', '\\']).next().unwrap_or(part)
+            } else {
+                part
+            }
+        })
+        .collect::<String>()
+        .replace("**", "");
     ContinuationChoice {
         session_id: session.session_id.clone(),
         agent: session.agent_product.clone(),
@@ -378,20 +439,38 @@ fn choice(session: &SessionSummary) -> ContinuationChoice {
 pub(super) fn task_mission(text: &str) -> &str {
     let text = text.trim();
     let normalized = text.to_ascii_lowercase();
-    if !["你在 windows", "你在 linux", "you are working on windows", "environment:",
-        "当前工作目录", "系统时间", "system time:", "working directory:"]
-        .iter().any(|prefix| normalized.starts_with(prefix))
+    if ![
+        "你在 windows",
+        "你在 linux",
+        "you are working on windows",
+        "environment:",
+        "当前工作目录",
+        "系统时间",
+        "system time:",
+        "working directory:",
+    ]
+    .iter()
+    .any(|prefix| normalized.starts_with(prefix))
     {
         return text;
     }
     for marker in ["任务：", "任务:", "你的任务是", "\nTask:", "\nRequest:"] {
         if let Some((_, task)) = text.split_once(marker) {
-            return task.split_once(" ## ").map_or(task, |(task, _)| task).trim();
+            return task
+                .split_once(" ## ")
+                .map_or(task, |(task, _)| task)
+                .trim();
         }
     }
-    text.lines().skip(1).map(str::trim).find(|line| {
-        ["请", "帮我", "需要", "本次", "please "].iter().any(|prefix| line.starts_with(prefix))
-    }).unwrap_or_default()
+    text.lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| {
+            ["请", "帮我", "需要", "本次", "please "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .unwrap_or_default()
 }
 
 fn mentioned_project(mission: &str) -> Option<&str> {
@@ -429,9 +508,16 @@ fn question(query: &str, choices: &[ContinuationChoice]) -> String {
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let suffix = if choices.iter().filter(|other| other.label == item.label && other.project == item.project).count() > 1 {
+            let suffix = if choices
+                .iter()
+                .filter(|other| other.label == item.label && other.project == item.project)
+                .count()
+                > 1
+            {
                 format!("（{} 会话）", item.agent)
-            } else { String::new() };
+            } else {
+                String::new()
+            };
             match &item.project {
                 Some(project) => format!("{}. {project} 的「{}」{suffix}", index + 1, item.label),
                 None => format!("{}. 「{}」{suffix}", index + 1, item.label),
@@ -467,7 +553,12 @@ mod tests {
         assert!(bare_reference("帮我接着处理之前那件事"));
         assert!(!bare_reference("上回那件事接着来修 Redis"));
         assert!(!bare_reference("上回那件事接着来，先查 TokenOps"));
-        let prior = choice(&session("test", Some("E:/Ledger"), "E:\\Ledger\\docs\\repair-plan.md\n方案更新了，继续评审。", 1));
+        let prior = choice(&session(
+            "test",
+            Some("E:/Ledger"),
+            "E:\\Ledger\\docs\\repair-plan.md\n方案更新了，继续评审。",
+            1,
+        ));
         assert_eq!(prior.label, "repair-plan.md");
     }
 
@@ -528,7 +619,15 @@ mod tests {
         ];
         assert_eq!(options[0].label, "新增 H5-失败面.md。");
         assert_eq!(options[1].label, "新增 H7-契约与渲染面.md。");
-        assert_eq!(selected_choice("H7-契约与渲染面.md", &options).unwrap().session_id, "second");
-        assert_eq!(question("接着弄上次那件事", &options).matches('？').count(), 1);
+        assert_eq!(
+            selected_choice("H7-契约与渲染面.md", &options)
+                .unwrap()
+                .session_id,
+            "second"
+        );
+        assert_eq!(
+            question("接着弄上次那件事", &options).matches('？').count(),
+            1
+        );
     }
 }

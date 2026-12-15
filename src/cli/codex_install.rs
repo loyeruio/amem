@@ -4,7 +4,15 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use toml_edit::{value, Array, DocumentMut, Item, Table, TableLike};
 
-const READ_TOOLS: [&str; 7] = ["memory_profile", "memory_get_prompts", "memory_recall", "memory_read_wiki", "session_peek", "session_read", "session_organization_status"];
+const READ_TOOLS: [&str; 7] = [
+    "memory_profile",
+    "memory_get_prompts",
+    "memory_recall",
+    "memory_read_wiki",
+    "session_peek",
+    "session_read",
+    "session_organization_status",
+];
 
 pub(crate) fn settings_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME")

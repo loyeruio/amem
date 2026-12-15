@@ -79,7 +79,9 @@ pub fn resolve_credentials(api_key: Option<&ApiKey>, api_key_env: &str) -> Crede
     }
     match std::env::var(api_key_env) {
         Ok(value) if !value.trim().is_empty() => Credential::Configured(ApiKey(value)),
-        _ => Credential::NotConfigured("api_key is empty and the credential environment variable is missing or empty"),
+        _ => Credential::NotConfigured(
+            "api_key is empty and the credential environment variable is missing or empty",
+        ),
     }
 }
 
@@ -246,38 +248,70 @@ impl Default for CollectorConfig {
         ];
         sources.extend(crate::collector::external::default_sources());
         sources.extend(crate::collector::project_logs::default_sources());
-        if let Some(path) = std::env::var_os("OPENCODE_DB").map(PathBuf::from).filter(|path| path.is_absolute()) {
-            sources.push(CollectorSource { adapter: "opencode".into(), path: path.to_string_lossy().into_owned() });
-        } else if let Some(root) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        if let Some(path) = std::env::var_os("OPENCODE_DB")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            sources.push(CollectorSource {
+                adapter: "opencode".into(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        } else if let Some(root) = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
             let path = root.join("opencode/opencode.db");
-            sources.push(CollectorSource { adapter: "opencode".into(), path: path.to_string_lossy().into_owned() });
+            sources.push(CollectorSource {
+                adapter: "opencode".into(),
+                path: path.to_string_lossy().into_owned(),
+            });
         }
         if let Some(dirs) = directories::BaseDirs::new() {
             let app = dirs.config_dir();
             sources.push(CollectorSource {
                 adapter: "kiro".into(),
-                path: app.join("Kiro/User/globalStorage/kiro.kiroagent").to_string_lossy().into_owned(),
+                path: app
+                    .join("Kiro/User/globalStorage/kiro.kiroagent")
+                    .to_string_lossy()
+                    .into_owned(),
             });
             sources.push(CollectorSource {
                 adapter: "qoder".to_string(),
-                path: app.join("Qoder/SharedClientCache/cli/projects").to_string_lossy().into_owned(),
+                path: app
+                    .join("Qoder/SharedClientCache/cli/projects")
+                    .to_string_lossy()
+                    .into_owned(),
             });
             let gs = app.join("Code").join("User").join("globalStorage");
             sources.push(CollectorSource {
                 adapter: "copilot".to_string(),
-                path: app.join("Code/User/workspaceStorage").to_string_lossy().into_owned(),
+                path: app
+                    .join("Code/User/workspaceStorage")
+                    .to_string_lossy()
+                    .into_owned(),
             });
             sources.push(CollectorSource {
                 adapter: "cline".to_string(),
-                path: gs.join("saoudrizwan.claude-dev").join("tasks").to_string_lossy().into_owned(),
+                path: gs
+                    .join("saoudrizwan.claude-dev")
+                    .join("tasks")
+                    .to_string_lossy()
+                    .into_owned(),
             });
             sources.push(CollectorSource {
                 adapter: "roo-code".to_string(),
-                path: gs.join("rooveterinaryinc.roo-cline").join("tasks").to_string_lossy().into_owned(),
+                path: gs
+                    .join("rooveterinaryinc.roo-cline")
+                    .join("tasks")
+                    .to_string_lossy()
+                    .into_owned(),
             });
             sources.push(CollectorSource {
                 adapter: "copilot".to_string(),
-                path: gs.join("emptyWindowChatSessions").to_string_lossy().into_owned(),
+                path: gs
+                    .join("emptyWindowChatSessions")
+                    .to_string_lossy()
+                    .into_owned(),
             });
             #[cfg(target_os = "macos")]
             for (adapter, path) in [
@@ -285,11 +319,20 @@ impl Default for CollectorConfig {
                 ("cursor", app.join("Cursor/User/workspaceStorage")),
                 ("dsh", dirs.home_dir().join(".local/share/dsh/history")),
             ] {
-                sources.push(CollectorSource { adapter: adapter.into(), path: path.to_string_lossy().into_owned() });
+                sources.push(CollectorSource {
+                    adapter: adapter.into(),
+                    path: path.to_string_lossy().into_owned(),
+                });
             }
         }
-        if let Some(kiro_home) = std::env::var_os("KIRO_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
-            sources.push(CollectorSource { adapter: "kiro".into(), path: kiro_home.join("sessions").to_string_lossy().into_owned() });
+        if let Some(kiro_home) = std::env::var_os("KIRO_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            sources.push(CollectorSource {
+                adapter: "kiro".into(),
+                path: kiro_home.join("sessions").to_string_lossy().into_owned(),
+            });
         }
         #[cfg(target_os = "linux")]
         sources.push(CollectorSource {
@@ -472,7 +515,9 @@ pub fn data_dir_pointer_path() -> PathBuf {
 }
 
 fn personal_home() -> PathBuf {
-    std::env::var("AMEM_PERSONAL_HOME").ok().filter(|v| !v.trim().is_empty())
+    std::env::var("AMEM_PERSONAL_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
         .map(|v| expand_tilde(v.trim()))
         .unwrap_or_else(|| home_dir().join(".amem-personal"))
 }
@@ -595,7 +640,9 @@ impl EmbeddingConfig {
         EmbeddingIndex {
             key: sha256_hex(&format!(
                 "{}\n{}\n{}",
-                self.base_url.trim_end_matches('/'), self.model, self.dimensions
+                self.base_url.trim_end_matches('/'),
+                self.model,
+                self.dimensions
             )),
             dimensions: self.dimensions,
         }
@@ -612,9 +659,7 @@ impl EmbeddingConfig {
         if self.timeout_ms == 0 {
             bail!("embedding.timeout_ms must be greater than 0");
         }
-        if !self.synonym_threshold.is_finite()
-            || !(-1.0..=1.0).contains(&self.synonym_threshold)
-        {
+        if !self.synonym_threshold.is_finite() || !(-1.0..=1.0).contains(&self.synonym_threshold) {
             bail!("embedding.synonym_threshold must be finite and in -1..=1");
         }
         Ok(())
@@ -738,10 +783,8 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "amem-config-test-{}-{nonce}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("amem-config-test-{}-{nonce}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -790,7 +833,10 @@ mod tests {
 
     fn expect_field_error(cfg: AppConfig, field: &str) {
         let error = cfg.validate().unwrap_err().to_string();
-        assert!(error.contains(field), "error {error:?} did not contain {field:?}");
+        assert!(
+            error.contains(field),
+            "error {error:?} did not contain {field:?}"
+        );
     }
 
     #[test]

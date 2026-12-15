@@ -1,8 +1,8 @@
-pub mod commands;
-pub(crate) mod first_run;
 pub(crate) mod archive;
-pub(crate) mod eval;
-pub mod hook;
 mod codex_install;
+pub mod commands;
+pub(crate) mod eval;
+pub(crate) mod first_run;
+pub mod hook;
 pub(crate) mod mcp_install;
 pub(crate) mod workspace;

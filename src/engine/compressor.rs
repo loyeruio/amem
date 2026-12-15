@@ -31,7 +31,11 @@ pub fn format_compact_line(
     wiki_slug: Option<&str>,
 ) -> String {
     let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut parts = vec![format!("{} F:{}", compact_code, truncate_chars(&clean(fact), 180))];
+    let mut parts = vec![format!(
+        "{} F:{}",
+        compact_code,
+        truncate_chars(&clean(fact), 180)
+    )];
     if let Some(c) = context.map(clean).filter(|v| !v.is_empty()) {
         parts.push(format!("C:{}", truncate_chars(&c, 90)));
     }
@@ -64,11 +68,13 @@ pub fn is_valuable_signal(text: &str) -> bool {
 /// Lightweight local keyword extractor fallback when caller omits explicit keywords.
 pub fn extract_fallback_keywords(text: &str, max_kw: usize) -> Vec<String> {
     let stop = [
-        "the", "and", "for", "with", "that", "this", "from", "have", "will", "not", "are",
-        "需要", "使用", "可以", "一个", "我们", "问题", "今天", "这个", "那个", "进行",
+        "the", "and", "for", "with", "that", "this", "from", "have", "will", "not", "are", "需要",
+        "使用", "可以", "一个", "我们", "问题", "今天", "这个", "那个", "进行",
     ];
     let mut seen = Vec::new();
-    for tok in text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && !('\u{4e00}'..='\u{9fff}').contains(&c)) {
+    for tok in text.split(|c: char| {
+        !c.is_alphanumeric() && c != '-' && c != '_' && !('\u{4e00}'..='\u{9fff}').contains(&c)
+    }) {
         let t = tok.trim();
         let len = t.chars().count();
         if len < 2 || len > 24 {
@@ -100,7 +106,9 @@ mod tests {
 
     #[test]
     fn filter_detects_fix_signals() {
-        assert!(is_valuable_signal("排查发现 Colima 拉取超时，配置 dns 后解决"));
+        assert!(is_valuable_signal(
+            "排查发现 Colima 拉取超时，配置 dns 后解决"
+        ));
         assert!(!is_valuable_signal("ok thanks"));
     }
 }

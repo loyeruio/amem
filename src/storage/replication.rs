@@ -80,7 +80,9 @@ pub struct PushResult {
 impl Payload {
     pub(crate) fn strip_raw_session_text(&mut self) {
         match self {
-            Self::Session { mission, digest, .. } => {
+            Self::Session {
+                mission, digest, ..
+            } => {
                 mission.clear();
                 digest.clear();
             }
@@ -108,28 +110,46 @@ impl Replication {
 
     /// AUTOINCREMENT survives acknowledgement of the entire queue.
     pub(crate) fn frontier(path: &Path) -> Result<i64> {
-        if !path.is_file() { return Ok(0); }
+        if !path.is_file() {
+            return Ok(0);
+        }
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sync_outbox')",
-            [], |r| r.get::<_, bool>(0))? { return Ok(0); }
-        Ok(db.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='sync_outbox'),0)",
-            [], |r| r.get(0))?)
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sync_outbox')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(0);
+        }
+        Ok(db.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='sync_outbox'),0)",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub(crate) fn pending_count(&self, machine: &str) -> Result<usize> {
         let (pushed, _) = self.cursors(machine)?;
         Ok(self.connect()?.query_row(
             "SELECT COUNT(*) FROM (SELECT seq FROM sync_outbox WHERE seq>?1 LIMIT 1001)",
-            [pushed], |r| r.get(0))?)
+            [pushed],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn capture(&self, machine: &str, base: Option<i64>) -> Result<()> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if base.is_none() {
-            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sync_state WHERE machine_id!=?1)
-                AND NOT EXISTS(SELECT 1 FROM sync_state WHERE machine_id=?1)", [machine], |r| r.get::<_,bool>(0))?,
-                "memory database is bound to another machine");
+            ensure!(
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_state WHERE machine_id!=?1)
+                AND NOT EXISTS(SELECT 1 FROM sync_state WHERE machine_id=?1)",
+                    [machine],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "memory database is bound to another machine"
+            );
         }
         tx.execute(
             "INSERT OR IGNORE INTO sync_state(machine_id,pushed) VALUES (?1,?2)",
@@ -251,12 +271,7 @@ pub(crate) fn remote_id(machine: &str, original: &str) -> String {
     format!("{machine}:{}", sha256_hex(original))
 }
 
-fn apply(
-    tx: &Transaction<'_>,
-    machine: &str,
-    os: &str,
-    payload: &Payload,
-) -> Result<()> {
+fn apply(tx: &Transaction<'_>, machine: &str, os: &str, payload: &Payload) -> Result<()> {
     match payload {
         Payload::Session {
             id,
@@ -304,7 +319,11 @@ fn apply(
             let workspace = repo_fingerprint
                 .as_ref()
                 .map(|fingerprint| format!("repo:{}", fingerprint.to_lowercase()));
-            let mode = if crate::engine::preferences::is_personal_preference(scope, code, line) { "explicit" } else { "passive" };
+            let mode = if crate::engine::preferences::is_personal_preference(scope, code, line) {
+                "explicit"
+            } else {
+                "passive"
+            };
             let added = tx.execute("INSERT INTO memories(id,compact_code,compact_line,content_sha256,scope,source_agent,
                 source_session_id,ingest_mode,created_at,updated_at,last_accessed_at,valid_from,valid_to,workspace_hash)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,?12,?8,?8,?8,COALESCE(?9,?8),?10,?11) ON CONFLICT(id) DO NOTHING",
@@ -330,11 +349,10 @@ fn apply(
                             ON CONFLICT(norm_term) DO UPDATE SET degree=degree+1",
                     params![sha256_hex(&norm), term, norm, created_at],
                 )?;
-                let cue: String = tx.query_row(
-                    "SELECT id FROM cues WHERE norm_term=?1",
-                    [&norm],
-                    |row| row.get(0),
-                )?;
+                let cue: String =
+                    tx.query_row("SELECT id FROM cues WHERE norm_term=?1", [&norm], |row| {
+                        row.get(0)
+                    })?;
                 tx.execute("INSERT INTO synapses(src_type,src_id,dst_type,dst_id,edge_type,weight,updated_at)
                             VALUES ('cue',?1,'memory',?2,'contains',?3,?5), ('memory',?2,'cue',?1,'contains',?4,?5)",
                     params![cue,id,CUE_TO_MEMORY_WEIGHT,MEMORY_TO_CUE_WEIGHT,created_at])?;
@@ -355,7 +373,16 @@ fn apply(
                 "UPDATE memories SET compact_line=?2, content_sha256=?3, scope=?4, status=?5,
                         valid_to=?6, base_activation=?7, updated_at=MAX(updated_at,?8)
                  WHERE id=?1",
-                params![rid, line, hash, scope, status, valid_to, base_activation, updated_at],
+                params![
+                    rid,
+                    line,
+                    hash,
+                    scope,
+                    status,
+                    valid_to,
+                    base_activation,
+                    updated_at
+                ],
             )?;
             if changed > 0 {
                 tx.execute(
@@ -364,7 +391,10 @@ fn apply(
                 )?;
                 if status != "archived" {
                     let workspace: Option<String> = tx.query_row(
-                        "SELECT workspace_hash FROM memories WHERE id=?1", [&rid], |r| r.get(0))?;
+                        "SELECT workspace_hash FROM memories WHERE id=?1",
+                        [&rid],
+                        |r| r.get(0),
+                    )?;
                     tx.execute(
                         "INSERT INTO memories_fts(target_type,target_id,compact_text) VALUES ('memory',?1,?2)",
                         params![rid, crate::engine::lexical::index_body(line, workspace.as_deref())],

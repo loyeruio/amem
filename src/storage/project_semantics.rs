@@ -121,9 +121,13 @@ const SUBJECTS: &[&[&str]] = &[
 fn group(s: &str, groups: &[&[&str]]) -> Option<usize> {
     // In an attributive compound only the head names the object. Do not
     // discard independent mentions, e.g. a separate account and a password.
-    let normalized = s.replace("账户口令", "口令").replace("账号密码", "密码")
-            .replace("账户密码", "密码").replace("门卡权限", "门卡")
-            .replace("门禁权限", "门禁").replace("门禁资格", "门禁");
+    let normalized = s
+        .replace("账户口令", "口令")
+        .replace("账号密码", "密码")
+        .replace("账户密码", "密码")
+        .replace("门卡权限", "门卡")
+        .replace("门禁权限", "门禁")
+        .replace("门禁资格", "门禁");
     let s = normalized.as_str();
     let mut hits = groups
         .iter()
@@ -235,7 +239,10 @@ mod tests {
 #[test]
 fn distinguish_compounds_from_multiple_objects() {
     assert!(same_action("重置登录密码", "重新设置账户口令"));
-    assert!(same_action("收回短期员工门禁资格", "撤销临时员工的门卡权限"));
+    assert!(same_action(
+        "收回短期员工门禁资格",
+        "撤销临时员工的门卡权限"
+    ));
     assert!(!same_action("重置登录密码", "重置账户和口令"));
     assert!(!same_action("撤销门卡权限", "开通门禁资格"));
 }

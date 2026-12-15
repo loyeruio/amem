@@ -1,15 +1,21 @@
 use super::adapters::{transcript_text, ParsedLogDelta, TranscriptTurn};
 use crate::protocol::types::ParseActivity;
 use serde_json::Value;
-use std::{fs, io::{self, BufRead, BufReader}, path::Path};
+use std::{
+    fs,
+    io::{self, BufRead, BufReader},
+    path::Path,
+};
 
 // Old generic parsers stored raw offsets. Re-index their metadata once without replaying paid extraction.
 const NATIVE_CURSOR: u64 = 1 << 52;
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) fn session_key(path: &Path) -> Option<&str> {
-    if !matches!(path.parent()?.file_name()?.to_str()?, "chatSessions" | "emptyWindowChatSessions")
-        || !matches!(path.extension()?.to_str()?, "json" | "jsonl")
+    if !matches!(
+        path.parent()?.file_name()?.to_str()?,
+        "chatSessions" | "emptyWindowChatSessions"
+    ) || !matches!(path.extension()?.to_str()?, "json" | "jsonl")
     {
         return None;
     }
@@ -19,12 +25,18 @@ pub(super) fn session_key(path: &Path) -> Option<&str> {
 
 fn epoch(value: &Value) -> Option<i64> {
     value.as_i64().filter(|&value| value > 0).map(|value| {
-        if value >= 100_000_000_000 { value / 1_000 } else { value }
+        if value >= 100_000_000_000 {
+            value / 1_000
+        } else {
+            value
+        }
     })
 }
 
 pub(super) fn workspace(path: &Path) -> Option<String> {
-    if path.parent()?.file_name()? != "chatSessions" { return None; }
+    if path.parent()?.file_name()? != "chatSessions" {
+        return None;
+    }
     super::workspace::editor_folder(&path.parent()?.parent()?.join("workspace.json"))
 }
 
@@ -33,15 +45,24 @@ pub(crate) fn title(path: &Path) -> Option<String> {
     let db = rusqlite::Connection::open_with_flags(
         path.parent()?.parent()?.join("state.vscdb"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ).ok()?;
+    )
+    .ok()?;
     db.busy_timeout(std::time::Duration::ZERO).ok()?;
-    let entry: Vec<u8> = db.query_row(
-        "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key='chat.ChatSessionStore.index'",
-        [],
-        |row| row.get(0),
-    ).ok()?;
+    let entry: Vec<u8> = db
+        .query_row(
+            "SELECT CAST(value AS BLOB) FROM ItemTable WHERE key='chat.ChatSessionStore.index'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
     let index: Value = serde_json::from_slice(&entry).ok()?;
-    index.get("entries").unwrap_or(&index).get(id)?.get("title")?.as_str().map(str::to_owned)
+    index
+        .get("entries")
+        .unwrap_or(&index)
+        .get(id)?
+        .get("title")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn keep_fields(value: &mut Value, fields: &[&str]) {
@@ -99,7 +120,12 @@ fn apply_record(state: &mut Value, mut record: Value) {
         *state = value;
         return;
     }
-    let Some(key) = record["k"].as_array().filter(|key| !key.is_empty() && key[0] == "requests") else { return };
+    let Some(key) = record["k"]
+        .as_array()
+        .filter(|key| !key.is_empty() && key[0] == "requests")
+    else {
+        return;
+    };
     match key.as_slice() {
         [_] => compact_requests(&mut value),
         [_, _] => compact_request(&mut value),
@@ -120,7 +146,9 @@ fn apply_record(state: &mut Value, mut record: Value) {
             }
             target = &mut target[field];
         } else if let Some(index) = part.as_u64().and_then(|n| usize::try_from(n).ok()) {
-            let Some(item) = target.get_mut(index) else { return };
+            let Some(item) = target.get_mut(index) else {
+                return;
+            };
             target = item;
         } else {
             return;
@@ -133,7 +161,9 @@ fn apply_record(state: &mut Value, mut record: Value) {
             if target.is_null() {
                 *target = Value::Array(Vec::new());
             }
-            let Some(values) = target.as_array_mut() else { return };
+            let Some(values) = target.as_array_mut() else {
+                return;
+            };
             if let Some(start) = record["i"].as_u64() {
                 values.truncate(start.min(values.len() as u64) as usize);
             }
@@ -146,7 +176,10 @@ fn apply_record(state: &mut Value, mut record: Value) {
 fn replay(path: &Path, previous: u64) -> io::Result<(Value, Value, u64)> {
     if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
         if path.metadata()?.len() > MAX_SNAPSHOT_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Copilot snapshot exceeds the transcript limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Copilot snapshot exceeds the transcript limit",
+            ));
         }
         let bytes = fs::read(path)?;
         let mut state: Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -163,7 +196,9 @@ fn replay(path: &Path, previous: u64) -> io::Result<(Value, Value, u64)> {
             before = state.clone();
         }
         offset += line.len() as u64;
-        if let Ok(record) = serde_json::from_slice(line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line)) {
+        if let Ok(record) =
+            serde_json::from_slice(line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&line))
+        {
             apply_record(&mut state, record);
         }
         line.clear();
@@ -174,21 +209,35 @@ fn replay(path: &Path, previous: u64) -> io::Result<(Value, Value, u64)> {
 fn conversation(state: &Value) -> Vec<TranscriptTurn> {
     let mut turns = Vec::new();
     for request in state["requests"].as_array().into_iter().flatten() {
-        let user = request["message"]["text"].as_str().or_else(|| request["message"].as_str());
-        let assistant = request["response"].as_array().into_iter().flatten().filter_map(|part| {
-            match part["kind"].as_str() {
+        let user = request["message"]["text"]
+            .as_str()
+            .or_else(|| request["message"].as_str());
+        let assistant = request["response"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| match part["kind"].as_str() {
                 None => part["value"].as_str(),
                 Some("markdownContent") => part["content"]["value"].as_str(),
                 _ => None,
-            }
-        }).collect::<String>();
+            })
+            .collect::<String>();
         let time = epoch(&request["timestamp"]);
         for (role, content, timestamp) in [
             ("user", user, time),
-            ("assistant", Some(assistant.as_str()), epoch(&request["modelState"]["completedAt"]).or(time)),
+            (
+                "assistant",
+                Some(assistant.as_str()),
+                epoch(&request["modelState"]["completedAt"]).or(time),
+            ),
         ] {
             if let Some(text) = content.and_then(transcript_text) {
-                turns.push(TranscriptTurn { turn_index: turns.len() + 1, role: role.into(), text, timestamp });
+                turns.push(TranscriptTurn {
+                    turn_index: turns.len() + 1,
+                    role: role.into(),
+                    text,
+                    timestamp,
+                });
             }
         }
     }
@@ -196,43 +245,82 @@ fn conversation(state: &Value) -> Vec<TranscriptTurn> {
 }
 
 pub(super) fn parse(path: &Path, cursor: u64) -> io::Result<ParsedLogDelta> {
-    let id = session_key(path).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a Copilot chat session"))?;
+    let id = session_key(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a Copilot chat session"))?;
     let len = path.metadata()?.len();
     if cursor == NATIVE_CURSOR + len {
         return Ok(ParsedLogDelta {
-            session_id: format!("copilot:{id}"), agent_product: "copilot".into(),
-            workspace_path: None, mission: None, progress: None, status: None, chunks: Vec::new(),
-            new_offset: cursor, reset: false, health: ParseActivity::default(), times: None, turns: Vec::new(),
+            session_id: format!("copilot:{id}"),
+            agent_product: "copilot".into(),
+            workspace_path: None,
+            mission: None,
+            progress: None,
+            status: None,
+            chunks: Vec::new(),
+            new_offset: cursor,
+            reset: false,
+            health: ParseActivity::default(),
+            times: None,
+            turns: Vec::new(),
         });
     }
-    let previous = cursor.checked_sub(NATIVE_CURSOR).filter(|&prior| prior <= len);
+    let previous = cursor
+        .checked_sub(NATIVE_CURSOR)
+        .filter(|&prior| prior <= len);
     let (before, state, offset) = replay(path, previous.unwrap_or(0))?;
     let turns = conversation(&state);
     let prior_turns = conversation(&before);
     let chunks = if cursor == 0 {
         turns.iter().map(|turn| turn.text.clone()).collect()
     } else if previous.is_some_and(|prior| prior < offset) && !before.is_null() {
-        turns.iter().enumerate().filter_map(|(i, turn)| {
-            match prior_turns.get(i) {
-                Some(old) if old.role == turn.role => {
-                    turn.text.strip_prefix(&old.text).filter(|suffix| !suffix.trim().is_empty()).map(str::to_owned)
-                }
+        turns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, turn)| match prior_turns.get(i) {
+                Some(old) if old.role == turn.role => turn
+                    .text
+                    .strip_prefix(&old.text)
+                    .filter(|suffix| !suffix.trim().is_empty())
+                    .map(str::to_owned),
                 None => Some(turn.text.clone()),
                 _ => None,
-            }
-        }).collect()
+            })
+            .collect()
     } else {
         Vec::new()
     };
-    let mission = turns.iter().find(|turn| turn.role == "user").or_else(|| turns.first()).map(|turn| turn.text.clone());
-    let progress = turns.iter().rev().find(|turn| turn.role == "assistant").map(|turn| turn.text.clone());
-    let start = epoch(&state["creationDate"]).or_else(|| turns.iter().find_map(|turn| turn.timestamp));
-    let latest = turns.iter().filter_map(|turn| turn.timestamp).max().or(start);
+    let mission = turns
+        .iter()
+        .find(|turn| turn.role == "user")
+        .or_else(|| turns.first())
+        .map(|turn| turn.text.clone());
+    let progress = turns
+        .iter()
+        .rev()
+        .find(|turn| turn.role == "assistant")
+        .map(|turn| turn.text.clone());
+    let start =
+        epoch(&state["creationDate"]).or_else(|| turns.iter().find_map(|turn| turn.timestamp));
+    let latest = turns
+        .iter()
+        .filter_map(|turn| turn.timestamp)
+        .max()
+        .or(start);
     Ok(ParsedLogDelta {
-        session_id: format!("copilot:{id}"), agent_product: "copilot".into(),
-        workspace_path: workspace(path), mission, progress, status: None, chunks,
-        new_offset: NATIVE_CURSOR + offset, reset: cursor != 0 && previous.is_none(),
-        health: ParseActivity { valid: turns.len() as _, ..ParseActivity::default() },
-        times: start.zip(latest), turns,
+        session_id: format!("copilot:{id}"),
+        agent_product: "copilot".into(),
+        workspace_path: workspace(path),
+        mission,
+        progress,
+        status: None,
+        chunks,
+        new_offset: NATIVE_CURSOR + offset,
+        reset: cursor != 0 && previous.is_none(),
+        health: ParseActivity {
+            valid: turns.len() as _,
+            ..ParseActivity::default()
+        },
+        times: start.zip(latest),
+        turns,
     })
 }

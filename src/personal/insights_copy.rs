@@ -1,5 +1,5 @@
-use super::{pi::ReadQuote, EvidenceRef, PersonalInsightsStore};
 use super::redact_insight as redact;
+use super::{pi::ReadQuote, EvidenceRef, PersonalInsightsStore};
 use crate::storage::sqlite::profile_corpus::{clean_display_snippet, ProfileCorpus};
 use anyhow::{bail, ensure, Result};
 use regex::Regex;
@@ -14,28 +14,117 @@ pub(super) fn moment_score(text: &str) -> u8 {
     let lower = text.to_ascii_lowercase();
     let any = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     let reaction = any(&[
-        "受够", "不敢相信", "没想到", "居然", "一下子", "我怕", "担心", "难受", "太吵",
-        "终于", "最怕", "忘不了", "记不住", "想不起来", "惊喜", "震撼", "松了口气",
-        "开心", "心疼", "失望", "舍不得", "我愣", "这才是", "我最在意", "太好了",
-        "surprised", "i'm worried", "i felt", "relieved", "finally", "i love", "i hate",
+        "受够",
+        "不敢相信",
+        "没想到",
+        "居然",
+        "一下子",
+        "我怕",
+        "担心",
+        "难受",
+        "太吵",
+        "终于",
+        "最怕",
+        "忘不了",
+        "记不住",
+        "想不起来",
+        "惊喜",
+        "震撼",
+        "松了口气",
+        "开心",
+        "心疼",
+        "失望",
+        "舍不得",
+        "我愣",
+        "这才是",
+        "我最在意",
+        "太好了",
+        "surprised",
+        "i'm worried",
+        "i felt",
+        "relieved",
+        "finally",
+        "i love",
+        "i hate",
     ]);
     let choice = any(&[
-        "宁可", "宁愿", "哪怕", "就算", "也得", "也不能", "也要", "改主意", "我错了",
-        "我收回", "想了想", "后来", "原来以为", "才发现", "我是说", "再想想",
-        "rather than", "i'd rather", "changed my mind", "turns out", "even if", "i was wrong",
+        "宁可",
+        "宁愿",
+        "哪怕",
+        "就算",
+        "也得",
+        "也不能",
+        "也要",
+        "改主意",
+        "我错了",
+        "我收回",
+        "想了想",
+        "后来",
+        "原来以为",
+        "才发现",
+        "我是说",
+        "再想想",
+        "rather than",
+        "i'd rather",
+        "changed my mind",
+        "turns out",
+        "even if",
+        "i was wrong",
     ]);
     let scene = any(&[
-        "那天", "上次", "那次", "第一次", "刚才", "昨天", "半天", "一遍", "点开", "打开",
-        "关掉", "看到", "听到", "读完", "看完", "试了", "客户", "同事", "别人", "用了",
-        "last time", "yesterday", "when i", "first time", "opened", "clicked", "my team",
+        "那天",
+        "上次",
+        "那次",
+        "第一次",
+        "刚才",
+        "昨天",
+        "半天",
+        "一遍",
+        "点开",
+        "打开",
+        "关掉",
+        "看到",
+        "听到",
+        "读完",
+        "看完",
+        "试了",
+        "客户",
+        "同事",
+        "别人",
+        "用了",
+        "last time",
+        "yesterday",
+        "when i",
+        "first time",
+        "opened",
+        "clicked",
+        "my team",
     ]);
     let reason = any(&[
-        "因为", "所以", "否则", "不然", "为了", "只有", "才会", "反而", "误会", "意味着",
-        "because", "otherwise", "so that", "i realized", "instead of",
+        "因为",
+        "所以",
+        "否则",
+        "不然",
+        "为了",
+        "只有",
+        "才会",
+        "反而",
+        "误会",
+        "意味着",
+        "because",
+        "otherwise",
+        "so that",
+        "i realized",
+        "instead of",
     ]);
-    let preference = any(&["易懂", "易用", "全局", "坦诚", "在乎", "在意", "我想", "prefer"]);
-    4 * u8::from(reaction) + 4 * u8::from(choice) + 2 * u8::from(scene)
-        + 2 * u8::from(reason) + u8::from(preference)
+    let preference = any(&[
+        "易懂", "易用", "全局", "坦诚", "在乎", "在意", "我想", "prefer",
+    ]);
+    4 * u8::from(reaction)
+        + 4 * u8::from(choice)
+        + 2 * u8::from(scene)
+        + 2 * u8::from(reason)
+        + u8::from(preference)
         + 4 * u8::from((reaction || choice) && (scene || reason))
 }
 
@@ -72,8 +161,9 @@ pub(super) fn ranked_turns<'a>(quotes: impl Iterator<Item = &'a ReadQuote>) -> V
     ranked.retain(|q| turns.insert((&q.session_id, q.turn_index)) && texts.insert(q.text.trim()));
     // Give other conversations a chance before using a second turn from one session.
     let mut sessions = HashSet::new();
-    let (mut first, rest): (Vec<_>, Vec<_>) =
-        ranked.into_iter().partition(|q| sessions.insert(&q.session_id));
+    let (mut first, rest): (Vec<_>, Vec<_>) = ranked
+        .into_iter()
+        .partition(|q| sessions.insert(&q.session_id));
     first.extend(rest);
     first
 }
@@ -133,7 +223,9 @@ pub(super) fn uses_assistant_voice(text: &str, zh: bool) -> bool {
         return text.contains('我') && text.contains('你');
     }
     let lower = text.to_ascii_lowercase();
-    let words = lower.split(|c: char| !c.is_alphanumeric()).collect::<HashSet<_>>();
+    let words = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .collect::<HashSet<_>>();
     ["i", "me", "my"].iter().any(|word| words.contains(word))
         && ["you", "your"].iter().any(|word| words.contains(word))
 }
@@ -142,7 +234,8 @@ fn reads_like_report(text: &str) -> bool {
     static REPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)[%％]|百分之|如期交付|\bmet (?:the|all) requirements?\b"
-        )).expect("valid work-report filter")
+        ))
+        .expect("valid work-report filter")
     });
     REPORT.is_match(text)
 }
@@ -276,15 +369,34 @@ impl SharePrivacy {
     }
 
     pub(super) fn validate_portrait(&self, object: &Map<String, Value>, zh: bool) -> Result<()> {
-        let title = object.get("persona_title").and_then(Value::as_str).unwrap_or_default();
-        self.validate_public_text("persona_title", title, if zh { 4 } else { 5 }, if zh { 12 } else { 48 })?;
+        let title = object
+            .get("persona_title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        self.validate_public_text(
+            "persona_title",
+            title,
+            if zh { 4 } else { 5 },
+            if zh { 12 } else { 48 },
+        )?;
 
-        let one_liner = object.get("one_liner").and_then(Value::as_str).unwrap_or_default();
+        let one_liner = object
+            .get("one_liner")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         self.validate_public_text("one_liner", one_liner, 6, if zh { 72 } else { 145 })?;
         self.ensure_second_person("one_liner", one_liner, zh)?;
 
-        let share_summary = object.get("share_summary").and_then(Value::as_str).unwrap_or_default();
-        self.validate_public_text("share_summary", share_summary, 8, if zh { 140 } else { 300 })?;
+        let share_summary = object
+            .get("share_summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        self.validate_public_text(
+            "share_summary",
+            share_summary,
+            8,
+            if zh { 140 } else { 300 },
+        )?;
         self.ensure_second_person("share_summary", share_summary, zh)?;
 
         if let Some(tags) = object.get("identity_tags").and_then(Value::as_array) {
@@ -301,13 +413,26 @@ impl SharePrivacy {
         }
 
         if let Some(items) = object.get("signature_quotes").and_then(Value::as_array) {
-            ensure!(items.len() <= 6, "signature_quotes can have at most 6 items.");
+            ensure!(
+                items.len() <= 6,
+                "signature_quotes can have at most 6 items."
+            );
             for (index, item) in items.iter().enumerate() {
-                let raw_quote = item.get("quote").and_then(Value::as_str).unwrap_or_default();
+                let raw_quote = item
+                    .get("quote")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let trimmed = raw_quote.trim().trim_matches(['“', '”', '"', '‘', '’']);
                 self.validate_public_text(&format!("signature_quotes[{index}]"), trimmed, 4, 80)?;
-                let sid = item.get("session_id").and_then(Value::as_str).unwrap_or_default().trim();
-                ensure!(!sid.is_empty(), "signature_quotes[{index}].session_id must be a real session_id.");
+                let sid = item
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                ensure!(
+                    !sid.is_empty(),
+                    "signature_quotes[{index}].session_id must be a real session_id."
+                );
                 ensure!(
                     item.get("turn_index").and_then(Value::as_u64).is_some(),
                     "signature_quotes[{index}].turn_index must be an integer."
@@ -342,11 +467,14 @@ impl SharePrivacy {
                 && card["evidence_turn_index"].as_u64().is_some_and(|turn| turn > 0),
                 "Copy evidence_session_id and evidence_turn_index from this Agent's verified original user turn.");
             if let Some(value) = card.get("mbti_archetype").filter(|value| !value.is_null()) {
-                let archetype = super::parse_mbti_archetype(Some(value.clone()))
-                    .ok_or_else(|| anyhow::anyhow!("Use a standard MBTI code with a title and behavioral reason, or null."))?;
+                let archetype =
+                    super::parse_mbti_archetype(Some(value.clone())).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Use a standard MBTI code with a title and behavioral reason, or null."
+                        )
+                    })?;
                 self.validate_public_text("mbti_archetype.title", &archetype.title, 2, 44)?;
             }
-
         }
         Ok(())
     }
@@ -386,7 +514,9 @@ impl SharePrivacy {
                         .map(|part| {
                             part.trim()
                                 .trim_matches(['“', '”', '"', '‘', '’'])
-                                .trim_end_matches(['。', '！', '？', '；', '，', '!', '?', ';', ','])
+                                .trim_end_matches([
+                                    '。', '！', '？', '；', '，', '!', '?', ';', ',',
+                                ])
                                 .trim()
                         })
                         .collect()
@@ -451,12 +581,7 @@ impl SharePrivacy {
             if zh { 12 } else { 48 },
             zh,
         );
-        store.one_liner = self.field(
-            &copy.one_liner,
-            6,
-            if zh { 72 } else { 145 },
-            zh,
-        );
+        store.one_liner = self.field(&copy.one_liner, 6, if zh { 72 } else { 145 }, zh);
         store.share_summary = self.field(&copy.share_summary, 8, if zh { 140 } else { 300 }, zh);
 
         let mut raw_signatures: Vec<(&str, &str, usize)> = Vec::new();
@@ -501,7 +626,11 @@ impl SharePrivacy {
                 .flat_map(|item| &item.evidence_sessions)
                 .find(|source| source.session_id == sid)
                 .map(|source| source.label.as_str())
-                .or_else(|| owned_sessions.values().find_map(|map| map.get(sid).map(String::as_str)))
+                .or_else(|| {
+                    owned_sessions
+                        .values()
+                        .find_map(|map| map.get(sid).map(String::as_str))
+                })
                 .unwrap_or_default();
             let entry = EvidenceRef {
                 session_id: sid.to_owned(),
@@ -545,7 +674,9 @@ impl SharePrivacy {
             }
             let max_comment = if zh { 110 } else { 240 };
             if card.card_comment.trim().chars().count() > max_comment
-                || self.ensure_second_person("card_comment", &card.card_comment, zh).is_err()
+                || self
+                    .ensure_second_person("card_comment", &card.card_comment, zh)
+                    .is_err()
                 || reads_like_report(&card.card_comment)
             {
                 continue;
@@ -561,8 +692,11 @@ impl SharePrivacy {
                 continue;
             }
             let evidence_id = card.evidence_session_id.trim();
-            let Some(evidence) = quotes.iter().find(|turn| turn.is_user && turn.session_id == evidence_id
-                && Some(turn.turn_index) == card.evidence_turn_index) else {
+            let Some(evidence) = quotes.iter().find(|turn| {
+                turn.is_user
+                    && turn.session_id == evidence_id
+                    && Some(turn.turn_index) == card.evidence_turn_index
+            }) else {
                 continue;
             };
             let Some(item) = store.agent_impressions.iter_mut().find(|impression| {
@@ -593,9 +727,17 @@ impl SharePrivacy {
             previous_phrases.push(phrases);
             seen_agents.insert(agent.to_owned());
             // The first link should explain this comment, even when reusing older research.
-            let label = item.evidence_sessions.iter().find(|source| source.session_id == evidence_id)
+            let label = item
+                .evidence_sessions
+                .iter()
+                .find(|source| source.session_id == evidence_id)
                 .map(|source| source.label.as_str())
-                .or_else(|| owned_sessions.get(agent).and_then(|sessions| sessions.get(evidence_id)).map(String::as_str))
+                .or_else(|| {
+                    owned_sessions
+                        .get(agent)
+                        .and_then(|sessions| sessions.get(evidence_id))
+                        .map(String::as_str)
+                })
                 .unwrap_or_default();
             let anchor = EvidenceRef {
                 session_id: evidence_id.to_owned(),
@@ -615,7 +757,10 @@ impl SharePrivacy {
             item.role_badge = role;
             item.card_comment = comment;
             let summary = redact(card.private_summary.trim());
-            if self.ensure_second_person("private_summary", &summary, zh).is_ok() {
+            if self
+                .ensure_second_person("private_summary", &summary, zh)
+                .is_ok()
+            {
                 item.summary = summary.chars().take(360).collect();
             }
             item.card_angle = angle.to_owned();
@@ -704,20 +849,35 @@ mod tests {
             &mut profile,
             raw.editorial,
             &HashSet::from(["a", "b"]),
-            &[ReadQuote { session_id: "s".into(), turn_index: 2, text: "Grounding".into(), is_user: true }],
+            &[ReadQuote {
+                session_id: "s".into(),
+                turn_index: 2,
+                text: "Grounding".into(),
+                is_user: true,
+            }],
             &HashMap::new(),
             true,
         );
         assert_eq!(profile.voice_style, "sharp_partner");
         assert_eq!(profile.persona_title, "证据比嗓门大");
         assert_eq!(profile.agent_impressions[0].card_angle, "partner");
-        assert_eq!(profile.agent_impressions[0].mbti_archetype.as_ref().unwrap().code, "ENTP");
+        assert_eq!(
+            profile.agent_impressions[0]
+                .mbti_archetype
+                .as_ref()
+                .unwrap()
+                .code,
+            "ENTP"
+        );
         for item in &profile.agent_impressions {
             assert_eq!(item.evidence_sessions.len(), 2);
             assert_eq!(item.evidence_sessions[0].turn_index, Some(2));
             assert_eq!(item.evidence_sessions[0].quote, "Grounding");
         }
-        assert_eq!(profile.agent_impressions[1].evidence_sessions[1].turn_index, Some(1));
+        assert_eq!(
+            profile.agent_impressions[1].evidence_sessions[1].turn_index,
+            Some(1)
+        );
         assert!(profile.agent_impressions[1].mbti_archetype.is_none());
         assert_eq!(profile.agent_impressions[1].card_angle, "partner");
         assert!(profile.agent_impressions[1]
@@ -729,23 +889,39 @@ mod tests {
     #[test]
     fn roundtable_rejects_metrics_and_weak_anchors() {
         let policy = SharePrivacy::new(&ProfileCorpus::default());
-        let card = |comment: &str, turn: usize| serde_json::json!({
-            "card_comment": comment, "private_summary": "我看你会先问什么地方没弄明白。",
-            "evidence_session_id": "codex:source", "evidence_turn_index": turn,
-            "mbti_archetype": {"code":"ENTP","title":"好奇心大过进度","reason":"反复比较不同做法。"},
-        });
+        let card = |comment: &str, turn: usize| {
+            serde_json::json!({
+                "card_comment": comment, "private_summary": "我看你会先问什么地方没弄明白。",
+                "evidence_session_id": "codex:source", "evidence_turn_index": turn,
+                "mbti_archetype": {"code":"ENTP","title":"好奇心大过进度","reason":"反复比较不同做法。"},
+            })
+        };
         let paragraph = "有时候我以为事情已经可以收尾了，你还会回头看看第一次来用的人会在哪里发愣。我一开始有点着急，后来发现你愿意花时间想这个，才让交出去的东西好用不少。";
         assert!(paragraph.chars().count() > 28);
-        assert!(policy.validate_roundtable(&[card(paragraph, 2)], true).is_ok());
-        assert!(policy.validate_roundtable(&[card("你还记得他没看懂的那一步。", 2)], true).is_ok());
-        assert!(policy.validate_roundtable(&[card("我对你那百分之五点零五，到现在还记着。", 2)], true).is_err());
-        assert!(policy.validate_roundtable(&[card("我说拿不准，你让我查。我要是装懂，你才追问。", 0)], true).is_err());
+        assert!(policy
+            .validate_roundtable(&[card(paragraph, 2)], true)
+            .is_ok());
+        assert!(policy
+            .validate_roundtable(&[card("你还记得他没看懂的那一步。", 2)], true)
+            .is_ok());
+        assert!(policy
+            .validate_roundtable(&[card("我对你那百分之五点零五，到现在还记着。", 2)], true)
+            .is_err());
+        assert!(policy
+            .validate_roundtable(
+                &[card("我说拿不准，你让我查。我要是装懂，你才追问。", 0)],
+                true
+            )
+            .is_err());
     }
 
     #[test]
     fn reactions_need_a_scene_and_keep_their_source() {
         let entry = |sid: &str, turn_index, is_user, text: &str| ReadQuote {
-            session_id: sid.into(), turn_index, is_user, text: text.into(),
+            session_id: sid.into(),
+            turn_index,
+            is_user,
+            text: text.into(),
         };
         let moment = "昨天我才发现，客户根本没看到那个按钮";
         let quotes = [
@@ -757,19 +933,30 @@ mod tests {
             entry("b", 5, true, moment),
         ];
         let ranked = ranked_turns(quotes.iter());
-        assert_eq!(ranked.iter().map(|q| q.turn_index).collect::<Vec<_>>(), [2, 4, 3, 0]);
+        assert_eq!(
+            ranked.iter().map(|q| q.turn_index).collect::<Vec<_>>(),
+            [2, 4, 3, 0]
+        );
         let policy = SharePrivacy::new(&ProfileCorpus::default());
         let candidates = policy.quote_candidates(&quotes);
         assert_eq!(candidates[0].text, moment);
         assert_eq!(candidates[0].turn_index, 2);
         assert!(candidates.iter().all(|q| q.turn_index != 1));
-        assert!(moment_score("When I clicked it, I changed my mind") > moment_score("must do this now!!!"));
+        assert!(
+            moment_score("When I clicked it, I changed my mind")
+                > moment_score("must do this now!!!")
+        );
     }
 
     #[test]
     fn an_entire_lived_sentence_can_be_quoted_without_splitting_on_commas() {
         let line = "那天我以为他们会嫌步骤太多，后来才发现，真正难的是第一步不知道点哪儿";
-        let quotes = [ReadQuote { session_id: "s".into(), turn_index: 4, is_user: true, text: line.into() }];
+        let quotes = [ReadQuote {
+            session_id: "s".into(),
+            turn_index: 4,
+            is_user: true,
+            text: line.into(),
+        }];
         let policy = SharePrivacy::new(&ProfileCorpus::default());
         assert_eq!(policy.quote_candidates(&quotes)[0].text, line);
     }
@@ -781,7 +968,10 @@ mod tests {
         let excerpt = moment_excerpt(&text, 140);
         assert_eq!(excerpt, detail);
         assert!(text.contains(&excerpt));
-        assert_eq!(moment_excerpt(&"普通内容".repeat(100), 140).chars().count(), 140);
+        assert_eq!(
+            moment_excerpt(&"普通内容".repeat(100), 140).chars().count(),
+            140
+        );
     }
 
     #[test]
@@ -840,7 +1030,9 @@ mod tests {
             "share_summary": "你平时很讨厌敷衍，真做起喜欢的东西比谁都投入。",
             "identity_tags": ["要事实不要设想呢这句太长"]
         });
-        let err = policy.validate_portrait(bad.as_object().unwrap(), true).unwrap_err();
+        let err = policy
+            .validate_portrait(bad.as_object().unwrap(), true)
+            .unwrap_err();
         assert!(err.to_string().contains("identity_tags[0]"));
 
         let third_person_summary = serde_json::json!({
@@ -849,7 +1041,11 @@ mod tests {
             "share_summary": "两年里他换过好几个帮手，脾气始终一样，从来不吃敷衍那一套。",
             "identity_tags": ["反画饼体质", "要事实不要设想"]
         });
-        assert!(policy.validate_portrait(third_person_summary.as_object().unwrap(), true).unwrap_err().to_string().contains("second person"));
+        assert!(policy
+            .validate_portrait(third_person_summary.as_object().unwrap(), true)
+            .unwrap_err()
+            .to_string()
+            .contains("second person"));
 
         let good = serde_json::json!({
             "persona_title": "较真又爱玩",
@@ -857,12 +1053,29 @@ mod tests {
             "share_summary": "上千场对话里，你绝不听假大空的漂亮话，却总能为了一点直觉和好玩死磕到底。",
             "identity_tags": ["反画饼体质", "要事实不要设想"]
         });
-        policy.validate_portrait(good.as_object().unwrap(), true).unwrap();
+        policy
+            .validate_portrait(good.as_object().unwrap(), true)
+            .unwrap();
 
         let quotes = vec![
-            ReadQuote { session_id: "s1".into(), turn_index: 0, is_user: true, text: "召回是3D应该是立体的。请继续执行任务。".into() },
-            ReadQuote { session_id: "s2".into(), turn_index: 1, is_user: true, text: "系统要简单，易懂易用，多处要有全局视野。".into() },
-            ReadQuote { session_id: "s3".into(), turn_index: 2, is_user: true, text: "找不到问题就明说未发现，不要编造。".into() },
+            ReadQuote {
+                session_id: "s1".into(),
+                turn_index: 0,
+                is_user: true,
+                text: "召回是3D应该是立体的。请继续执行任务。".into(),
+            },
+            ReadQuote {
+                session_id: "s2".into(),
+                turn_index: 1,
+                is_user: true,
+                text: "系统要简单，易懂易用，多处要有全局视野。".into(),
+            },
+            ReadQuote {
+                session_id: "s3".into(),
+                turn_index: 2,
+                is_user: true,
+                text: "找不到问题就明说未发现，不要编造。".into(),
+            },
         ];
         let candidates = policy.quote_candidates(&quotes);
         assert_eq!(candidates.len(), 2);
@@ -877,8 +1090,18 @@ mod tests {
             ]
         })).unwrap();
         let mut store = PersonalInsightsStore::default();
-        policy.apply(&mut store, multi_copy, &HashSet::new(), &quotes, &HashMap::new(), true);
+        policy.apply(
+            &mut store,
+            multi_copy,
+            &HashSet::new(),
+            &quotes,
+            &HashMap::new(),
+            true,
+        );
         assert_eq!(store.signature_quotes.len(), 2);
-        assert_eq!(store.signature_quote.as_deref(), Some("系统要简单，易懂易用，多处要有全局视野"));
+        assert_eq!(
+            store.signature_quote.as_deref(),
+            Some("系统要简单，易懂易用，多处要有全局视野")
+        );
     }
 }

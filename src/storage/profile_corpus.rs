@@ -164,15 +164,44 @@ fn session_signal_score(mission: &str, digest: &str, project: Option<&str>) -> i
         score += 2;
     }
     for marker in [
-        "希望", "想要", "简单", "易懂", "易用", "直白", "通俗", "估计", "事实", "临时",
-        "止血", "糊弄", "体验", "视野", "开心", "美观", "设计", "不要", "禁止", "必须",
-        "偏好", "为什么", "其实", "觉得", "应该", "全局", "交付", "真实", "讨厌", "喜欢",
+        "希望",
+        "想要",
+        "简单",
+        "易懂",
+        "易用",
+        "直白",
+        "通俗",
+        "估计",
+        "事实",
+        "临时",
+        "止血",
+        "糊弄",
+        "体验",
+        "视野",
+        "开心",
+        "美观",
+        "设计",
+        "不要",
+        "禁止",
+        "必须",
+        "偏好",
+        "为什么",
+        "其实",
+        "觉得",
+        "应该",
+        "全局",
+        "交付",
+        "真实",
+        "讨厌",
+        "喜欢",
     ] {
         if combined.contains(marker) {
             score += 4;
         }
     }
-    for marker in ["why", "should", "prefer", "simple", "clean", "honest", "actual"] {
+    for marker in [
+        "why", "should", "prefer", "simple", "clean", "honest", "actual",
+    ] {
         if lower.contains(marker) {
             score += 3;
         }
@@ -180,7 +209,10 @@ fn session_signal_score(mission: &str, digest: &str, project: Option<&str>) -> i
     score
 }
 
-fn select_diverse_samples(mut candidates: Vec<(i32, ProfileSessionSample)>, limit: usize) -> Vec<ProfileSessionSample> {
+fn select_diverse_samples(
+    mut candidates: Vec<(i32, ProfileSessionSample)>,
+    limit: usize,
+) -> Vec<ProfileSessionSample> {
     candidates.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.last_active_at.cmp(&a.1.last_active_at))
@@ -269,7 +301,15 @@ impl SqliteStore {
                 ))
             })?;
             for row in rows {
-                let (session_id, raw_agent, workspace_path, mission, rolling_digest, started_at, last_active_at) = row?;
+                let (
+                    session_id,
+                    raw_agent,
+                    workspace_path,
+                    mission,
+                    rolling_digest,
+                    started_at,
+                    last_active_at,
+                ) = row?;
                 let Some(agent) = profile_harness(&raw_agent) else {
                     continue;
                 };
@@ -281,13 +321,19 @@ impl SqliteStore {
                     *entry = last_active_at;
                 }
                 let proj = project_name(workspace_path.as_deref());
-                if let Some(secs) = normalized_secs(started_at).or_else(|| normalized_secs(last_active_at)) {
+                if let Some(secs) =
+                    normalized_secs(started_at).or_else(|| normalized_secs(last_active_at))
+                {
                     min_ts = Some(min_ts.map_or(secs, |cur| cur.min(secs)));
                 }
-                if let Some(secs) = normalized_secs(last_active_at).or_else(|| normalized_secs(started_at)) {
+                if let Some(secs) =
+                    normalized_secs(last_active_at).or_else(|| normalized_secs(started_at))
+                {
                     max_ts = Some(max_ts.map_or(secs, |cur| cur.max(secs)));
                 }
-                if let Some((day_key, hour)) = local_day_and_hour(last_active_at).or_else(|| local_day_and_hour(started_at)) {
+                if let Some((day_key, hour)) =
+                    local_day_and_hour(last_active_at).or_else(|| local_day_and_hour(started_at))
+                {
                     active_day_set.insert(day_key);
                     if let Some(ref p) = proj {
                         day_projects.entry(day_key).or_default().insert(p.clone());
@@ -299,26 +345,43 @@ impl SqliteStore {
                     }
                 }
                 if let Some(ref p) = proj {
-                    *agent_projects.entry(agent.clone()).or_default().entry(p.clone()).or_default() += 1;
+                    *agent_projects
+                        .entry(agent.clone())
+                        .or_default()
+                        .entry(p.clone())
+                        .or_default() += 1;
                     *global_projects.entry(p.clone()).or_default() += 1;
                 }
                 let samples = agent_samples.entry(agent).or_default();
                 if samples.len() < 48 {
-                    let clean_mission = clean_display_snippet(&crate::quality::mission_text(&mission));
+                    let clean_mission =
+                        clean_display_snippet(&crate::quality::mission_text(&mission));
                     let clean_digest = clean_display_snippet(&rolling_digest);
                     let mission_ok = !clean_mission.is_empty() && !is_noise(&clean_mission);
                     let digest_ok = !clean_digest.is_empty() && !is_noise(&clean_digest);
                     if mission_ok || digest_ok {
-                        let mission_text = if mission_ok { clean_mission } else { String::new() };
-                        let digest_text = if digest_ok { clean_digest } else { String::new() };
-                        let score = session_signal_score(&mission_text, &digest_text, proj.as_deref());
-                        samples.push((score, ProfileSessionSample {
-                            session_id,
-                            project: proj,
-                            mission: excerpt_chars(&mission_text, 180),
-                            rolling_digest: excerpt_chars(&digest_text, 240),
-                            last_active_at,
-                        }));
+                        let mission_text = if mission_ok {
+                            clean_mission
+                        } else {
+                            String::new()
+                        };
+                        let digest_text = if digest_ok {
+                            clean_digest
+                        } else {
+                            String::new()
+                        };
+                        let score =
+                            session_signal_score(&mission_text, &digest_text, proj.as_deref());
+                        samples.push((
+                            score,
+                            ProfileSessionSample {
+                                session_id,
+                                project: proj,
+                                mission: excerpt_chars(&mission_text, 180),
+                                rolling_digest: excerpt_chars(&digest_text, 240),
+                                last_active_at,
+                            },
+                        ));
                     }
                 }
             }
@@ -355,12 +418,24 @@ impl SqliteStore {
                 ))
             })?;
             for row in rows {
-                let (memory_id, compact_code, compact_line, scope, raw_agent, session_id, importance) = row?;
+                let (
+                    memory_id,
+                    compact_code,
+                    compact_line,
+                    scope,
+                    raw_agent,
+                    session_id,
+                    importance,
+                ) = row?;
                 total_memories += 1;
                 let kind = compact_kind(&compact_code);
                 *memory_kinds.entry(kind.clone()).or_default() += 1;
-                let Some(agent) = session_id.as_ref().and_then(|id| session_harnesses.get(id)).cloned()
-                    .or_else(|| profile_harness(&raw_agent)) else {
+                let Some(agent) = session_id
+                    .as_ref()
+                    .and_then(|id| session_harnesses.get(id))
+                    .cloned()
+                    .or_else(|| profile_harness(&raw_agent))
+                else {
                     continue;
                 };
                 *agent_mem_counts.entry(agent.clone()).or_default() += 1;
@@ -415,12 +490,22 @@ impl SqliteStore {
                 .then_with(|| a.agent.cmp(&b.agent))
         });
 
-        let recurring_projects = global_projects.values().filter(|&&count| count >= 5).count();
+        let recurring_projects = global_projects
+            .values()
+            .filter(|&&count| count >= 5)
+            .count();
         let mut project_stats: Vec<ProjectStat> = global_projects
             .into_iter()
-            .map(|(name, session_count)| ProjectStat { name, session_count })
+            .map(|(name, session_count)| ProjectStat {
+                name,
+                session_count,
+            })
             .collect();
-        project_stats.sort_by(|a, b| b.session_count.cmp(&a.session_count).then_with(|| a.name.cmp(&b.name)));
+        project_stats.sort_by(|a, b| {
+            b.session_count
+                .cmp(&a.session_count)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         let total_projects = project_stats.len();
         project_stats.truncate(8);
 
@@ -447,7 +532,10 @@ impl SqliteStore {
             _ => 0,
         };
         let multi_project_days = day_projects.values().filter(|set| set.len() >= 2).count();
-        let peak_window = if late_night_sessions >= evening_sessions && late_night_sessions >= daytime_sessions && late_night_sessions > 0 {
+        let peak_window = if late_night_sessions >= evening_sessions
+            && late_night_sessions >= daytime_sessions
+            && late_night_sessions > 0
+        {
             "late_night"
         } else if evening_sessions >= daytime_sessions && evening_sessions > 0 {
             "evening"
@@ -488,24 +576,43 @@ mod tests {
     #[test]
     fn impressions_group_renamed_harnesses_and_exclude_transport_records() {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
-        for (id, harness) in [("cursor:legacy", "cursor"), ("cursor:current", "grok-build"), ("mcp:local", "mcp")] {
-            store.upsert_session(
-                id, harness, None, Some("一起排查录屏回放"), None, "closed",
-            ).unwrap();
+        for (id, harness) in [
+            ("cursor:legacy", "cursor"),
+            ("cursor:current", "grok-build"),
+            ("mcp:local", "mcp"),
+        ] {
+            store
+                .upsert_session(id, harness, None, Some("一起排查录屏回放"), None, "closed")
+                .unwrap();
         }
-        store.upsert_session("cursor:provider", "cursor", None, None, Some("}"), "idle").unwrap();
+        store
+            .upsert_session("cursor:provider", "cursor", None, None, Some("}"), "idle")
+            .unwrap();
         for (i, (id, harness)) in [
             ("cursor:legacy", "cursor"),
             ("cursor:legacy", "cursor"),
             ("cursor:current", "grok-build"),
             ("mcp:local", "mcp"),
-        ].into_iter().enumerate() {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let variant = format!("录屏回放排查方式 {i}");
             let line = format_compact_line("[PC7K]", &variant, None, None, None);
-            store.insert_memory_with_cues(
-                "[PC7K]", &line, &variant, "global", None, harness, Some(id),
-                "passive", 0.75, &[],
-            ).unwrap();
+            store
+                .insert_memory_with_cues(
+                    "[PC7K]",
+                    &line,
+                    &variant,
+                    "global",
+                    None,
+                    harness,
+                    Some(id),
+                    "passive",
+                    0.75,
+                    &[],
+                )
+                .unwrap();
         }
         let corpus = store.collect_profile_corpus().unwrap();
         assert_eq!(corpus.total_sessions, 2);
@@ -548,7 +655,13 @@ mod tests {
             )
             .unwrap();
 
-        let line = format_compact_line("[P7R]", "先查证据和日志再改配置", Some("排障规范"), None, None);
+        let line = format_compact_line(
+            "[P7R]",
+            "先查证据和日志再改配置",
+            Some("排障规范"),
+            None,
+            None,
+        );
         store
             .insert_memory_with_cues(
                 "[P7R]",
@@ -564,7 +677,13 @@ mod tests {
             )
             .unwrap();
 
-        let pref_line = format_compact_line("[GP7R]", "不确定时先问一句再动手", Some("个人偏好/协作"), None, None);
+        let pref_line = format_compact_line(
+            "[GP7R]",
+            "不确定时先问一句再动手",
+            Some("个人偏好/协作"),
+            None,
+            None,
+        );
         store
             .write_personal_preference(
                 PreferenceTopic::Collaboration,
@@ -597,7 +716,10 @@ mod tests {
         assert_eq!(corpus.agents[0].sample_memories.len(), 1);
         assert_eq!(corpus.confirmed_preferences.len(), 1);
         assert_eq!(corpus.confirmed_preferences[0].topic, "collaboration");
-        assert_eq!(corpus.companionship.memory_kinds.get("rule").copied(), Some(1));
+        assert_eq!(
+            corpus.companionship.memory_kinds.get("rule").copied(),
+            Some(1)
+        );
     }
 
     #[test]
@@ -610,7 +732,10 @@ mod tests {
             clean_display_snippet("<system-reminder data-role=\"addition\">secret</system-reminder>   # Browser comments: ## User Comment 拿不准就直说 "),
             "拿不准就直说"
         );
-        assert_eq!(clean_display_snippet("Amem-Rust · <user_query></user_query>"), "Amem-Rust");
+        assert_eq!(
+            clean_display_snippet("Amem-Rust · <user_query></user_query>"),
+            "Amem-Rust"
+        );
 
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         store
@@ -628,13 +753,20 @@ mod tests {
                 "codex:taste",
                 "codex",
                 Some("E:\\Projects\\ProjB"),
-                Some("# Browser comments: ## User Comment 希望系统简单易懂，不接受糊弄人的临时止血"),
+                Some(
+                    "# Browser comments: ## User Comment 希望系统简单易懂，不接受糊弄人的临时止血",
+                ),
                 None,
                 "closed",
             )
             .unwrap();
         let corpus = store.collect_profile_corpus().unwrap();
-        assert_eq!(corpus.agents[0].sample_sessions[0].session_id, "codex:taste");
-        assert!(!corpus.agents[0].sample_sessions[0].mission.contains("Browser comments"));
+        assert_eq!(
+            corpus.agents[0].sample_sessions[0].session_id,
+            "codex:taste"
+        );
+        assert!(!corpus.agents[0].sample_sessions[0]
+            .mission
+            .contains("Browser comments"));
     }
 }

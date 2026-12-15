@@ -60,7 +60,11 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now_ts();
         let prior = current_preference(&tx, topic, now)?;
-        if only_if_unset && prior.as_ref().is_some_and(|hit| hit.compact_line != input.compact_line) {
+        if only_if_unset
+            && prior
+                .as_ref()
+                .is_some_and(|hit| hit.compact_line != input.compact_line)
+        {
             return Ok(None);
         }
         if !only_if_unset {
@@ -157,7 +161,10 @@ impl SqliteStore {
             |row| row.get(0),
         )?;
         tx.commit()?;
-        Ok(ObservedPreference { value: representative.to_owned(), conversations: count })
+        Ok(ObservedPreference {
+            value: representative.to_owned(),
+            conversations: count,
+        })
     }
 
     pub(crate) fn personal_preference_observations(

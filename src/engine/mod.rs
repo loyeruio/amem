@@ -5,5 +5,5 @@ pub mod graph;
 pub(crate) mod lexical;
 pub(crate) mod memory_scope;
 pub(crate) mod preferences;
-pub mod spreading;
 mod semantic;
+pub mod spreading;

@@ -58,7 +58,9 @@ impl PromptInstructions {
             extraction: language.text(EN_EXTRACTION, DEFAULT_EXTRACTION).into(),
             memory: language.text(EN_MEMORY, DEFAULT_MEMORY).into(),
             wiki: language.text(EN_WIKI, DEFAULT_WIKI).into(),
-            impression_card: language.text(EN_IMPRESSION_CARD, DEFAULT_IMPRESSION_CARD).into(),
+            impression_card: language
+                .text(EN_IMPRESSION_CARD, DEFAULT_IMPRESSION_CARD)
+                .into(),
         }
     }
 
@@ -67,7 +69,11 @@ impl PromptInstructions {
             (&mut self.extraction, EN_EXTRACTION, DEFAULT_EXTRACTION),
             (&mut self.memory, EN_MEMORY, DEFAULT_MEMORY),
             (&mut self.wiki, EN_WIKI, DEFAULT_WIKI),
-            (&mut self.impression_card, EN_IMPRESSION_CARD, DEFAULT_IMPRESSION_CARD),
+            (
+                &mut self.impression_card,
+                EN_IMPRESSION_CARD,
+                DEFAULT_IMPRESSION_CARD,
+            ),
         ] {
             if current.is_empty() || current.as_str() == english || current.as_str() == chinese {
                 *current = language.text(english, chinese).into();
@@ -94,7 +100,11 @@ impl PromptInstructions {
         let mut updated = self.localized(language);
         let defaults = Self::defaults(language);
         for (current, next, default) in [
-            (&mut updated.extraction, update.extraction, defaults.extraction.as_str()),
+            (
+                &mut updated.extraction,
+                update.extraction,
+                defaults.extraction.as_str(),
+            ),
             (&mut updated.memory, update.memory, defaults.memory.as_str()),
             (&mut updated.wiki, update.wiki, defaults.wiki.as_str()),
             (
@@ -121,16 +131,18 @@ impl PromptInstructions {
 
     pub(crate) fn annotation_revision(&self) -> Option<String> {
         // Keep the pre-localization fingerprint for stock text beside a custom instruction.
-        let extraction = if self.extraction == EN_EXTRACTION { DEFAULT_EXTRACTION } else { self.extraction.as_str() };
-        let memory = if self.memory == EN_MEMORY { DEFAULT_MEMORY } else { self.memory.as_str() };
-        self.uses_custom_extraction().then(|| {
-            sha256_hex(&format!(
-                "{}:{}{}",
-                extraction.len(),
-                extraction,
-                memory,
-            ))
-        })
+        let extraction = if self.extraction == EN_EXTRACTION {
+            DEFAULT_EXTRACTION
+        } else {
+            self.extraction.as_str()
+        };
+        let memory = if self.memory == EN_MEMORY {
+            DEFAULT_MEMORY
+        } else {
+            self.memory.as_str()
+        };
+        self.uses_custom_extraction()
+            .then(|| sha256_hex(&format!("{}:{}{}", extraction.len(), extraction, memory,)))
     }
 }
 
@@ -162,7 +174,8 @@ mod tests {
     fn legacy_settings_localize_the_impression_card_default() {
         let old: PromptInstructions = serde_json::from_value(json!({
             "language": "zh-CN", "wiki": "保留核对过程。"
-        })).unwrap();
+        }))
+        .unwrap();
         let source = PromptSource::new(old);
         assert_eq!(source.read().impression_card, DEFAULT_IMPRESSION_CARD);
         let english = source.read().localized(PromptLanguage::English);
@@ -175,18 +188,26 @@ mod tests {
         let original = PromptInstructions::default();
         let update = serde_json::from_value(json!({
             "impression_card": "  说说合作里哪一次让你对我改观。  "
-        })).unwrap();
+        }))
+        .unwrap();
         let edited = original.clone().updated(update).unwrap();
         let chinese = edited.localized(PromptLanguage::Chinese);
         assert_eq!(chinese.impression_card, "说说合作里哪一次让你对我改观。");
-        assert_eq!(chinese.annotation_revision(), original.annotation_revision());
+        assert_eq!(
+            chinese.annotation_revision(),
+            original.annotation_revision()
+        );
 
         let oversized = serde_json::from_value(json!({
             "impression_card": "字".repeat(MAX_PROMPT_CHARS + 1)
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(chinese.clone().updated(oversized).is_none());
         let reset = serde_json::from_value(json!({"impression_card": " "})).unwrap();
-        assert_eq!(chinese.updated(reset).unwrap().impression_card, DEFAULT_IMPRESSION_CARD);
+        assert_eq!(
+            chinese.updated(reset).unwrap().impression_card,
+            DEFAULT_IMPRESSION_CARD
+        );
     }
 
     #[test]
@@ -219,11 +240,15 @@ mod tests {
         assert_eq!(chinese.memory, DEFAULT_MEMORY);
         assert_eq!(chinese.wiki, old.wiki);
         assert_eq!(chinese.annotation_revision(), None);
-        let update = serde_json::from_value(json!({"extraction":"Keep the decision rationale."})).unwrap();
+        let update =
+            serde_json::from_value(json!({"extraction":"Keep the decision rationale."})).unwrap();
         let custom = chinese.updated(update).unwrap();
         assert_eq!(
             custom.annotation_revision(),
-            custom.clone().localized(PromptLanguage::English).annotation_revision(),
+            custom
+                .clone()
+                .localized(PromptLanguage::English)
+                .annotation_revision(),
         );
     }
 }

@@ -70,7 +70,9 @@ fn excerpt(text: &str, n: usize) -> String {
 }
 
 fn review_title(db: &rusqlite::Connection, id: &str, mission: &str) -> rusqlite::Result<String> {
-    if mission.starts_with("# Browser comments:") || mission.starts_with("# Files mentioned by the user:") {
+    if mission.starts_with("# Browser comments:")
+        || mission.starts_with("# Files mentioned by the user:")
+    {
         return Ok(String::new());
     }
     let answer = crate::quality::mission_text(mission);
@@ -136,7 +138,7 @@ impl SqliteStore {
     }
 
     pub(crate) fn review_catalog(&self, background: bool) -> Result<Vec<Project>> {
-        let (identity,visible) = catalog_filter(background);
+        let (identity, visible) = catalog_filter(background);
         let db = self.conn.lock().expect("sqlite lock poisoned");
         let mut q = db.prepare(&format!(
             "SELECT workspace_hash,MAX(workspace_path),COUNT(DISTINCT {identity}),MAX(last_active_at)
@@ -200,10 +202,15 @@ impl SqliteStore {
         }))
     }
 
-    pub(crate) fn review_page(&self, project: &Project, offset: usize, background: bool) -> Result<Overview> {
+    pub(crate) fn review_page(
+        &self,
+        project: &Project,
+        offset: usize,
+        background: bool,
+    ) -> Result<Overview> {
         let db = self.conn.lock().expect("sqlite lock poisoned");
         let keys = serde_json::to_string(&project.keys)?;
-        let (identity,visible) = catalog_filter(background);
+        let (identity, visible) = catalog_filter(background);
         let mut stmt=db.prepare(&format!("WITH ranked AS (
             SELECT s.session_id, s.last_active_at, ROW_NUMBER() OVER (
                 PARTITION BY s.workspace_hash,{identity} ORDER BY s.last_active_at DESC,s.session_id
@@ -548,15 +555,23 @@ mod reply_tests {
     #[test]
     fn truncated_mission_uses_only_its_own_reply() {
         let store = super::SqliteStore::open(std::path::Path::new(":memory:")).unwrap();
-        store.upsert_session("mine","codex",None,None,None,"active").unwrap();
+        store
+            .upsert_session("mine", "codex", None, None, None, "active")
+            .unwrap();
         let db = store.conn.lock().unwrap();
         let payload = serde_json::json!([{"question":"q".repeat(300),"answer":"只删重复项"}]);
-        let raw = format!("<send_user_message_question_reply>\n{payload}\n</send_user_message_question_reply>");
+        let raw = format!(
+            "<send_user_message_question_reply>\n{payload}\n</send_user_message_question_reply>"
+        );
         let prefix = raw.chars().take(260).collect::<String>().replace('\n', " ");
-        let rowid = db.prepare("INSERT INTO transcript_search_rows(session_id,turn_index) VALUES ('mine',1)").unwrap().insert([]).unwrap();
+        let rowid = db
+            .prepare("INSERT INTO transcript_search_rows(session_id,turn_index) VALUES ('mine',1)")
+            .unwrap()
+            .insert([])
+            .unwrap();
         db.execute("INSERT INTO session_turns_fts(rowid,session_id,turn_index,body) VALUES (?1,'mine',1,?2)",params![rowid,raw]).unwrap();
-        assert_eq!(review_title(&db,"mine",&prefix).unwrap(),"只删重复项");
-        assert_eq!(review_title(&db,"other",&prefix).unwrap(),"");
-        assert_eq!(review_title(&db,"mine","正常会话").unwrap(),"正常会话");
+        assert_eq!(review_title(&db, "mine", &prefix).unwrap(), "只删重复项");
+        assert_eq!(review_title(&db, "other", &prefix).unwrap(), "");
+        assert_eq!(review_title(&db, "mine", "正常会话").unwrap(), "正常会话");
     }
 }

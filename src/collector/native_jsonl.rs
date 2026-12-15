@@ -20,7 +20,10 @@ pub(in crate::collector) fn extend_times(times: &mut Option<(i64, i64)>, epoch: 
     }
 }
 
-pub(in crate::collector) fn source_times(times: Option<(i64, i64)>, path: &Path) -> Option<(i64, i64)> {
+pub(in crate::collector) fn source_times(
+    times: Option<(i64, i64)>,
+    path: &Path,
+) -> Option<(i64, i64)> {
     times.or_else(|| {
         let modified = path.metadata().ok()?.modified().ok()?;
         let epoch = modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
@@ -28,13 +31,23 @@ pub(in crate::collector) fn source_times(times: Option<(i64, i64)>, path: &Path)
     })
 }
 
-pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) -> io::Result<ParsedLogDelta> {
+pub(super) fn read(
+    adapter: &str,
+    path: &Path,
+    offset: u64,
+    transcript: bool,
+) -> io::Result<ParsedLogDelta> {
     let file = File::open(path)?;
     let length = file.metadata()?.len();
     let start = if length < offset { 0 } else { offset };
     let mut reader = BufReader::with_capacity(128 * 1024, file);
     let mut result = ParsedLogDelta {
-        session_id: format!("{adapter}:{}", path.file_stem().and_then(|name| name.to_str()).unwrap_or_default()),
+        session_id: format!(
+            "{adapter}:{}",
+            path.file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+        ),
         agent_product: adapter.to_owned(),
         workspace_path: None,
         mission: None,
@@ -65,8 +78,12 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
         }
         let header = position < start;
         row.clear();
-        let count = (&mut reader).take(TRANSCRIPT_RECORD_LIMIT as u64).read_until(b'\n', &mut row)?;
-        if count == 0 { break; }
+        let count = (&mut reader)
+            .take(TRANSCRIPT_RECORD_LIMIT as u64)
+            .read_until(b'\n', &mut row)?;
+        if count == 0 {
+            break;
+        }
         position += count as u64;
         if row.last() != Some(&b'\n') {
             if count == TRANSCRIPT_RECORD_LIMIT {
@@ -76,24 +93,36 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
                 }
                 continue;
             }
-            if !transcript { break; }
+            if !transcript {
+                break;
+            }
         }
         if !header {
             result.new_offset = position;
         }
         let raw = row.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&row);
-        if raw.iter().all(u8::is_ascii_whitespace) { continue; }
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let Ok(record) = serde_json::from_slice::<Value>(raw) else {
-            if !header { record_parse(&mut result.health, false); }
+            if !header {
+                record_parse(&mut result.health, false);
+            }
             continue;
         };
         let kind = record.get("type").and_then(Value::as_str);
         let key = if claude {
             NativeAdapter::ClaudeCode.session_key(&record, path)
         } else {
-            record["sessionId"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned)
+            record["sessionId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
         };
-        if key.as_ref().is_some_and(|key| native_id.as_ref().is_some_and(|id| id != key)) {
+        if key
+            .as_ref()
+            .is_some_and(|key| native_id.as_ref().is_some_and(|id| id != key))
+        {
             continue;
         }
         if native_id.is_none() {
@@ -104,21 +133,26 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
                 .or_else(|| record_workspace(&record["data"]))
                 .map(str::to_owned);
         }
-        if header { continue; }
+        if header {
+            continue;
+        }
         if !record.is_object() {
             record_parse(&mut result.health, false);
             continue;
         }
         // Valid metadata and tool traffic are expected, and don't indicate parser drift.
         record_parse(&mut result.health, true);
-        if harness_metadata(&record) { continue; }
+        if harness_metadata(&record) {
+            continue;
+        }
         let (role, message) = if project_logs::uses_parts(adapter, &record) {
             let message = project_logs::gemini_dialogue(&record);
             message.map_or((None, None), |(role, text)| (Some(role), Some(text)))
         } else {
             NativeAdapter::ClaudeCode.message(&record, kind)
         };
-        let (Some(role), Some(text)) = (role, message.and_then(|text| transcript_text(&text))) else {
+        let (Some(role), Some(text)) = (role, message.and_then(|text| transcript_text(&text)))
+        else {
             continue;
         };
         let timestamp = transcript_timestamp(&record);
@@ -131,7 +165,9 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
                 result.progress = Some(text.chars().take(360).collect());
             }
             let mut end = text.len().min(WINDOW_BYTES.saturating_sub(captured_bytes));
-            while !text.is_char_boundary(end) { end -= 1; }
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
             if end > 0 {
                 captured_bytes += end;
                 result.chunks.push(text[..end].to_owned());
@@ -139,7 +175,9 @@ pub(super) fn read(adapter: &str, path: &Path, offset: u64, transcript: bool) ->
         }
         result.turns.push(TranscriptTurn {
             turn_index: result.turns.len() + 1,
-            role: role.to_owned(), text, timestamp,
+            role: role.to_owned(),
+            text,
+            timestamp,
         });
     }
     // Existing CodeBuddy links use the filename ID.
@@ -173,13 +211,21 @@ mod tests {
         assert!(baseline.reset);
         assert_eq!(baseline.session_id, "claude-code:native-1");
         assert_eq!(baseline.workspace_path.as_deref(), Some("E:/Work/Example"));
-        assert_eq!(baseline.times.unwrap().1 - baseline.times.unwrap().0, 90_000);
+        assert_eq!(
+            baseline.times.unwrap().1 - baseline.times.unwrap().0,
+            90_000
+        );
         let turns = read_transcript("claude-code", &path, &baseline.session_id).unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[1].text, "Blue umbrella marker");
         let mut append = OpenOptions::new().append(true).open(&path).unwrap();
         write!(append, r#"{{"type":"user","sessionId":"native-1","message":{{"role":"user","content":"Third turn"}}}}"#).unwrap();
-        assert_eq!(parse_log_delta("claude-code", &path, baseline.new_offset).unwrap().new_offset, baseline.new_offset);
+        assert_eq!(
+            parse_log_delta("claude-code", &path, baseline.new_offset)
+                .unwrap()
+                .new_offset,
+            baseline.new_offset
+        );
         writeln!(append).unwrap();
         drop(append);
         let delta = parse_log_delta("claude-code", &path, baseline.new_offset).unwrap();
@@ -202,8 +248,19 @@ mod tests {
         let delta = parse_log_delta("qoder", &path, 0).unwrap();
         assert_eq!(delta.session_id, "qoder:qoder-01");
         assert_eq!(delta.workspace_path.as_deref(), Some("D:/Project"));
-        assert_eq!(delta.chunks, ["Explain the dependency graph", "The resolver uses the lockfile."]);
-        assert_eq!(read_transcript("qoder", &path, &delta.session_id).unwrap().len(), 2);
+        assert_eq!(
+            delta.chunks,
+            [
+                "Explain the dependency graph",
+                "The resolver uses the lockfile."
+            ]
+        );
+        assert_eq!(
+            read_transcript("qoder", &path, &delta.session_id)
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(read_transcript("qoder", &path, "qoder:qoder-other").is_err());
         fs::remove_file(path).unwrap();
     }

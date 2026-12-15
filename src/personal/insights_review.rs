@@ -80,7 +80,11 @@ pub(super) async fn check(
     jobs.0.lock().expect("insights job lock").status.stage = stage.into();
     let system = format!("{}\n{}", if zh { ZH } else { EN }, FORMAT);
     let mut accepted = Vec::new();
-    let mut retries = if stage == "profile-review" { FORMAT_RETRIES } else { 0 };
+    let mut retries = if stage == "profile-review" {
+        FORMAT_RETRIES
+    } else {
+        0
+    };
     for batch in cases.chunks(BATCH) {
         ensure!(flag.load(Ordering::Relaxed), "PI_STOPPED");
         let items = batch
@@ -101,7 +105,9 @@ pub(super) async fn check(
         loop {
             ensure!(flag.load(Ordering::Relaxed), "PI_STOPPED");
             let response = research
-                .run(model, &instructions, &input, flag, 0, None, |e| set_activity(jobs, e))
+                .run(model, &instructions, &input, flag, 0, None, |e| {
+                    set_activity(jobs, e)
+                })
                 .await?;
             match decisions(&response.text, batch) {
                 Ok(votes) => {
@@ -158,19 +164,31 @@ pub(super) fn card(
 fn recurring_openings(cards: &[Value], zh: bool) -> Vec<String> {
     let mut counts = std::collections::BTreeMap::new();
     for card in cards {
-        let Some(text) = card["card_comment"].as_str() else { continue };
+        let Some(text) = card["card_comment"].as_str() else {
+            continue;
+        };
         let lead = if zh {
             text.trim().chars().take(3).collect::<String>()
         } else {
-            text.split_whitespace().take(2).collect::<Vec<_>>().join(" ").to_lowercase()
+            text.split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
         };
-        if lead.chars().count() >= 3 && lead.chars().count() <= 20
+        if lead.chars().count() >= 3
+            && lead.chars().count() <= 20
             && lead.chars().all(|ch| ch.is_alphabetic() || ch == ' ')
         {
             *counts.entry(lead).or_insert(0) += 1;
         }
     }
-    counts.into_iter().filter(|(_, n)| *n >= 2).take(4).map(|(s, _)| s).collect()
+    counts
+        .into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .take(4)
+        .map(|(s, _)| s)
+        .collect()
 }
 
 // A large roundtable can exhaust one model turn before a single
@@ -214,7 +232,8 @@ pub(super) async fn roundtable(
                 &json!({
                     "agent_impressions": group,
                     "frequent_openings": recurring_openings(&cards, zh)
-                }).to_string(),
+                })
+                .to_string(),
                 flag,
                 0,
                 None,

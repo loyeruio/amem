@@ -2,7 +2,9 @@ use crate::config::{now_ts, AppConfig};
 use crate::embedding::openai_compat::LlmClient;
 use crate::quality::redact;
 use crate::storage::sqlite::{SqliteStore, StoredMemoryRow};
-use crate::wiki::parser::{parse_wiki_markdown, project_wiki_directory, project_wiki_workspace, session_wiki_slug};
+use crate::wiki::parser::{
+    parse_wiki_markdown, project_wiki_directory, project_wiki_workspace, session_wiki_slug,
+};
 use crate::wiki::versioning::WikiRepository;
 use crate::wiki::watcher::rebuild_index_md;
 use anyhow::Result;
@@ -54,25 +56,43 @@ pub(crate) async fn distill_all_clusters_into_wiki(
 }
 
 pub(crate) fn estimate_session_wiki(
-    cfg: &AppConfig, store: &SqliteStore, llm: &LlmClient, session_id: &str,
+    cfg: &AppConfig,
+    store: &SqliteStore,
+    llm: &LlmClient,
+    session_id: &str,
 ) -> Result<u64> {
     let slug = session_wiki_slug(session_id);
-    if wiki_was_deleted(store, &slug)? { return Ok(0); }
+    if wiki_was_deleted(store, &slug)? {
+        return Ok(0);
+    }
     let existing = read_page(&cfg.resolved_wiki_dir().join(format!("{slug}.md")))?;
     let cited: HashSet<_> = wiki_citations(&existing).collect();
-    let notes = store.session_wiki_evidence(session_id, &slug, SESSION_BATCH)?
-        .into_iter().filter(|(id, _)| !cited.contains(id.as_str())).collect::<Vec<_>>();
-    if notes.is_empty() { return Ok(0); }
+    let notes = store
+        .session_wiki_evidence(session_id, &slug, SESSION_BATCH)?
+        .into_iter()
+        .filter(|(id, _)| !cited.contains(id.as_str()))
+        .collect::<Vec<_>>();
+    if notes.is_empty() {
+        return Ok(0);
+    }
     let (system, input) = session_wiki_prompts(llm, &existing, &notes);
-    Ok(crate::embedding::openai_compat::request_input_estimate(&system, &input))
+    Ok(crate::embedding::openai_compat::request_input_estimate(
+        &system, &input,
+    ))
 }
 
 pub(crate) async fn organize_session_wiki(
-    cfg: &AppConfig, store: &SqliteStore, llm: &LlmClient, session_id: &str,
+    cfg: &AppConfig,
+    store: &SqliteStore,
+    llm: &LlmClient,
+    session_id: &str,
 ) -> Result<SessionWikiResult> {
     let slug = session_wiki_slug(session_id);
     if wiki_was_deleted(store, &slug)? {
-        return Ok(SessionWikiResult { outcome: "wiki_deleted", notes: 0 });
+        return Ok(SessionWikiResult {
+            outcome: "wiki_deleted",
+            notes: 0,
+        });
     }
     let root = cfg.resolved_wiki_dir();
     let path = root.join(format!("{slug}.md"));
@@ -80,45 +100,97 @@ pub(crate) async fn organize_session_wiki(
     let mut candidates = store.session_wiki_evidence(session_id, &slug, SESSION_BATCH)?;
     // A previous run may have written the page before indexing its sources.
     let old_citations: HashSet<_> = wiki_citations(&existing).collect();
-    let already_cited: Vec<_> = candidates.iter().filter(|(id, _)| old_citations.contains(id.as_str()))
-        .map(|(id, _)| id.clone()).collect();
+    let already_cited: Vec<_> = candidates
+        .iter()
+        .filter(|(id, _)| old_citations.contains(id.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
     if !already_cited.is_empty() {
-        let wiki_id = index_page(store, &root, &path, &existing, project_wiki_workspace(&slug).as_deref())?;
+        let wiki_id = index_page(
+            store,
+            &root,
+            &path,
+            &existing,
+            project_wiki_workspace(&slug).as_deref(),
+        )?;
         store.link_session_wiki_sources(session_id, &wiki_id, &already_cited)?;
         candidates = store.session_wiki_evidence(session_id, &slug, SESSION_BATCH)?;
     }
     if candidates.is_empty() {
-        return Ok(SessionWikiResult { outcome: if existing.is_empty() { "no_notes" } else { "up_to_date" }, notes: 0 });
+        return Ok(SessionWikiResult {
+            outcome: if existing.is_empty() {
+                "no_notes"
+            } else {
+                "up_to_date"
+            },
+            notes: 0,
+        });
     }
     let (system, input) = session_wiki_prompts(llm, &existing, &candidates);
     let updated = normalize_wiki_markdown(&llm.complete(&system, &input).await?);
     let ids: Vec<_> = candidates.iter().map(|(id, _)| id.clone()).collect();
     let Some(cited) = validated_new_citations(&existing, &updated, &ids) else {
-        return Ok(SessionWikiResult { outcome: "evidence_rejected", notes: 0 });
+        return Ok(SessionWikiResult {
+            outcome: "evidence_rejected",
+            notes: 0,
+        });
     };
     if !old_citations.is_subset(&wiki_citations(&updated).collect()) {
-        return Ok(SessionWikiResult { outcome: "evidence_rejected", notes: 0 });
+        return Ok(SessionWikiResult {
+            outcome: "evidence_rejected",
+            notes: 0,
+        });
     }
-    let sources: Vec<_> = ids.into_iter().filter(|id| cited.contains(id.as_str())).collect();
+    let sources: Vec<_> = ids
+        .into_iter()
+        .filter(|id| cited.contains(id.as_str()))
+        .collect();
     let _lock = super::editor::lock_writes();
     if wiki_was_deleted(store, &slug)? {
-        return Ok(SessionWikiResult { outcome: "wiki_deleted", notes: 0 });
+        return Ok(SessionWikiResult {
+            outcome: "wiki_deleted",
+            notes: 0,
+        });
     }
     let current = store.session_wiki_evidence(session_id, &slug, SESSION_BATCH)?;
     if candidates != current || read_page(&path)? != existing {
-        return Ok(SessionWikiResult { outcome: "evidence_changed", notes: 0 });
+        return Ok(SessionWikiResult {
+            outcome: "evidence_changed",
+            notes: 0,
+        });
     }
     let repository = WikiRepository::open(&root, cfg.wiki.git_versioning)?;
     write_page(&path, &slug, &updated, sources.len(), repository.as_ref())?;
-    let wiki_id = index_page(store, &root, &path, &updated, project_wiki_workspace(&slug).as_deref())?;
+    let wiki_id = index_page(
+        store,
+        &root,
+        &path,
+        &updated,
+        project_wiki_workspace(&slug).as_deref(),
+    )?;
     store.link_session_wiki_sources(session_id, &wiki_id, &sources)?;
     rebuild_index_md(&root, store)?;
-    Ok(SessionWikiResult { outcome: "completed", notes: sources.len() })
+    Ok(SessionWikiResult {
+        outcome: "completed",
+        notes: sources.len(),
+    })
 }
 
-fn session_wiki_prompts(llm: &LlmClient, existing: &str, candidates: &[(String, String)]) -> (String, String) {
-    let notes = candidates.iter().map(|(id, line)| format!("- [{id}] {}", redact(line).chars().take(900).collect::<String>()))
-        .collect::<Vec<_>>().join("\n");
+fn session_wiki_prompts(
+    llm: &LlmClient,
+    existing: &str,
+    candidates: &[(String, String)],
+) -> (String, String) {
+    let notes = candidates
+        .iter()
+        .map(|(id, line)| {
+            format!(
+                "- [{id}] {}",
+                redact(line).chars().take(900).collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let guide = llm.prompt_source().read();
     let language = guide.language;
     let format_rules = language.text(
@@ -127,10 +199,16 @@ fn session_wiki_prompts(llm: &LlmClient, existing: &str, candidates: &[(String, 
         返回完整 Markdown，开头写 title、summary 和 tags 的 YAML frontmatter。保留旧条目及其出处。\
         新结论用列表项，末尾附 <!-- src: 批注ID -->。只引用输入提供的批注，并保留其适用条件。新增正文用简体中文。",
     );
-    let system = format!("{}\n{}\n{format_rules}", language.text("Organize a conversation Wiki", "会话 Wiki 整理"), guide.wiki);
-    let input = format!("{}\n{existing}\n\n{}\n{notes}",
+    let system = format!(
+        "{}\n{}\n{format_rules}",
+        language.text("Organize a conversation Wiki", "会话 Wiki 整理"),
+        guide.wiki
+    );
+    let input = format!(
+        "{}\n{existing}\n\n{}\n{notes}",
         language.text("Existing conversation Wiki", "现有会话 Wiki"),
-        language.text("New notes from this conversation", "本会话新增批注"));
+        language.text("New notes from this conversation", "本会话新增批注")
+    );
     (system, input)
 }
 
@@ -153,7 +231,11 @@ async fn distill(
          每条新增结论作为列表项，末尾附 <!-- src: 记忆ID -->，多个 ID 可用逗号分隔，\
          ID 只能取自待融合列表。保留原有双链，仅依据来源陈述。新增正文用简体中文。",
     );
-    let sys_prompt = format!("{}\n{}\n\n{format_rules}", language.text("Organize the Wiki", "Wiki 整理"), instructions.wiki);
+    let sys_prompt = format!(
+        "{}\n{}\n\n{format_rules}",
+        language.text("Organize the Wiki", "Wiki 整理"),
+        instructions.wiki
+    );
     let wiki_root = cfg.resolved_wiki_dir();
     let min = cfg.wiki.distill_min_cluster;
     let clusters = store.find_distill_clusters(min)?;
@@ -182,7 +264,9 @@ async fn distill(
         scope,
     } in themes
     {
-        if crate::embedding::openai_compat::input_budget_denied() { break; }
+        if crate::embedding::openai_compat::input_budget_denied() {
+            break;
+        }
         let outcome = if all && !llm.is_configured() {
             Outcome::Skipped("model_unconfigured")
         } else {
@@ -298,11 +382,18 @@ async fn distill(
                         return Ok(Outcome::Skipped("page_changed"));
                     }
 
-                    write_page(&file_path, &slug, &updated_md, linked_ids.len(), repository.as_ref())?;
+                    write_page(
+                        &file_path,
+                        &slug,
+                        &updated_md,
+                        linked_ids.len(),
+                        repository.as_ref(),
+                    )?;
                     if all {
                         page_names.insert(slug.to_lowercase());
                     }
-                    let wiki_id = index_page(store, &wiki_root, &file_path, &updated_md, workspace)?;
+                    let wiki_id =
+                        index_page(store, &wiki_root, &file_path, &updated_md, workspace)?;
                     store.mark_memories_consolidated(&linked_ids, &wiki_id)?;
 
                     // Append audit entry to ~/.amem/wiki/log.md
@@ -372,26 +463,44 @@ async fn distill(
     Ok(progress.written)
 }
 
-pub(crate) fn estimate_library_wiki(cfg: &AppConfig, store: &SqliteStore, llm: &LlmClient) -> Result<(u64, u64)> {
+pub(crate) fn estimate_library_wiki(
+    cfg: &AppConfig,
+    store: &SqliteStore,
+    llm: &LlmClient,
+) -> Result<(u64, u64)> {
     let min = cfg.wiki.distill_min_cluster;
     let root = cfg.resolved_wiki_dir();
     let prefix = llm.prompt_source().read().wiki.len() as u64 + 1024;
     let mut requests = 0;
     let mut input = 0u64;
     for theme in plan_themes(store.find_distill_clusters(min)?) {
-        if theme.rows.len() < min { continue; }
+        if theme.rows.len() < min {
+            continue;
+        }
         let folder = match theme.scope {
             ThemeScope::Project(key) => project_wiki_directory(&key),
             ThemeScope::Global => Some("global/concepts".into()),
             ThemeScope::Unsupported(_) => None,
         };
         let Some(folder) = folder else { continue };
-        let name: String = theme.cue.chars().map(|ch| if ch.is_alphanumeric() { ch } else { '-' }).collect();
-        if name.trim_matches('-').is_empty() { continue; }
+        let name: String = theme
+            .cue
+            .chars()
+            .map(|ch| if ch.is_alphanumeric() { ch } else { '-' })
+            .collect();
+        if name.trim_matches('-').is_empty() {
+            continue;
+        }
         let slug = format!("{folder}/{}", name.trim_matches('-'));
-        if wiki_was_deleted(store, &slug)? { continue; }
+        if wiki_was_deleted(store, &slug)? {
+            continue;
+        }
         let existing = read_page(&root.join(format!("{slug}.md")))?;
-        let bytes = theme.rows.iter().map(|row| row.compact_line.len() + row.id.len() + row.source_agent.len() + 12).sum::<usize>();
+        let bytes = theme
+            .rows
+            .iter()
+            .map(|row| row.compact_line.len() + row.id.len() + row.source_agent.len() + 12)
+            .sum::<usize>();
         input = input.saturating_add(prefix + existing.len() as u64 + bytes as u64);
         requests += 1;
     }
@@ -399,7 +508,9 @@ pub(crate) fn estimate_library_wiki(cfg: &AppConfig, store: &SqliteStore, llm: &
 }
 
 fn wiki_was_deleted(store: &SqliteStore, slug: &str) -> Result<bool> {
-    Ok(store.wiki_row(slug, true)?.is_some_and(|row| row.rel_path.starts_with(".amem-trash/")))
+    Ok(store
+        .wiki_row(slug, true)?
+        .is_some_and(|row| row.rel_path.starts_with(".amem-trash/")))
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -457,7 +568,13 @@ fn read_page(path: &std::path::Path) -> Result<String> {
     }
 }
 
-fn write_page(path: &Path, slug: &str, markdown: &str, sources: usize, repository: Option<&WikiRepository>) -> Result<()> {
+fn write_page(
+    path: &Path,
+    slug: &str,
+    markdown: &str,
+    sources: usize,
+    repository: Option<&WikiRepository>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -471,16 +588,34 @@ fn write_page(path: &Path, slug: &str, markdown: &str, sources: usize, repositor
         return Err(error.into());
     }
     if let Some(repository) = repository {
-        repository.snapshot(path, &format!("amem: distill {slug} from {sources} memories"))?;
+        repository.snapshot(
+            path,
+            &format!("amem: distill {slug} from {sources} memories"),
+        )?;
     }
     Ok(())
 }
 
-fn index_page(store: &SqliteStore, root: &Path, path: &Path, markdown: &str, owner: Option<&str>) -> Result<String> {
+fn index_page(
+    store: &SqliteStore,
+    root: &Path,
+    path: &Path,
+    markdown: &str,
+    owner: Option<&str>,
+) -> Result<String> {
     let parsed = parse_wiki_markdown(root, path, markdown);
-    let (id, _, _) = store.upsert_wiki_page(&parsed.slug, &parsed.rel_path, &parsed.title,
-        &parsed.compact_summary, &parsed.scope, owner, &parsed.headings,
-        &parsed.content_sha256, &parsed.tags, &parsed.wikilinks)?;
+    let (id, _, _) = store.upsert_wiki_page(
+        &parsed.slug,
+        &parsed.rel_path,
+        &parsed.title,
+        &parsed.compact_summary,
+        &parsed.scope,
+        owner,
+        &parsed.headings,
+        &parsed.content_sha256,
+        &parsed.tags,
+        &parsed.wikilinks,
+    )?;
     Ok(id)
 }
 
@@ -585,8 +720,12 @@ pub(super) fn wiki_citations(text: &str) -> impl Iterator<Item = &str> {
             .expect("valid Wiki evidence anchor")
     });
     anchor.captures_iter(text).flat_map(|entry| {
-        entry.get(1).expect("citation capture").as_str()
-            .split(|c: char| c == ',' || c == '，' || c.is_whitespace()).filter(|s| !s.is_empty())
+        entry
+            .get(1)
+            .expect("citation capture")
+            .as_str()
+            .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
     })
 }
 
@@ -729,7 +868,10 @@ mod tests {
                 .count(),
             4
         );
-        for theme in themes.iter().filter(|t| matches!(t.scope, ThemeScope::Project(_))) {
+        for theme in themes
+            .iter()
+            .filter(|t| matches!(t.scope, ThemeScope::Project(_)))
+        {
             let cited = &theme.rows[0].id;
             let item = store.evidence(cited, None).unwrap().unwrap().data;
             assert_eq!(item["state"], "current");
@@ -737,7 +879,10 @@ mod tests {
             let pending = store.current_wiki_evidence(&theme.rows).unwrap();
             assert!(!pending.contains(cited));
             assert!(pending.contains(&theme.rows[1].id));
-            assert!(store.find_distill_clusters(1).unwrap().iter()
+            assert!(store
+                .find_distill_clusters(1)
+                .unwrap()
+                .iter()
                 .all(|(_, rows)| rows.iter().all(|r| &r.id != cited)));
         }
 
@@ -815,10 +960,12 @@ mod tests {
         let uncited_list = "---\ntitle: 测试\n---\n- 有来源 <!-- src: id-1 -->\n- 无来源列表项";
         assert!(!preserves_and_cites("", uncited_list, &sources));
 
-        let numbered_uncited = "---\ntitle: 测试\n---\n1. 编号无来源列表项\n- 有来源 <!-- src: id-1 -->";
+        let numbered_uncited =
+            "---\ntitle: 测试\n---\n1. 编号无来源列表项\n- 有来源 <!-- src: id-1 -->";
         assert!(!preserves_and_cites("", numbered_uncited, &sources));
 
-        let bad_prose_id = "---\ntitle: 测试\n---\n概述 <!-- src: fake-id -->\n- 有来源 <!-- src: id-1 -->";
+        let bad_prose_id =
+            "---\ntitle: 测试\n---\n概述 <!-- src: fake-id -->\n- 有来源 <!-- src: id-1 -->";
         assert!(!preserves_and_cites("", bad_prose_id, &sources));
     }
 

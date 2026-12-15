@@ -9,10 +9,16 @@ pub(crate) fn answer_text(mut text: &str) -> Cow<'_, str> {
     for _ in 0..8 {
         let body = omit_context(text);
         if let Some(rest) = body.strip_prefix("<conversation_history_summary>") {
-            text = rest.split_once("</conversation_history_summary>").map_or("", |(_, tail)| tail.trim());
+            text = rest
+                .split_once("</conversation_history_summary>")
+                .map_or("", |(_, tail)| tail.trim());
         } else if let Some(rest) = body.strip_prefix("<user_query>") {
-            let Some(inner) = rest.strip_suffix("</user_query>") else { break };
-            if inner.contains("</user_query>") && !inner.trim().starts_with("<user_query>") { break; }
+            let Some(inner) = rest.strip_suffix("</user_query>") else {
+                break;
+            };
+            if inner.contains("</user_query>") && !inner.trim().starts_with("<user_query>") {
+                break;
+            }
             text = inner.trim();
         } else if let Some(rest) = body.strip_prefix(CONTINUE) {
             text = rest.trim();
@@ -34,7 +40,8 @@ pub(crate) fn answer_text(mut text: &str) -> Cow<'_, str> {
     let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(body) else {
         return Cow::Borrowed("");
     };
-    let answers = items.iter()
+    let answers = items
+        .iter()
         .filter_map(|v| v.get("answer")?.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -57,17 +64,57 @@ pub(crate) fn mission_text(text: &str) -> String {
 
 pub(crate) fn is_discovery_keyword(keyword: &str) -> bool {
     const GENERIC: &[&str] = &[
-        "script", "output", "error", "code", "issue", "agent", "console", "tool",
-        "id", "type", "name", "status", "result", "content", "timestamp",
-        "continue", "please", "user", "task", "check", "okay",
-        "代码", "脚本", "工具", "输出", "错误", "问题", "修复", "系统", "项目",
-        "继续", "这个", "那个", "我们", "一下", "帮我", "看看", "用户", "下一步",
-        "会话记忆", "模型提炼", "待提炼", "session memory", "model extraction", "pending extraction",
+        "script",
+        "output",
+        "error",
+        "code",
+        "issue",
+        "agent",
+        "console",
+        "tool",
+        "id",
+        "type",
+        "name",
+        "status",
+        "result",
+        "content",
+        "timestamp",
+        "continue",
+        "please",
+        "user",
+        "task",
+        "check",
+        "okay",
+        "代码",
+        "脚本",
+        "工具",
+        "输出",
+        "错误",
+        "问题",
+        "修复",
+        "系统",
+        "项目",
+        "继续",
+        "这个",
+        "那个",
+        "我们",
+        "一下",
+        "帮我",
+        "看看",
+        "用户",
+        "下一步",
+        "会话记忆",
+        "模型提炼",
+        "待提炼",
+        "session memory",
+        "model extraction",
+        "pending extraction",
     ];
     let keyword = keyword.trim().trim_matches(['`', '"', '\'']);
-    let field_name = keyword.contains('_') && keyword.bytes().all(|byte| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-    });
+    let field_name = keyword.contains('_')
+        && keyword
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
     (2..=48).contains(&keyword.chars().take(49).count())
         && keyword.chars().any(char::is_alphabetic)
         && !field_name
@@ -75,23 +122,30 @@ pub(crate) fn is_discovery_keyword(keyword: &str) -> bool {
         && !keyword.starts_with('/')
         && !keyword.contains("://")
         && !keyword.contains("[REDACTED]")
-        && !GENERIC.iter().any(|word| word.eq_ignore_ascii_case(keyword))
+        && !GENERIC
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(keyword))
 }
 
 /// Technical keys remain searchable. Prefer an actual topic for discovery
 /// and for graph bridges, even when one log was pasted into a user message.
 pub(crate) fn is_topic_keyword(term: &str) -> bool {
     static MECHANICAL: OnceLock<Regex> = OnceLock::new();
-    let pattern = MECHANICAL.get_or_init(|| Regex::new(concat!(
-        r"(?ix)^(?:https?(?:/\d(?:\.\d)?)?\s*\d{3}|[0-9a-f]{8,}|",
-        r"bearer|reasoning|bootstrap|session[-_.]?id|trace[-_.]?id|",
-        r"(?:get|post|put|delete|patch)|(?:jsonl?|xlsx?|xml|yaml|html|txt)|",
-        r"invocation|tool_call|stdout|stderr|exitcode|request[-_.]?id)$"
-    )).expect("keyword noise pattern"));
+    let pattern = MECHANICAL.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?ix)^(?:https?(?:/\d(?:\.\d)?)?\s*\d{3}|[0-9a-f]{8,}|",
+            r"bearer|reasoning|bootstrap|session[-_.]?id|trace[-_.]?id|",
+            r"(?:get|post|put|delete|patch)|(?:jsonl?|xlsx?|xml|yaml|html|txt)|",
+            r"invocation|tool_call|stdout|stderr|exitcode|request[-_.]?id)$"
+        ))
+        .expect("keyword noise pattern")
+    });
     let term = term.trim();
-    is_discovery_keyword(term) && !pattern.is_match(term)
+    is_discovery_keyword(term)
+        && !pattern.is_match(term)
         && !term.contains(['=', ':', '<', '>', '(', ')'])
-        && !term.starts_with('/') && !term.contains("://")
+        && !term.starts_with('/')
+        && !term.contains("://")
         && !term.chars().any(char::is_control)
         && redact(term) == term
 }
@@ -101,7 +155,8 @@ pub(crate) fn contains_keyword(text: &str, keyword: &str) -> bool {
     let is_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
     text.match_indices(keyword).any(|(start, value)| {
         let left = !value.starts_with(is_identifier) || !text[..start].ends_with(is_identifier);
-        let right = !value.ends_with(is_identifier) || !text[start + value.len()..].starts_with(is_identifier);
+        let right = !value.ends_with(is_identifier)
+            || !text[start + value.len()..].starts_with(is_identifier);
         left && right
     })
 }
@@ -131,9 +186,11 @@ pub(crate) fn redact(text: &str) -> Cow<'_, str> {
     if !pattern.is_match(text) {
         return Cow::Borrowed(text);
     }
-    pattern.replace_all(text, |caps: &regex::Captures<'_>| match caps.name("field") {
-        Some(key) => format!(r#"{}"[REDACTED]""#, key.as_str()),
-        None => "[REDACTED]".to_owned(),
+    pattern.replace_all(text, |caps: &regex::Captures<'_>| {
+        match caps.name("field") {
+            Some(key) => format!(r#"{}"[REDACTED]""#, key.as_str()),
+            None => "[REDACTED]".to_owned(),
+        }
     })
 }
 
@@ -263,28 +320,49 @@ pub(crate) fn is_noise(text: &str) -> bool {
 
 pub(crate) fn session_digest(text: &str) -> Option<String> {
     static METADATA: OnceLock<Regex> = OnceLock::new();
-    let text = METADATA.get_or_init(|| Regex::new(concat!(
-        r"(?is)<environment_context>.*?(?:</environment_context>|\z)",
-        r"|<system-reminder>.*?(?:</system-reminder>|\z)",
-        r"|<manually_attached_skills>.*?(?:</manually_attached_skills>|\z)",
-        r"|<teammate-message\b[^>]*>.*?(?:</teammate-message>|\z)",
-    )).expect("valid session metadata patterns")).replace_all(text, "");
+    let text = METADATA
+        .get_or_init(|| {
+            Regex::new(concat!(
+                r"(?is)<environment_context>.*?(?:</environment_context>|\z)",
+                r"|<system-reminder>.*?(?:</system-reminder>|\z)",
+                r"|<manually_attached_skills>.*?(?:</manually_attached_skills>|\z)",
+                r"|<teammate-message\b[^>]*>.*?(?:</teammate-message>|\z)",
+            ))
+            .expect("valid session metadata patterns")
+        })
+        .replace_all(text, "");
     let text = text.trim();
     let cleaned;
     let text = if text.lines().any(is_runtime_notice) {
-        cleaned = text.split_inclusive('\n')
+        cleaned = text
+            .split_inclusive('\n')
             .filter(|line| !is_runtime_notice(line))
             .collect::<String>();
         cleaned.trim()
     } else {
         text
     };
-    let lower = text.chars().take(160).collect::<String>().to_ascii_lowercase();
-    if is_noise(text) || [
-        "本轮已中止", "当前缺少登录授权", "interrupted by user", "tool does not exist",
-        "error: tool ", "[request interrupted by user]",
-    ].iter().any(|prefix| lower.starts_with(prefix))
-        || (lower.starts_with("tool ") && lower.lines().next().is_some_and(|line| line.contains(" does not exist")))
+    let lower = text
+        .chars()
+        .take(160)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if is_noise(text)
+        || [
+            "本轮已中止",
+            "当前缺少登录授权",
+            "interrupted by user",
+            "tool does not exist",
+            "error: tool ",
+            "[request interrupted by user]",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || (lower.starts_with("tool ")
+            && lower
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains(" does not exist")))
     {
         return None;
     }
@@ -294,12 +372,15 @@ pub(crate) fn session_digest(text: &str) -> Option<String> {
 fn is_runtime_notice(text: &str) -> bool {
     static NOTICE: OnceLock<Regex> = OnceLock::new();
     let text = text.trim().trim_end_matches(['.', '。']);
-    text.len() <= 120 && NOTICE.get_or_init(|| {
-        Regex::new(concat!(
+    text.len() <= 120
+        && NOTICE
+            .get_or_init(|| {
+                Regex::new(concat!(
             r"(?i)\A(?:max turns(?: \([0-9]+\))? exceeded",
             r"|authentication required\. please use /login command to sign in to your account)\z",
         )).expect("valid runtime notice patterns")
-    }).is_match(text)
+            })
+            .is_match(text)
 }
 
 pub(crate) fn history_turns(text: &str) -> impl Iterator<Item = &str> {
@@ -312,8 +393,6 @@ pub(crate) fn history_turns(text: &str) -> impl Iterator<Item = &str> {
         .map(omit_context)
         .filter(|turn| !turn.is_empty())
 }
-
-
 
 fn is_transient_narration(prefix: &str, text: &str) -> bool {
     if text.chars().take(181).count() > 180 {
@@ -365,10 +444,16 @@ mod tests {
             omit_context(" <system-reminder data-role=\"agent\" title='x > y'>metadata</system-reminder>\nWorkBuddy session "),
             "WorkBuddy session"
         );
-        assert_eq!(omit_context("<system-reminder data-role=\"agent\">metadata"), "");
+        assert_eq!(
+            omit_context("<system-reminder data-role=\"agent\">metadata"),
+            ""
+        );
         let embedded = "Compare <system-reminder data-role=\"agent\">this</system-reminder>";
         assert_eq!(omit_context(embedded), embedded);
-        assert_eq!(omit_context("<system-reminder-example>content"), "<system-reminder-example>content");
+        assert_eq!(
+            omit_context("<system-reminder-example>content"),
+            "<system-reminder-example>content"
+        );
     }
 
     #[test]
@@ -384,9 +469,15 @@ mod tests {
         }
         let diagnosis = "提炼接口返回 HTTP 401，已确认原因是 API 凭据失效。";
         let progress = "完成了数据抽查，下一步更换凭据后复测。";
-        let mixed = format!("{}\r\n{diagnosis}\r\n{}\r\n{progress}", runtime_notices[0], runtime_notices[2]);
+        let mixed = format!(
+            "{}\r\n{diagnosis}\r\n{}\r\n{progress}",
+            runtime_notices[0], runtime_notices[2]
+        );
         assert!(!is_noise(&mixed));
-        assert_eq!(session_digest(&mixed).as_deref(), Some(format!("{diagnosis}\r\n{progress}").as_str()));
+        assert_eq!(
+            session_digest(&mixed).as_deref(),
+            Some(format!("{diagnosis}\r\n{progress}").as_str())
+        );
         assert!(session_digest(&runtime_notices.join("\n")).is_none());
         assert_eq!(session_digest("HTTP 401").as_deref(), Some("HTTP 401"));
         let discussion = "Max turns (20) exceeded when the pagination cursor repeated; fixed cursor advancement.";
@@ -402,9 +493,13 @@ mod tests {
             "Script completed\nWall time: 3 seconds\nOutput: opaque"
         ));
         assert!(is_noise("你好！"));
-        assert!(is_noise("**Inspecting renderer behavior**\n**Configuring 3D graph controls**"));
+        assert!(is_noise(
+            "**Inspecting renderer behavior**\n**Configuring 3D graph controls**"
+        ));
         assert!(is_noise("User: Reply with exactly: PI_AMEM_OK"));
-        assert!(!is_noise("**架构决定**：服务只存轻索引数据库，Wiki 文件留在用户本机目录。"));
+        assert!(!is_noise(
+            "**架构决定**：服务只存轻索引数据库，Wiki 文件留在用户本机目录。"
+        ));
 
         assert!(!is_noise("修复了对 exit_code 字段的解析错误。"));
         assert!(!is_noise(
@@ -452,12 +547,20 @@ mod tests {
         assert_eq!(parsed["nested"][0]["api_key"], "[REDACTED]");
         assert_eq!(parsed["nested"][0]["口令"], "[REDACTED]");
         assert_eq!(parsed["password"], "[REDACTED]");
-        assert_eq!(redact("查看 src/views 的登录页，密码输入框"),"查看 src/views 的登录页，密码输入框");
+        assert_eq!(
+            redact("查看 src/views 的登录页，密码输入框"),
+            "查看 src/views 的登录页，密码输入框"
+        );
     }
 
     #[test]
     fn redacts_cloud_keys_jwt_and_db_urls() {
-        let token = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"].join(".");
+        let token = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ]
+        .join(".");
         let sample = format!("aws AKIAIOSFODNN7EXAMPLE aliyun LTAI5tAbCdEfGhIjKlMn db postgres://admin:s3cr3t@10.0.0.5:5432/prod jwt {token}");
         let cleaned = redact(&sample);
         assert!(!cleaned.contains("AKIAIOSFODNN7EXAMPLE"));
@@ -473,10 +576,17 @@ mod confirmation_tests {
 
     #[test]
     fn distinguish_topics_from_transport_keys() {
-        for term in ["Bearer","HTTP 200","reasoning","sessionId","trace_id","bootstrap"] {
+        for term in [
+            "Bearer",
+            "HTTP 200",
+            "reasoning",
+            "sessionId",
+            "trace_id",
+            "bootstrap",
+        ] {
             assert!(!is_topic_keyword(term), "{term}");
         }
-        for term in ["HTTP/2","记忆迁移","工作审阅","Codex","多跳召回"] {
+        for term in ["HTTP/2", "记忆迁移", "工作审阅", "Codex", "多跳召回"] {
             assert!(is_topic_keyword(term), "{term}");
         }
     }
@@ -488,7 +598,10 @@ mod confirmation_tests {
 </send_user_message_question_reply>"#;
         assert_eq!(answer_text(reply), "删掉重复的\n保留原文");
         assert_eq!(answer_text(&reply[..50]), "");
-        assert_eq!(answer_text("示例 <send_user_message_question_reply>"), "示例 <send_user_message_question_reply>");
+        assert_eq!(
+            answer_text("示例 <send_user_message_question_reply>"),
+            "示例 <send_user_message_question_reply>"
+        );
         let secret = reply.replace("保留原文", "password=hidden");
         assert!(!answer_text(&secret).contains("hidden"));
     }

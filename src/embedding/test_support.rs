@@ -109,7 +109,11 @@ impl MockServer {
                 if !response.delay.is_zero() {
                     tokio::time::sleep(response.delay).await;
                 }
-                let reason = if response.status == 200 { "OK" } else { "ERROR" };
+                let reason = if response.status == 200 {
+                    "OK"
+                } else {
+                    "ERROR"
+                };
                 let wire = format!(
                     "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     response.status,
@@ -137,5 +141,7 @@ impl MockServer {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }

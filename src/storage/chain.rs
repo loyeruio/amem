@@ -1,6 +1,8 @@
+use crate::engine::memory_scope::{
+    mark_session_scope, older_note_is_session_local, EXTRACTED_EVIDENCE_MARKER,
+};
 use crate::protocol::types::{ProgressRecord, ProgressTail, SessionSummary};
 use crate::quality::redact;
-use crate::engine::memory_scope::{mark_session_scope, older_note_is_session_local, EXTRACTED_EVIDENCE_MARKER};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -78,7 +80,9 @@ pub(crate) fn project_sessions(
     let mut matching = Vec::new();
     for path in projects.query_map([], |row| row.get::<_, String>(0))? {
         let path = path?;
-        let Some(name) = path.rsplit('/').next() else { continue };
+        let Some(name) = path.rsplit('/').next() else {
+            continue;
+        };
         let explicit_path = query.contains(&path) && !path.is_empty();
         let project_alias = name.chars().count() >= 3
             && !agents.contains(&name)
@@ -90,23 +94,35 @@ pub(crate) fn project_sessions(
     }
     matching.sort_unstable_by_key(|(_, name, exact)| (*exact, name.len()));
     let expected = expected_workspace.map(|path| {
-        path.trim().trim_end_matches(['/', '\\']).replace('\\', "/").to_ascii_lowercase()
+        path.trim()
+            .trim_end_matches(['/', '\\'])
+            .replace('\\', "/")
+            .to_ascii_lowercase()
     });
     let (workspace, name) = if let Some((workspace, name, exact)) = matching.pop() {
-        if matching.last().is_some_and(|(_, other, same)| *same == exact && other.len() == name.len())
-            || expected.as_ref().is_some_and(|expected| *expected != workspace)
+        if matching
+            .last()
+            .is_some_and(|(_, other, same)| *same == exact && other.len() == name.len())
+            || expected
+                .as_ref()
+                .is_some_and(|expected| *expected != workspace)
         {
             return Ok(None);
         }
         (workspace, name)
-    } else if let Some(workspace) = expected.filter(|path| !path.is_empty()
-        && crate::engine::preferences::implicit_workspace_activity(&query)) {
-        let Some(name) = workspace.rsplit('/').next().filter(|part| !part.is_empty()) else { return Ok(None) };
+    } else if let Some(workspace) = expected.filter(|path| {
+        !path.is_empty() && crate::engine::preferences::implicit_workspace_activity(&query)
+    }) {
+        let Some(name) = workspace.rsplit('/').next().filter(|part| !part.is_empty()) else {
+            return Ok(None);
+        };
         let known = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM sessions WHERE lower(replace(rtrim(workspace_path, '/\\'), char(92), '/'))=?1)",
             [&workspace], |row| row.get::<_, bool>(0),
         )?;
-        if !known { return Ok(None); }
+        if !known {
+            return Ok(None);
+        }
         (workspace.clone(), name.to_owned())
     } else {
         return Ok(None);
@@ -126,8 +142,11 @@ pub(crate) fn linked_sessions(
     let q = query.to_ascii_lowercase();
     if !crate::engine::preferences::implicit_workspace_activity(&q)
         && !project_mentioned(&q, &group.name.to_ascii_lowercase())
-        && !scope.paths.iter().any(|p| p.rsplit(['/', '\\']).next()
-            .is_some_and(|leaf| leaf.chars().count() >= 3 && project_mentioned(&q, &leaf.to_ascii_lowercase())))
+        && !scope.paths.iter().any(|p| {
+            p.rsplit(['/', '\\']).next().is_some_and(|leaf| {
+                leaf.chars().count() >= 3 && project_mentioned(&q, &leaf.to_ascii_lowercase())
+            })
+        })
     {
         return Ok(None);
     }
@@ -136,7 +155,12 @@ pub(crate) fn linked_sessions(
 }
 
 fn read_project_sessions(
-    db: &Connection, agents: &[&str], version: Option<&str>, workspace: &str, name: String, linked: bool,
+    db: &Connection,
+    agents: &[&str],
+    version: Option<&str>,
+    workspace: &str,
+    name: String,
+    linked: bool,
 ) -> Result<Option<ProjectSessions>> {
     let predicate = if linked {
         "s.workspace_hash IN (SELECT value FROM json_each(?1))"
@@ -148,10 +172,17 @@ fn read_project_sessions(
         "SELECT DISTINCT agent_product FROM sessions s WHERE {predicate} ORDER BY agent_product",
     ))?;
     let discovered = if agents.is_empty() {
-        available.query_map([&workspace], |row| row.get::<_, String>(0))?
+        available
+            .query_map([&workspace], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
-    } else { Vec::new() };
-    let agents: Vec<_> = if agents.is_empty() { discovered.iter().map(String::as_str).collect() } else { agents.to_vec() };
+    } else {
+        Vec::new()
+    };
+    let agents: Vec<_> = if agents.is_empty() {
+        discovered.iter().map(String::as_str).collect()
+    } else {
+        agents.to_vec()
+    };
     let mut statement = db.prepare(&format!(
         "SELECT {columns}, (SELECT substr(m.raw_content,-3000) FROM memories m
              WHERE m.source_session_id=s.session_id AND m.id LIKE 'history-%'
@@ -178,20 +209,35 @@ fn read_project_sessions(
         sessions.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
     }
     if !discovered.is_empty() {
-        sessions.sort_by_key(|item| (std::cmp::Reverse(item.session.last_active_at), item.session.session_id.clone()));
+        sessions.sort_by_key(|item| {
+            (
+                std::cmp::Reverse(item.session.last_active_at),
+                item.session.session_id.clone(),
+            )
+        });
     }
     if linked {
         return Ok((!sessions.is_empty()).then_some(ProjectSessions { name, sessions }));
     }
-    let name = sessions.first().and_then(|item| item.session.workspace_path.as_deref())
-        .and_then(|path| path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
-        .map(str::to_owned).unwrap_or(name);
+    let name = sessions
+        .first()
+        .and_then(|item| item.session.workspace_path.as_deref())
+        .and_then(|path| {
+            path.trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+        })
+        .map(str::to_owned)
+        .unwrap_or(name);
     Ok(Some(ProjectSessions { name, sessions }))
 }
 
 fn last_history_answer(history: &str) -> Option<&str> {
     let (_, answer) = history.rsplit_once("\n\n助手\n")?;
-    let answer = answer.split_once("\n\n用户\n").map_or(answer, |(answer, _)| answer).trim();
+    let answer = answer
+        .split_once("\n\n用户\n")
+        .map_or(answer, |(answer, _)| answer)
+        .trim();
     (!answer.is_empty()).then_some(answer)
 }
 
@@ -217,7 +263,12 @@ mod project_tests {
             ("w", "workbuddy", "E:/projects/ledger", "1.2.0"),
             ("p", "pi", "E:/projects/ledger", "1.2.0"),
             ("other", "codex", "E:/projects/ledger", "1.3.0"),
-            ("worktree", "workbuddy", "E:/projects/ledger/.workbuddy/build/workbuddy", "1.2.0"),
+            (
+                "worktree",
+                "workbuddy",
+                "E:/projects/ledger/.workbuddy/build/workbuddy",
+                "1.2.0",
+            ),
         ] {
             db.execute(
                 "INSERT INTO sessions(session_id,agent_product,workspace_path,mission,rolling_digest,started_at,last_active_at)
@@ -225,25 +276,67 @@ mod project_tests {
                 params![id, agent, path, version],
             ).unwrap();
         }
-        let result = project_sessions(&db, "Ledger 1.2.0 Codex、WorkBuddy 和 Pi 交接进展",
-            &["codex", "workbuddy", "pi"], Some("1.2.0"), None).unwrap().unwrap();
+        let result = project_sessions(
+            &db,
+            "Ledger 1.2.0 Codex、WorkBuddy 和 Pi 交接进展",
+            &["codex", "workbuddy", "pi"],
+            Some("1.2.0"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(result.name, "ledger");
-        let ids: Vec<_> = result.sessions.iter().map(|item| item.session.session_id.as_str()).collect();
+        let ids: Vec<_> = result
+            .sessions
+            .iter()
+            .map(|item| item.session.session_id.as_str())
+            .collect();
         assert_eq!(ids, vec!["c", "w", "p"]);
-        let implicit = project_sessions(&db, "这两天我们都推进了什么？", &[], None, Some("E:\\Projects\\Ledger")).unwrap().unwrap();
+        let implicit = project_sessions(
+            &db,
+            "这两天我们都推进了什么？",
+            &[],
+            None,
+            Some("E:\\Projects\\Ledger"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(implicit.name, "ledger");
-        assert!(project_sessions(&db, "Ledger 最近谁在做什么？", &[], None, Some("E:/Projects/Other")).unwrap().is_none());
-        assert!(project_sessions(&db, "这是 Redis 抖动的进展吗？", &[], None, Some("E:/Projects/Ledger")).unwrap().is_none());
+        assert!(project_sessions(
+            &db,
+            "Ledger 最近谁在做什么？",
+            &[],
+            None,
+            Some("E:/Projects/Other")
+        )
+        .unwrap()
+        .is_none());
+        assert!(project_sessions(
+            &db,
+            "这是 Redis 抖动的进展吗？",
+            &[],
+            None,
+            Some("E:/Projects/Ledger")
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]
     fn progress_tail_only_follows_same_project_updates_and_topic_evidence() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();
-        db.execute_batch(include_str!("quality_schema.sql")).unwrap();
-        for (id, workspace, at) in [("anchor","same",10),("unrelated","same",12),
-            ("wrong","other",16),("next","same",18),("replacement","same",20),("single","same",21),("ranked","same",22)]
-        {
+        db.execute_batch(include_str!("quality_schema.sql"))
+            .unwrap();
+        for (id, workspace, at) in [
+            ("anchor", "same", 10),
+            ("unrelated", "same", 12),
+            ("wrong", "other", 16),
+            ("next", "same", 18),
+            ("replacement", "same", 20),
+            ("single", "same", 21),
+            ("ranked", "same", 22),
+        ] {
             db.execute(
                 "INSERT INTO memories(id,compact_code,compact_line,content_sha256,scope,workspace_hash,
                    source_agent,last_accessed_at,created_at,updated_at)
@@ -251,28 +344,64 @@ mod project_tests {
                 params![id, workspace, at],
             ).unwrap();
         }
-        db.execute("INSERT INTO cues(id,term,norm_term,degree,created_at)
-            VALUES('exact','历史修复','历史修复',2,1)", []).unwrap();
+        db.execute(
+            "INSERT INTO cues(id,term,norm_term,degree,created_at)
+            VALUES('exact','历史修复','历史修复',2,1)",
+            [],
+        )
+        .unwrap();
         for id in ["anchor", "single", "wrong"] {
-            db.execute("INSERT INTO synapses(src_type,src_id,dst_type,dst_id,edge_type,updated_at)
-                VALUES('memory',?1,'cue','exact','contains',1)", [id]).unwrap();
+            db.execute(
+                "INSERT INTO synapses(src_type,src_id,dst_type,dst_id,edge_type,updated_at)
+                VALUES('memory',?1,'cue','exact','contains',1)",
+                [id],
+            )
+            .unwrap();
         }
         for cue in ["memory-archive", "retention-policy"] {
-            db.execute("INSERT INTO cues(id,term,norm_term,degree,created_at) VALUES(?1,?1,?1,4,1)", [cue]).unwrap();
-            for id in ["anchor","next","wrong"] {
-                db.execute("INSERT INTO synapses(src_type,src_id,dst_type,dst_id,edge_type,updated_at)
-                    VALUES('memory',?1,'cue',?2,'contains',1)", params![id,cue]).unwrap();
+            db.execute(
+                "INSERT INTO cues(id,term,norm_term,degree,created_at) VALUES(?1,?1,?1,4,1)",
+                [cue],
+            )
+            .unwrap();
+            for id in ["anchor", "next", "wrong"] {
+                db.execute(
+                    "INSERT INTO synapses(src_type,src_id,dst_type,dst_id,edge_type,updated_at)
+                    VALUES('memory',?1,'cue',?2,'contains',1)",
+                    params![id, cue],
+                )
+                .unwrap();
             }
         }
         db.execute("INSERT INTO memory_replacements(old_memory_id,new_memory_id,relation,evidence,created_at)
             VALUES('anchor','replacement','update','fixture',20)", []).unwrap();
-        db.execute("UPDATE memories SET compact_line='后续补齐历史修复说明。' WHERE id='ranked'", []).unwrap();
-        let result = super::progress_tail(&db, "anchor", "继续核对", &["ranked"], 30).unwrap().unwrap();
-        assert_eq!(result.records.iter().map(|r| (r.memory_id.as_str(),r.replaced_prior))
-            .collect::<Vec<_>>(), [("next",false),("replacement",true)]);
-        let explicit = super::progress_tail(&db, "anchor", "历史修复到哪一步了？", &["ranked"], 30).unwrap().unwrap();
-        assert_eq!(explicit.records.iter().map(|record| record.memory_id.as_str())
-            .collect::<Vec<_>>(), ["next", "replacement", "single", "ranked"]);
+        db.execute(
+            "UPDATE memories SET compact_line='后续补齐历史修复说明。' WHERE id='ranked'",
+            [],
+        )
+        .unwrap();
+        let result = super::progress_tail(&db, "anchor", "继续核对", &["ranked"], 30)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result
+                .records
+                .iter()
+                .map(|r| (r.memory_id.as_str(), r.replaced_prior))
+                .collect::<Vec<_>>(),
+            [("next", false), ("replacement", true)]
+        );
+        let explicit = super::progress_tail(&db, "anchor", "历史修复到哪一步了？", &["ranked"], 30)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            explicit
+                .records
+                .iter()
+                .map(|record| record.memory_id.as_str())
+                .collect::<Vec<_>>(),
+            ["next", "replacement", "single", "ranked"]
+        );
     }
 }
 
@@ -294,13 +423,15 @@ pub(crate) fn recall_origins<'a>(
     ))?;
     let mut origins = HashMap::new();
     for id in memory_ids {
-        let origin = statement.query_row([id], |row| {
-            let session_id: Option<String> = row.get(0)?;
-            Ok(RecallOrigin {
-                session: session_id.map(|_| indexed_session(row)).transpose()?,
-                wiki_slug: row.get(11)?,
+        let origin = statement
+            .query_row([id], |row| {
+                let session_id: Option<String> = row.get(0)?;
+                Ok(RecallOrigin {
+                    session: session_id.map(|_| indexed_session(row)).transpose()?,
+                    wiki_slug: row.get(11)?,
+                })
             })
-        }).optional()?;
+            .optional()?;
         if let Some(origin) = origin {
             origins.insert(id.to_owned(), origin);
         }
@@ -309,13 +440,23 @@ pub(crate) fn recall_origins<'a>(
 }
 
 pub(crate) fn progress_tail(
-    db: &Connection, anchor: &str, query: &str, ranked_ids: &[&str], now: i64,
+    db: &Connection,
+    anchor: &str,
+    query: &str,
+    ranked_ids: &[&str],
+    now: i64,
 ) -> Result<Option<ProgressTail>> {
-    let Some((workspace, recorded)) = db.query_row(
-        "SELECT workspace_hash,created_at FROM memories
+    let Some((workspace, recorded)) = db
+        .query_row(
+            "SELECT workspace_hash,created_at FROM memories
          WHERE id=?1 AND scope='project' AND workspace_hash IS NOT NULL",
-        [anchor], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-    ).optional()? else { return Ok(None); };
+            [anchor],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
     let mut statement = db.prepare(
         "WITH RECURSIVE replaced(id,depth) AS (
            SELECT ?1,0
@@ -358,28 +499,54 @@ pub(crate) fn progress_tail(
     )?;
     let ranked_ids = serde_json::to_string(ranked_ids)?;
     let mut records = Vec::new();
-    let rows = statement.query_map(params![anchor, workspace, recorded, now, query, ranked_ids, EXTRACTED_EVIDENCE_MARKER], |row| {
-        let line: String = row.get(4)?;
-        let session: Option<String> = row.get(2)?;
-        let evidence: Option<String> = row.get(6)?;
-        if older_note_is_session_local("project", &line, evidence.as_deref(), session.is_some()) {
-            return Ok(None);
-        }
-        Ok(Some(ProgressRecord {
-            memory_id: row.get(0)?,
-            source_agent: row.get(1)?,
-            source_session_id: session,
-            recorded_at: row.get(3)?,
-            fact: redact(crate::collector::memory_gate::fact_text(&line)).chars().take(240).collect(),
-            replaced_prior: row.get(5)?,
-        }))
-    })?;
+    let rows = statement.query_map(
+        params![
+            anchor,
+            workspace,
+            recorded,
+            now,
+            query,
+            ranked_ids,
+            EXTRACTED_EVIDENCE_MARKER
+        ],
+        |row| {
+            let line: String = row.get(4)?;
+            let session: Option<String> = row.get(2)?;
+            let evidence: Option<String> = row.get(6)?;
+            if older_note_is_session_local("project", &line, evidence.as_deref(), session.is_some())
+            {
+                return Ok(None);
+            }
+            Ok(Some(ProgressRecord {
+                memory_id: row.get(0)?,
+                source_agent: row.get(1)?,
+                source_session_id: session,
+                recorded_at: row.get(3)?,
+                fact: redact(crate::collector::memory_gate::fact_text(&line))
+                    .chars()
+                    .take(240)
+                    .collect(),
+                replaced_prior: row.get(5)?,
+            }))
+        },
+    )?;
     for row in rows {
-        if let Some(record) = row? { records.push(record); }
-        if records.len() == 4 { break; }
+        if let Some(record) = row? {
+            records.push(record);
+        }
+        if records.len() == 4 {
+            break;
+        }
     }
-    records.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at).then_with(|| a.memory_id.cmp(&b.memory_id)));
-    Ok(Some(ProgressTail { anchor_memory_id: anchor.to_owned(), records }))
+    records.sort_by(|a, b| {
+        a.recorded_at
+            .cmp(&b.recorded_at)
+            .then_with(|| a.memory_id.cmp(&b.memory_id))
+    });
+    Ok(Some(ProgressTail {
+        anchor_memory_id: anchor.to_owned(),
+        records,
+    }))
 }
 
 const LIMIT: usize = 30;
@@ -440,7 +607,11 @@ mod activity_tests {
     fn recent_activity_limits_per_project_before_selecting_across_agents() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();
-        db.execute("ALTER TABLE ingest_cursors ADD COLUMN parse_ok_count INTEGER NOT NULL DEFAULT 0", []).unwrap();
+        db.execute(
+            "ALTER TABLE ingest_cursors ADD COLUMN parse_ok_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .unwrap();
         for (id, agent, path, seen_at) in [
             ("c1", "codex", "E:/Workspace/One/", 145),
             ("c2", "codex", "e:\\workspace\\one", 144),
@@ -462,7 +633,10 @@ mod activity_tests {
              VALUES ('rollout.jsonl','codex','c1',145,1)", [],
         ).unwrap();
         let items = recent_sessions(&db, 100, 150, 4).unwrap();
-        let ids: Vec<_> = items.iter().map(|row| row.indexed.session.session_id.as_str()).collect();
+        let ids: Vec<_> = items
+            .iter()
+            .map(|row| row.indexed.session.session_id.as_str())
+            .collect();
         assert_eq!(ids, ["c1", "w1", "p1", "c3"]);
         assert!(items[0].observed_by_collector);
         assert!(!items[1].observed_by_collector);
@@ -482,7 +656,7 @@ pub(crate) fn overview(
     search_overview(db, agent, term, offset, false, &[], false, None)
 }
 
-#[path="session_filter.rs"]
+#[path = "session_filter.rs"]
 mod session_filter;
 pub(crate) use session_filter::SessionFilter;
 
@@ -497,8 +671,8 @@ pub(crate) fn search_overview(
     background: bool,
     filter: Option<&str>,
 ) -> Result<ChainOverview> {
-    let coverage = session_filter::predicate(1,filter.is_some());
-    let scoped = session_filter::predicate(11,filter.is_some());
+    let coverage = session_filter::predicate(1, filter.is_some());
+    let scoped = session_filter::predicate(11, filter.is_some());
     let visible = if background { "1" } else { PRIMARY_SESSION };
     let mut agents = db.prepare(&format!(
         "SELECT agent_product,COUNT(*),MAX(last_active_at) FROM sessions s WHERE {visible} AND {HAS_NATIVE_SESSION} AND {coverage}
@@ -541,7 +715,22 @@ pub(crate) fn search_overview(
     let name_phrase = super::transcript_search::search_phrase(&name_term);
     let native_titles = serde_json::to_string(native_titles)?;
     let mut sessions = statement
-        .query_map(params![agent, term, LIMIT + 1, offset, phrase, short_query, names_only, native_titles, name_phrase, name_term, filter], indexed_session)?
+        .query_map(
+            params![
+                agent,
+                term,
+                LIMIT + 1,
+                offset,
+                phrase,
+                short_query,
+                names_only,
+                native_titles,
+                name_phrase,
+                name_term,
+                filter
+            ],
+            indexed_session,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_offset = (sessions.len() > LIMIT).then_some(offset + LIMIT);
     sessions.truncate(LIMIT);
@@ -556,7 +745,8 @@ pub(super) const CURSOR_TRANSCRIPT_SOURCE: &str = "(i.session_id LIKE 'cursor:%'
     AND replace(i.source_path, char(92), '/') LIKE
         '%/agent-transcripts/' || substr(i.session_id, 8) || '/' || substr(i.session_id, 8) || '.jsonl')";
 
-pub(super) const PRIMARY_SESSION: &str = "(s.agent_product!='codex' OR NOT amem_background(s.session_id))";
+pub(super) const PRIMARY_SESSION: &str =
+    "(s.agent_product!='codex' OR NOT amem_background(s.session_id))";
 
 pub(super) const HAS_NATIVE_SESSION: &str = "(s.agent_product NOT IN ('openclaw','hermes','zcode','mimo-code','minimax-code','qclaw','qwen-work') OR EXISTS (
        SELECT 1 FROM external_session_sources e WHERE e.session_id=s.session_id AND e.active=1
@@ -618,30 +808,43 @@ pub(crate) fn session_chain(
          ORDER BY m.created_at DESC,m.id LIMIT ?2 OFFSET ?3",
     )?;
     let mut memories = statement
-        .query_map(params![id, LIMIT + 1, offset, super::sqlite::TURN_ANNOTATION_PREFIX, EXTRACTED_EVIDENCE_MARKER,
-            crate::wiki::parser::session_wiki_slug(id)], |r| {
-            let note = r.get::<_, Option<String>>(8)?.as_deref().and_then(super::sqlite::TurnAnnotation::from_raw);
-            let mut line: String = r.get(1)?;
-            let scope: String = r.get(9)?;
-            let evidence: Option<String> = r.get(10)?;
-            if older_note_is_session_local(&scope, &line, evidence.as_deref(), true) {
-                mark_session_scope(&mut line);
-            }
-            Ok(ChainMemory {
-                valid_from: r.get(11)?, valid_to: r.get(12)?,
-                id: r.get(0)?,
-                line,
-                status: r.get(2)?,
-                created_at: r.get(3)?,
-                wiki_slug: r.get(4)?,
-                wiki_title: r.get(5)?,
-                replaced_by: r.get(6)?,
-                replacement_session: r.get(7)?,
-                source_turn_index: note.as_ref().map(|note| note.turn_index),
-                source_evidence: note.as_ref().map(|note| note.evidence.clone()),
-                note_text: note.map(|note| note.text),
-            })
-        })?
+        .query_map(
+            params![
+                id,
+                LIMIT + 1,
+                offset,
+                super::sqlite::TURN_ANNOTATION_PREFIX,
+                EXTRACTED_EVIDENCE_MARKER,
+                crate::wiki::parser::session_wiki_slug(id)
+            ],
+            |r| {
+                let note = r
+                    .get::<_, Option<String>>(8)?
+                    .as_deref()
+                    .and_then(super::sqlite::TurnAnnotation::from_raw);
+                let mut line: String = r.get(1)?;
+                let scope: String = r.get(9)?;
+                let evidence: Option<String> = r.get(10)?;
+                if older_note_is_session_local(&scope, &line, evidence.as_deref(), true) {
+                    mark_session_scope(&mut line);
+                }
+                Ok(ChainMemory {
+                    valid_from: r.get(11)?,
+                    valid_to: r.get(12)?,
+                    id: r.get(0)?,
+                    line,
+                    status: r.get(2)?,
+                    created_at: r.get(3)?,
+                    wiki_slug: r.get(4)?,
+                    wiki_title: r.get(5)?,
+                    replaced_by: r.get(6)?,
+                    replacement_session: r.get(7)?,
+                    source_turn_index: note.as_ref().map(|note| note.turn_index),
+                    source_evidence: note.as_ref().map(|note| note.evidence.clone()),
+                    note_text: note.map(|note| note.text),
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_offset = (memories.len() > LIMIT).then_some(offset + LIMIT);
     memories.truncate(LIMIT);
@@ -669,9 +872,11 @@ fn session_columns(db: &Connection) -> rusqlite::Result<String> {
     // A single session can contain millions of rows. Keep exact counts for
     // small collections and expose a lower bound instead of a false total.
     let count = if super::sqlite::bounded::oversized(db)? {
-        format!("(SELECT NULLIF(COUNT(*),{SESSION_COUNT_LIMIT}) FROM
+        format!(
+            "(SELECT NULLIF(COUNT(*),{SESSION_COUNT_LIMIT}) FROM
             (SELECT 1 FROM memories WHERE source_session_id=s.session_id AND status!='archived'
-             LIMIT {SESSION_COUNT_LIMIT}))")
+             LIMIT {SESSION_COUNT_LIMIT}))"
+        )
     } else {
         "(SELECT COUNT(*) FROM memories WHERE source_session_id=s.session_id AND status!='archived')".into()
     };

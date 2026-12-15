@@ -1,22 +1,27 @@
 mod sample;
 
-use super::{local_source, Api};
 use super::cost::{input_budget, Estimate, DEFAULT_INPUT_BUDGET};
+use super::{local_source, Api};
 use crate::collector::{
     adapters::{self, TranscriptTurn},
     extractor::{estimate_extraction, extraction_prompt, process, Window, MAX_CHUNKS},
 };
 use crate::config::{data_dir, sha256_hex, workspace_hash};
 use crate::daemon::server::{execute_consolidation, AppState};
-use crate::embedding::openai_compat::{input_budget_denied, task_llm_usage, with_llm_budget, INPUT_BUDGET_REACHED, LlmClient, LlmUsage};
+use crate::embedding::openai_compat::{
+    input_budget_denied, task_llm_usage, with_llm_budget, LlmClient, LlmUsage, INPUT_BUDGET_REACHED,
+};
 use crate::engine::graph::NeuronGraph;
 use crate::prompts::PromptSource;
 use crate::protocol::types::{
     ConsolidateRequest, SaveSessionAnnotation, SaveSessionWiki, SessionOrganizationAction,
-    SessionOrganizationRequest, SessionOrganizationTarget, SessionSummary, SESSION_ORGANIZATION_PATH,
-    SESSION_SAVE_ANNOTATION_PATH, SESSION_SAVE_WIKI_PATH,
+    SessionOrganizationRequest, SessionOrganizationTarget, SessionSummary,
+    SESSION_ORGANIZATION_PATH, SESSION_SAVE_ANNOTATION_PATH, SESSION_SAVE_WIKI_PATH,
 };
-use crate::wiki::{distiller::{organize_session_wiki, WikiProgress}, parser::session_wiki_slug};
+use crate::wiki::{
+    distiller::{organize_session_wiki, WikiProgress},
+    parser::session_wiki_slug,
+};
 use anyhow::{ensure, Result};
 use axum::{
     extract::{Query, State},
@@ -102,45 +107,88 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/personal/annotations", get(status).post(start))
         .route("/v1/personal/annotations/stop", post(stop))
-        .route("/v1/personal/annotations/sample", get(sample_info).post(sample_start))
-        .route("/v1/personal/wiki-organization", get(library_status).post(library_start))
-        .route(SESSION_ORGANIZATION_PATH, get(session_status).post(session_start))
+        .route(
+            "/v1/personal/annotations/sample",
+            get(sample_info).post(sample_start),
+        )
+        .route(
+            "/v1/personal/wiki-organization",
+            get(library_status).post(library_start),
+        )
+        .route(
+            SESSION_ORGANIZATION_PATH,
+            get(session_status).post(session_start),
+        )
         .route(SESSION_SAVE_ANNOTATION_PATH, post(save_agent_annotation))
         .route(SESSION_SAVE_WIKI_PATH, post(save_agent_wiki))
 }
 
 async fn library_status(Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
     let job = jobs.0.lock().map_err(|_| unavailable())?;
-    let local = job.status.action == SessionOrganizationAction::Wiki && job.status.session_id.is_none();
-    Ok(Json(json!({"job": local.then_some(&job.status), "busy": job.status.running})))
+    let local =
+        job.status.action == SessionOrganizationAction::Wiki && job.status.session_id.is_none();
+    Ok(Json(
+        json!({"job": local.then_some(&job.status), "busy": job.status.running}),
+    ))
 }
 
 async fn library_start(
-    State(state): State<AppState>, Extension(jobs): Extension<Jobs>, Json(request): Json<Request>,
+    State(state): State<AppState>,
+    Extension(jobs): Extension<Jobs>,
+    Json(request): Json<Request>,
 ) -> Api<(StatusCode, Json<Value>)> {
     let budget = input_budget(request.max_input_tokens_budget, DEFAULT_INPUT_BUDGET)?;
     if !request.dry_run && !request.confirm_all {
-        return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm library Wiki organization first"));
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            "Confirm library Wiki organization first",
+        ));
     }
     if request.dry_run {
         let preview = tokio::task::spawn_blocking(move || -> Result<_> {
-            let (wiki_requests, wiki_tokens) = crate::wiki::distiller::estimate_library_wiki(&state.cfg, &state.store, &state.llm)?;
-            let (compact_requests, compact_tokens) = crate::engine::consolidator::estimate_compaction(&state.store, &state.llm)?;
-            let requests = if state.llm.is_configured() { wiki_requests + compact_requests } else { 0 };
-            let tokens = if state.llm.is_configured() { wiki_tokens + compact_tokens } else { 0 };
+            let (wiki_requests, wiki_tokens) = crate::wiki::distiller::estimate_library_wiki(
+                &state.cfg,
+                &state.store,
+                &state.llm,
+            )?;
+            let (compact_requests, compact_tokens) =
+                crate::engine::consolidator::estimate_compaction(&state.store, &state.llm)?;
+            let requests = if state.llm.is_configured() {
+                wiki_requests + compact_requests
+            } else {
+                0
+            };
+            let tokens = if state.llm.is_configured() {
+                wiki_tokens + compact_tokens
+            } else {
+                0
+            };
             Ok(Estimate {
-                requests_min: 0, requests_max: requests,
-                estimated_input_tokens_max: tokens, ..Default::default()
-            }.preview(&state.llm, budget))
-        }).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
-        return Ok((StatusCode::OK, Json(serde_json::to_value(preview).map_err(|_| unavailable())?)));
+                requests_min: 0,
+                requests_max: requests,
+                estimated_input_tokens_max: tokens,
+                ..Default::default()
+            }
+            .preview(&state.llm, budget))
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::to_value(preview).map_err(|_| unavailable())?),
+        ));
     }
     {
         let mut job = jobs.0.lock().map_err(|_| unavailable())?;
         if job.status.running {
             return Err((StatusCode::CONFLICT, "Another organization job is running"));
         }
-        job.status = Progress { action: SessionOrganizationAction::Wiki, running: true, ..Progress::default() };
+        job.status = Progress {
+            action: SessionOrganizationAction::Wiki,
+            running: true,
+            ..Progress::default()
+        };
     }
     tokio::spawn(with_llm_budget(Some(budget), async move {
         let progress = |progress: &WikiProgress| {
@@ -148,13 +196,28 @@ async fn library_start(
             job.status.wiki_progress = Some(progress.clone());
             job.status.usage = task_llm_usage();
         };
-        let result = execute_consolidation(&state, ConsolidateRequest { compact: true, distill: true }, Some(&progress)).await;
+        let result = execute_consolidation(
+            &state,
+            ConsolidateRequest {
+                compact: true,
+                distill: true,
+            },
+            Some(&progress),
+        )
+        .await;
         let mut job = jobs.0.lock().expect("Wiki organization lock");
         job.status.running = false;
         job.status.usage = task_llm_usage();
-        job.status.outcome = Some(if input_budget_denied() { "budget_paused" }
-            else if result.is_ok() { "completed" } else { "failed" });
-        if let Ok(result) = result { job.status.completed = result.distilled_wikis; }
+        job.status.outcome = Some(if input_budget_denied() {
+            "budget_paused"
+        } else if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        });
+        if let Ok(result) = result {
+            job.status.completed = result.distilled_wikis;
+        }
     }));
     Ok((StatusCode::ACCEPTED, Json(json!({"started": true}))))
 }
@@ -207,30 +270,60 @@ struct Sample {
 const SAMPLE_CANDIDATES: usize = 24;
 
 fn sample_rows(state: &AppState, limit: usize) -> Api<Vec<SessionSummary>> {
-    Ok(state.store.recent_annotation_sessions(None, SAMPLE_CANDIDATES as i64).map_err(|_| unavailable())?
-        .into_iter().filter(|row| local_source(state, &row.session_id).is_some())
-        .take(limit).collect())
+    Ok(state
+        .store
+        .recent_annotation_sessions(None, SAMPLE_CANDIDATES as i64)
+        .map_err(|_| unavailable())?
+        .into_iter()
+        .filter(|row| local_source(state, &row.session_id).is_some())
+        .take(limit)
+        .collect())
 }
 
-async fn sample_info(State(state): State<AppState>, Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
+async fn sample_info(
+    State(state): State<AppState>,
+    Extension(jobs): Extension<Jobs>,
+) -> Api<Json<Value>> {
     let rows = sample_rows(&state, sample::LIMIT)?;
     let progress = jobs.0.lock().map_err(|_| unavailable())?.status.clone();
-    let ready = LlmClient::for_confirmed_extraction(&state.cfg).is_ok_and(|model| model.can_extract_sessions());
-    Ok(Json(json!({"sessions":rows.len(), "model_ready":ready, "progress":progress})))
+    let ready = LlmClient::for_confirmed_extraction(&state.cfg)
+        .is_ok_and(|model| model.can_extract_sessions());
+    Ok(Json(
+        json!({"sessions":rows.len(), "model_ready":ready, "progress":progress}),
+    ))
 }
 
 async fn sample_start(
-    State(state): State<AppState>, Extension(jobs): Extension<Jobs>, Json(sample): Json<Sample>,
+    State(state): State<AppState>,
+    Extension(jobs): Extension<Jobs>,
+    Json(sample): Json<Sample>,
 ) -> Api<(StatusCode, Json<Value>)> {
     if sample.confirm != sample.selection.is_some() {
-        return Err((StatusCode::PRECONDITION_REQUIRED, "Preview the sample and confirm its selection"));
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            "Preview the sample and confirm its selection",
+        ));
     }
-    start_annotation(state, jobs, Request {
-        session_id: None, confirm_all: false, dry_run: !sample.confirm, max_input_tokens_budget: Some(sample::BUDGET),
-    }, Some(sample)).await
+    start_annotation(
+        state,
+        jobs,
+        Request {
+            session_id: None,
+            confirm_all: false,
+            dry_run: !sample.confirm,
+            max_input_tokens_budget: Some(sample::BUDGET),
+        },
+        Some(sample),
+    )
+    .await
 }
 
-async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample: Option<Sample>) -> Api<(StatusCode, Json<Value>)> {
+async fn start_annotation(
+    state: AppState,
+    jobs: Jobs,
+    request: Request,
+    sample: Option<Sample>,
+) -> Api<(StatusCode, Json<Value>)> {
     if request
         .session_id
         .as_deref()
@@ -238,7 +331,8 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid session"));
     }
-    if sample.is_none() && !request.dry_run && request.session_id.is_none() && !request.confirm_all {
+    if sample.is_none() && !request.dry_run && request.session_id.is_none() && !request.confirm_all
+    {
         return Err((
             StatusCode::PRECONDITION_REQUIRED,
             "Confirm full-library model usage first",
@@ -247,7 +341,10 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
     let mut sessions = if sample.is_some() {
         sample_rows(&state, SAMPLE_CANDIDATES)?
     } else {
-        state.store.annotation_sessions(request.session_id.as_deref()).map_err(|_| unavailable())?
+        state
+            .store
+            .annotation_sessions(request.session_id.as_deref())
+            .map_err(|_| unavailable())?
     };
     if sessions.is_empty()
         || request
@@ -263,11 +360,18 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
         let mut keys = std::collections::HashMap::new();
         sessions.sort_by_cached_key(|session| {
             let next = keys.len();
-            session.workspace_path.as_ref().map(|path| *keys.entry(path.replace('\\', "/")).or_insert(next)).unwrap_or(usize::MAX)
+            session
+                .workspace_path
+                .as_ref()
+                .map(|path| *keys.entry(path.replace('\\', "/")).or_insert(next))
+                .unwrap_or(usize::MAX)
         });
     }
     let mut config = state.cfg.clone();
-    let extraction = config.collector.extraction_llm.get_or_insert_with(|| config.llm.clone());
+    let extraction = config
+        .collector
+        .extraction_llm
+        .get_or_insert_with(|| config.llm.clone());
     extraction.timeout_ms = extraction.timeout_ms.max(90_000);
     let model = LlmClient::for_confirmed_extraction(&config)
         .ok()
@@ -282,7 +386,9 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
         let worker = state.clone();
         let ((selected, estimate), model) = tokio::task::spawn_blocking(move || {
             (sample::plan(&worker, &model, sessions, budget), model)
-        }).await.map_err(|_| unavailable())?;
+        })
+        .await
+        .map_err(|_| unavailable())?;
         let target = model.configuration();
         let rows: Vec<_> = selected.iter().map(|(row, scope)| json!({
             "id":row.session_id, "agent":row.agent_product, "title":row.mission.chars().take(96).collect::<String>(),
@@ -290,12 +396,24 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
             "processed_turns":scope.start, "sample_turns":scope.end - scope.start,
         })).collect();
         let scopes: Vec<_> = selected.iter().map(|(_, scope)| scope).collect();
-        let key = sha256_hex(&json!([
-            target.base_url, target.model, budget, extraction_prompt(&model), rows, scopes
-        ]).to_string());
+        let key = sha256_hex(
+            &json!([
+                target.base_url,
+                target.model,
+                budget,
+                extraction_prompt(&model),
+                rows,
+                scopes
+            ])
+            .to_string(),
+        );
         if !sample.confirm {
-            let mut value = serde_json::to_value(estimate.preview(&model, budget)).map_err(|_| unavailable())?;
-            value["destination"] = json!(reqwest::Url::parse(&target.base_url).map_err(|_| unavailable())?.origin().ascii_serialization());
+            let mut value = serde_json::to_value(estimate.preview(&model, budget))
+                .map_err(|_| unavailable())?;
+            value["destination"] = json!(reqwest::Url::parse(&target.base_url)
+                .map_err(|_| unavailable())?
+                .origin()
+                .ascii_serialization());
             value["selected"] = json!(rows);
             value["selection_status"] = json!(if selected.is_empty() {
                 "empty"
@@ -304,18 +422,35 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
             } else {
                 "complete"
             });
-            if !selected.is_empty() { value["selection"] = json!(key); }
+            if !selected.is_empty() {
+                value["selection"] = json!(key);
+            }
             return Ok((StatusCode::OK, Json(value)));
         }
         if selected.is_empty() || sample.selection.as_deref() != Some(key.as_str()) {
-            return Err((StatusCode::CONFLICT, "The sessions or model changed. Preview again."));
+            return Err((
+                StatusCode::CONFLICT,
+                "The sessions or model changed. Preview again.",
+            ));
         }
-        (selected.into_iter().map(|(row, scope)| (row, Some(scope))).collect(), model)
+        (
+            selected
+                .into_iter()
+                .map(|(row, scope)| (row, Some(scope)))
+                .collect(),
+            model,
+        )
     } else {
         if request.dry_run {
-            let preview = tokio::task::spawn_blocking(move || estimate_annotations(&state, &model, &sessions).preview(&model, budget))
-                .await.map_err(|_| unavailable())?;
-            return Ok((StatusCode::OK, Json(serde_json::to_value(preview).map_err(|_| unavailable())?)));
+            let preview = tokio::task::spawn_blocking(move || {
+                estimate_annotations(&state, &model, &sessions).preview(&model, budget)
+            })
+            .await
+            .map_err(|_| unavailable())?;
+            return Ok((
+                StatusCode::OK,
+                Json(serde_json::to_value(preview).map_err(|_| unavailable())?),
+            ));
         }
         (sessions.into_iter().map(|row| (row, None)).collect(), model)
     };
@@ -333,17 +468,29 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample:
         };
         job.keep_running = Some(keep_running.clone());
     }
-    tokio::spawn(with_llm_budget(Some(budget), run(state, model, sessions, jobs, keep_running)));
+    tokio::spawn(with_llm_budget(
+        Some(budget),
+        run(state, model, sessions, jobs, keep_running),
+    ));
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
 fn checkpoint_path(session_id: &str, revision: Option<&str>) -> std::path::PathBuf {
-    let key = revision.map_or_else(|| sha256_hex(session_id), |revision| sha256_hex(&format!("{revision}:{session_id}")));
-    data_dir().join("annotation-checkpoints").join(format!("{key}.json"))
+    let key = revision.map_or_else(
+        || sha256_hex(session_id),
+        |revision| sha256_hex(&format!("{revision}:{session_id}")),
+    );
+    data_dir()
+        .join("annotation-checkpoints")
+        .join(format!("{key}.json"))
 }
 
 fn extraction_window(session: &SessionSummary, batch: &[TranscriptTurn]) -> Window {
-    let mut window = Window::new(session.session_id.clone(), session.agent_product.clone(), session.workspace_path.clone());
+    let mut window = Window::new(
+        session.session_id.clone(),
+        session.agent_product.clone(),
+        session.workspace_path.clone(),
+    );
     window.append(batch.iter().filter_map(|turn| {
         if turn.role == "user" {
             adapters::user_keyword_text(&turn.text).map(|text| (text, true))
@@ -354,8 +501,16 @@ fn extraction_window(session: &SessionSummary, batch: &[TranscriptTurn]) -> Wind
     window
 }
 
-fn estimate_annotations(state: &AppState, model: &LlmClient, sessions: &[SessionSummary]) -> Estimate {
-    let mut estimate = Estimate { chunks: Some(0), repeated_prefix_tokens: Some(0), ..Default::default() };
+fn estimate_annotations(
+    state: &AppState,
+    model: &LlmClient,
+    sessions: &[SessionSummary],
+) -> Estimate {
+    let mut estimate = Estimate {
+        chunks: Some(0),
+        repeated_prefix_tokens: Some(0),
+        ..Default::default()
+    };
     let prompt = extraction_prompt(model);
     let revision = model.prompt_source().read().annotation_revision();
     let mut input = 0u64;
@@ -367,21 +522,29 @@ fn estimate_annotations(state: &AppState, model: &LlmClient, sessions: &[Session
             let (processed, _) = resume_at(&checkpoint, &turns).unwrap_or_default();
             Some((processed, turns))
         });
-        let Some((processed, turns)) = remaining else { estimate.skipped += 1; continue };
+        let Some((processed, turns)) = remaining else {
+            estimate.skipped += 1;
+            continue;
+        };
         let count_before = estimate.requests_max;
         for batch in turns[processed..].chunks(MAX_CHUNKS) {
-            let (requests, tokens, chunks) = estimate_extraction(&prompt, &extraction_window(session, batch));
+            let (requests, tokens, chunks) =
+                estimate_extraction(&prompt, &extraction_window(session, batch));
             estimate.requests_max += requests;
             input = input.saturating_add(tokens);
             estimate.chunks = estimate.chunks.map(|total| total + chunks);
         }
-        if estimate.requests_max == count_before { estimate.skipped += 1; }
-        else { estimate.sessions += 1; }
+        if estimate.requests_max == count_before {
+            estimate.skipped += 1;
+        } else {
+            estimate.sessions += 1;
+        }
     }
     estimate.requests_min = estimate.requests_max;
     estimate.estimated_input_tokens_min = input;
     estimate.estimated_input_tokens_max = input;
-    estimate.repeated_prefix_tokens = Some((prompt.len() as u64).saturating_mul(estimate.requests_max));
+    estimate.repeated_prefix_tokens =
+        Some((prompt.len() as u64).saturating_mul(estimate.requests_max));
     estimate
 }
 
@@ -396,30 +559,51 @@ async fn stop(Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
 
 fn check_target(state: &AppState, target: &SessionOrganizationTarget) -> Api<()> {
     let id = target.session_id.trim();
-    if id.is_empty() || id.len() > 2048 || id != target.session_id
-        || target.workspace_path.as_ref().is_some_and(|path| path.len() > 2048 || path.trim().is_empty()) {
+    if id.is_empty()
+        || id.len() > 2048
+        || id != target.session_id
+        || target
+            .workspace_path
+            .as_ref()
+            .is_some_and(|path| path.len() > 2048 || path.trim().is_empty())
+    {
         return Err((StatusCode::BAD_REQUEST, "Specify exactly one valid session"));
     }
-    let detail = state.store.get_session_detail(id).map_err(|_| unavailable())?
+    let detail = state
+        .store
+        .get_session_detail(id)
+        .map_err(|_| unavailable())?
         .ok_or((StatusCode::NOT_FOUND, "Conversation not found"))?;
     if let Some(expected) = workspace_hash(target.workspace_path.as_deref()) {
-        if workspace_hash(detail.session.workspace_path.as_deref()).as_deref() != Some(expected.as_str()) {
-            return Err((StatusCode::NOT_FOUND, "Conversation belongs to another project"));
+        if workspace_hash(detail.session.workspace_path.as_deref()).as_deref()
+            != Some(expected.as_str())
+        {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "Conversation belongs to another project",
+            ));
         }
     }
     Ok(())
 }
 
 async fn save_agent_annotation(
-    State(state): State<AppState>, Json(request): Json<SaveSessionAnnotation>,
+    State(state): State<AppState>,
+    Json(request): Json<SaveSessionAnnotation>,
 ) -> Api<Json<Value>> {
     if !request.confirm {
-        return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm the annotation with the user before saving"));
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            "Confirm the annotation with the user before saving",
+        ));
     }
     check_target(&state, &request.target)?;
     let id = request.target.session_id;
     if local_source(&state, &id).is_some_and(|(adapter, _)| adapter == "claude-history") {
-        return Err((StatusCode::NOT_FOUND, "A full source transcript is required for turn annotations"));
+        return Err((
+            StatusCode::NOT_FOUND,
+            "A full source transcript is required for turn annotations",
+        ));
     }
     super::annotate_turn(
         State(state),
@@ -429,86 +613,154 @@ async fn save_agent_annotation(
             text: request.text,
             source_signature: request.source_signature,
         }),
-    ).await
+    )
+    .await
 }
 
 async fn save_agent_wiki(
-    State(state): State<AppState>, Json(request): Json<SaveSessionWiki>,
+    State(state): State<AppState>,
+    Json(request): Json<SaveSessionWiki>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     if !request.confirm {
-        return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm the Wiki draft with the user before saving".into()));
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            "Confirm the Wiki draft with the user before saving".into(),
+        ));
     }
-    check_target(&state, &request.target).map_err(|(status, message)| (status, message.to_owned()))?;
-    crate::wiki::editor::create_session_wiki(&state, request.target.session_id, request.content).await
+    check_target(&state, &request.target)
+        .map_err(|(status, message)| (status, message.to_owned()))?;
+    crate::wiki::editor::create_session_wiki(&state, request.target.session_id, request.content)
+        .await
 }
 
 async fn session_status(
-    State(state): State<AppState>, Extension(jobs): Extension<Jobs>, Query(target): Query<SessionOrganizationTarget>,
+    State(state): State<AppState>,
+    Extension(jobs): Extension<Jobs>,
+    Query(target): Query<SessionOrganizationTarget>,
 ) -> Api<Json<SessionStatus>> {
     check_target(&state, &target)?;
     let slug = session_wiki_slug(&target.session_id);
-    let (wiki_slug, deleted_wiki_slug) = match state.store.wiki_row(&slug, true).map_err(|_| unavailable())? {
+    let (wiki_slug, deleted_wiki_slug) = match state
+        .store
+        .wiki_row(&slug, true)
+        .map_err(|_| unavailable())?
+    {
         Some(wiki) if wiki.rel_path.starts_with(".amem-trash/") => (None, Some(wiki.slug)),
         Some(wiki) => (Some(wiki.slug), None),
         None => (None, None),
     };
     let progress = jobs.0.lock().map_err(|_| unavailable())?.status.clone();
     let busy = progress.running;
-    let job = (progress.session_id.as_deref() == Some(target.session_id.as_str())).then_some(progress);
-    Ok(Json(SessionStatus { job, busy, model_ready: state.llm.is_configured(), wiki_slug, deleted_wiki_slug }))
+    let job =
+        (progress.session_id.as_deref() == Some(target.session_id.as_str())).then_some(progress);
+    Ok(Json(SessionStatus {
+        job,
+        busy,
+        model_ready: state.llm.is_configured(),
+        wiki_slug,
+        deleted_wiki_slug,
+    }))
 }
 
 async fn session_start(
-    State(state): State<AppState>, Extension(jobs): Extension<Jobs>, Json(request): Json<SessionOrganizationRequest>,
+    State(state): State<AppState>,
+    Extension(jobs): Extension<Jobs>,
+    Json(request): Json<SessionOrganizationRequest>,
 ) -> Api<(StatusCode, Json<Value>)> {
     check_target(&state, &request.target)?;
     if !request.confirm && !request.dry_run {
-        return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm model usage for this conversation"));
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            "Confirm model usage for this conversation",
+        ));
     }
     let session_id = request.target.session_id;
     if request.action == SessionOrganizationAction::Annotations {
-        return start_annotation(state, jobs, Request { session_id: Some(session_id), confirm_all: false,
-            dry_run: request.dry_run, max_input_tokens_budget: request.max_input_tokens_budget }, None).await;
+        return start_annotation(
+            state,
+            jobs,
+            Request {
+                session_id: Some(session_id),
+                confirm_all: false,
+                dry_run: request.dry_run,
+                max_input_tokens_budget: request.max_input_tokens_budget,
+            },
+            None,
+        )
+        .await;
     }
     if !state.llm.is_configured() {
-        return Err((StatusCode::PRECONDITION_FAILED, "Enable a language model in settings"));
+        return Err((
+            StatusCode::PRECONDITION_FAILED,
+            "Enable a language model in settings",
+        ));
     }
     let budget = input_budget(request.max_input_tokens_budget, DEFAULT_INPUT_BUDGET)?;
     if request.dry_run {
-        let preview = crate::wiki::distiller::estimate_session_wiki(&state.cfg, &state.store, &state.llm, &session_id)
-            .map_err(|_| unavailable())?;
+        let preview = crate::wiki::distiller::estimate_session_wiki(
+            &state.cfg,
+            &state.store,
+            &state.llm,
+            &session_id,
+        )
+        .map_err(|_| unavailable())?;
         let count = u64::from(preview > 0);
-        let result = Estimate { sessions: usize::from(count > 0), requests_min: count, requests_max: count,
-            estimated_input_tokens_min: preview, estimated_input_tokens_max: preview, ..Default::default() };
-        return Ok((StatusCode::OK, Json(serde_json::to_value(result.preview(&state.llm, budget)).map_err(|_| unavailable())?)));
+        let result = Estimate {
+            sessions: usize::from(count > 0),
+            requests_min: count,
+            requests_max: count,
+            estimated_input_tokens_min: preview,
+            estimated_input_tokens_max: preview,
+            ..Default::default()
+        };
+        return Ok((
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(result.preview(&state.llm, budget))
+                    .map_err(|_| unavailable())?,
+            ),
+        ));
     }
     {
         let mut job = jobs.0.lock().map_err(|_| unavailable())?;
         if job.status.running {
             return Err((StatusCode::CONFLICT, "Another organization job is running"));
         }
-        job.status = Progress { action: SessionOrganizationAction::Wiki, running: true,
-            session_id: Some(session_id.clone()), total: 1, ..Progress::default() };
+        job.status = Progress {
+            action: SessionOrganizationAction::Wiki,
+            running: true,
+            session_id: Some(session_id.clone()),
+            total: 1,
+            ..Progress::default()
+        };
     }
-    tokio::spawn(with_llm_budget(Some(budget), run_session_wiki(state, jobs, session_id)));
+    tokio::spawn(with_llm_budget(
+        Some(budget),
+        run_session_wiki(state, jobs, session_id),
+    ));
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
 async fn run_session_wiki(state: AppState, jobs: Jobs, session_id: String) {
-    let (outcome, notes) = match organize_session_wiki(&state.cfg, &state.store, &state.llm, &session_id).await {
-        Ok(result) => (result.outcome, result.notes),
-        Err(error) if error.to_string().contains(INPUT_BUDGET_REACHED) => ("budget_paused", 0),
-        Err(error) => {
-            tracing::warn!(%error, "Session Wiki job failed");
-            ("failed", 0)
-        }
-    };
+    let (outcome, notes) =
+        match organize_session_wiki(&state.cfg, &state.store, &state.llm, &session_id).await {
+            Ok(result) => (result.outcome, result.notes),
+            Err(error) if error.to_string().contains(INPUT_BUDGET_REACHED) => ("budget_paused", 0),
+            Err(error) => {
+                tracing::warn!(%error, "Session Wiki job failed");
+                ("failed", 0)
+            }
+        };
     if outcome == "completed" || outcome == "up_to_date" {
         if let Ok(snapshot) = state.store.load_graph_snapshot(state.embedder.index()) {
             *state.graph.write().expect("graph write lock") = NeuronGraph::from_snapshot(snapshot);
         }
-        state.telemetry.publish("session_updated", json!({ "session_id": session_id }));
-        state.telemetry.publish("wiki_distilled", json!({ "session_id": session_id }));
+        state
+            .telemetry
+            .publish("session_updated", json!({ "session_id": session_id }));
+        state
+            .telemetry
+            .publish("wiki_distilled", json!({ "session_id": session_id }));
     }
     let mut job = jobs.0.lock().expect("organization lock");
     job.status.running = false;
@@ -605,7 +857,10 @@ fn annotation_error_code(error: &anyhow::Error) -> &'static str {
         if message.starts_with("LLM_TIMEOUT:") {
             return "model_timeout";
         }
-        if let Some((_, status)) = message.strip_prefix("LLM_HTTP_STATUS:").and_then(|message| message.rsplit_once(" status=")) {
+        if let Some((_, status)) = message
+            .strip_prefix("LLM_HTTP_STATUS:")
+            .and_then(|message| message.rsplit_once(" status="))
+        {
             return match status {
                 "401" | "403" => "model_auth",
                 "429" => "model_rate_limit",
@@ -683,7 +938,10 @@ async fn annotate_session(
 ) -> Result<()> {
     let (mut processed, mut prefix) = resume_at(checkpoint, turns)?;
     let turns = if let Some(scope) = scope {
-        ensure!(scope.matches(processed, prefix.clone(), turns), "Sample changed since preview");
+        ensure!(
+            scope.matches(processed, prefix.clone(), turns),
+            "Sample changed since preview"
+        );
         &turns[..scope.end]
     } else {
         turns
@@ -693,13 +951,16 @@ async fn annotate_session(
         let window = extraction_window(session, batch);
         jobs.0.lock().expect("annotation lock").status.batches += 1;
         let count = match process(model, &state.embedder, &state.store, &window, None).await {
-            Err(error) if keep_running.load(Ordering::Relaxed)
-                && (annotation_error_code(&error) == "model_timeout"
-                    || error.to_string().rsplit_once(" status=").is_some_and(|(message, status)| {
-                        message.starts_with("LLM_HTTP_STATUS:") && status.starts_with('5')
-                    })
-                    || error.to_string().starts_with("LLM_INVALID_RESPONSE:")
-                    || error.downcast_ref::<serde_json::Error>().is_some()) =>
+            Err(error)
+                if keep_running.load(Ordering::Relaxed)
+                    && (annotation_error_code(&error) == "model_timeout"
+                        || error.to_string().rsplit_once(" status=").is_some_and(
+                            |(message, status)| {
+                                message.starts_with("LLM_HTTP_STATUS:") && status.starts_with('5')
+                            },
+                        )
+                        || error.to_string().starts_with("LLM_INVALID_RESPONSE:")
+                        || error.downcast_ref::<serde_json::Error>().is_some()) =>
             {
                 // The failed batch has no checkpoint yet. Allow one retry through the same budget and cache.
                 process(model, &state.embedder, &state.store, &window, None).await?

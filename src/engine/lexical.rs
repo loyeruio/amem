@@ -86,10 +86,13 @@ impl LexicalIndex {
         self.lengths.insert(node, length);
         self.total_length += u64::from(length);
         for (term, entry) in terms {
-            self.postings.entry(term).or_insert_with(|| Vec::with_capacity(1)).push(Posting {
-                node,
-                frequency: entry.frequency,
-            });
+            self.postings
+                .entry(term)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(Posting {
+                    node,
+                    frequency: entry.frequency,
+                });
         }
     }
 
@@ -106,9 +109,12 @@ impl LexicalIndex {
         // Keep concise terms strict and only try concept matching after a literal miss.
         let chinese_clauses = keywords.is_some_and(|terms| match terms {
             [term] => term.chars().all(is_han) && term.chars().count() > 3,
-            [..] => terms.len() > 1 && terms.iter().all(|term| {
-                term.chars().all(is_han) && term.chars().count() >= 5
-            }),
+            [..] => {
+                terms.len() > 1
+                    && terms
+                        .iter()
+                        .all(|term| term.chars().all(is_han) && term.chars().count() >= 5)
+            }
         });
         if hits.is_empty() && chinese_clauses {
             return self.rank(body, None, &local_scope);
@@ -161,9 +167,14 @@ impl LexicalIndex {
             query_weight += weight;
             let is_concept = matches!(query_term.kind, TermKind::Concept);
             let anchor = if is_concept {
-                ANCHORED_TOPICS.iter().flatten().position(|name| *name == term.as_str())
+                ANCHORED_TOPICS
+                    .iter()
+                    .flatten()
+                    .position(|name| *name == term.as_str())
                     .map_or(0, |position| 1 << position)
-            } else { 0 };
+            } else {
+                0
+            };
             if is_concept {
                 query_concept_weight += weight;
             }
@@ -221,11 +232,16 @@ impl LexicalIndex {
             // conversational phrasing with few literal tokens in common with a benchmark report.
             let anchored_topic = (0..ANCHORED_TOPICS.len()).any(|index| {
                 let mask = 0b111 << (3 * index);
-                (in_scope || index < GLOBAL_ANCHORED_TOPIC_COUNT) && item.anchor_concepts & mask == mask
+                (in_scope || index < GLOBAL_ANCHORED_TOPIC_COUNT)
+                    && item.anchor_concepts & mask == mask
             });
             let relevant = match exact_count {
                 Some(count) => item.words == count,
-                None => anchored_topic || concept_match || independent_matches && coverage >= minimum_coverage,
+                None => {
+                    anchored_topic
+                        || concept_match
+                        || independent_matches && coverage >= minimum_coverage
+                }
             };
             if !relevant {
                 continue;
@@ -239,13 +255,17 @@ impl LexicalIndex {
             } else {
                 0.0
             };
-            let score = (0.72 * coverage + 0.28 * item.relevance / query_weight + concept_bonus
+            let score = (0.72 * coverage
+                + 0.28 * item.relevance / query_weight
+                + concept_bonus
                 + if anchored_topic { 0.18 } else { 0.0 })
                 * if in_scope { 1.32 } else { 1.0 };
             ranked.push(LexicalMatch {
                 node,
                 score,
-                confident: exact_count.is_some() || anchored_topic && in_scope || coverage >= 0.40 && item.words >= 2,
+                confident: exact_count.is_some()
+                    || anchored_topic && in_scope
+                    || coverage >= 0.40 && item.words >= 2,
             });
         }
         ranked.sort_unstable_by(|a, b| {
@@ -284,23 +304,34 @@ pub(crate) fn lookup_terms(text: &str) -> Vec<String> {
 // identifiers, and generic statements like "不要删除原文".
 pub(crate) fn focus_question(query: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    if !["不是", "不要", "别查", "不看"].iter().any(|w| query.contains(w)) {
+    if !["不是", "不要", "别查", "不看"]
+        .iter()
+        .any(|w| query.contains(w))
+    {
         return Cow::Borrowed(query);
     }
     let mut result = String::new();
     let mut removed = false;
     for clause in query.split_inclusive(['，', ',', '。', '；', ';']) {
-        let trimmed = clause.trim().trim_end_matches(['，', ',', '。', '；', ';']).trim();
-        let negative = ["不是", "我不要", "不要", "别查", "不看"].iter()
+        let trimmed = clause
+            .trim()
+            .trim_end_matches(['，', ',', '。', '；', ';'])
+            .trim();
+        let negative = ["不是", "我不要", "不要", "别查", "不看"]
+            .iter()
             .find_map(|prefix| trimmed.strip_prefix(prefix))
             .map(|s| s.trim_end_matches('的').trim());
         // Limit implicit alternatives to unambiguous paired client terms.
         // Other noun phrases need an explicit correction marker.
         if negative.is_some_and(|noun| {
-            (2..=8).contains(&noun.chars().count()) && noun.chars().all(is_han)
-                && (COMPETING.iter().any(|(a,b)|
-                    (*a == noun && query.contains(b)) || (*b == noun && query.contains(a)))
-                    || trimmed.starts_with("不是") && ["要的是", "找的是", "查的是", "而是"].iter().any(|m| query.contains(m)))
+            (2..=8).contains(&noun.chars().count())
+                && noun.chars().all(is_han)
+                && (COMPETING.iter().any(|(a, b)| {
+                    (*a == noun && query.contains(b)) || (*b == noun && query.contains(a))
+                }) || trimmed.starts_with("不是")
+                    && ["要的是", "找的是", "查的是", "而是"]
+                        .iter()
+                        .any(|m| query.contains(m)))
         }) {
             removed = true;
             result.push(' ');
@@ -308,12 +339,21 @@ pub(crate) fn focus_question(query: &str) -> std::borrow::Cow<'_, str> {
             result.push_str(clause);
         }
     }
-    if removed && result.chars().any(char::is_alphanumeric) { Cow::Owned(result) } else { Cow::Borrowed(query) }
+    if removed && result.chars().any(char::is_alphanumeric) {
+        Cow::Owned(result)
+    } else {
+        Cow::Borrowed(query)
+    }
 }
 
-const COMPETING: &[(&str,&str)] = &[
-    ("移动端","桌面端"), ("手机端","电脑端"), ("客户端","服务端"),
-    ("前端","后端"), ("测试环境","生产环境"), ("导入","导出"), ("上传","下载"),
+const COMPETING: &[(&str, &str)] = &[
+    ("移动端", "桌面端"),
+    ("手机端", "电脑端"),
+    ("客户端", "服务端"),
+    ("前端", "后端"),
+    ("测试环境", "生产环境"),
+    ("导入", "导出"),
+    ("上传", "下载"),
 ];
 
 // Conversational padding otherwise consumes most of the limited FTS probes
@@ -324,41 +364,71 @@ fn question_terms(text: &str) -> HashMap<String, Term> {
     if !has_han(&text) || text.chars().count() < 10 && !text.contains(['，', ',']) {
         return analyze(&text, MAX_QUERY_CHARS);
     }
-    let frame = FRAME.get_or_init(|| Regex::new(concat!(
-        "麻烦|能不能|能否|帮我|帮忙|请问|有没有|我印象里|记不记得|还记得|我记得|",
-        "回忆一下|确认一下|查一下|看一下|想问一下|当时|上次|的时候|怎么定的|",
-        "是什么|为什么[要会]?|怎么回事|哪一个|这个|那个|来着"
-    )).unwrap());
-    analyze(&frame.replace_all(&focus_question(&text), " "), MAX_QUERY_CHARS)
+    let frame = FRAME.get_or_init(|| {
+        Regex::new(concat!(
+            "麻烦|能不能|能否|帮我|帮忙|请问|有没有|我印象里|记不记得|还记得|我记得|",
+            "回忆一下|确认一下|查一下|看一下|想问一下|当时|上次|的时候|怎么定的|",
+            "是什么|为什么[要会]?|怎么回事|哪一个|这个|那个|来着"
+        ))
+        .unwrap()
+    });
+    analyze(
+        &frame.replace_all(&focus_question(&text), " "),
+        MAX_QUERY_CHARS,
+    )
 }
 
 // A concept is one piece of evidence even if several of its aliases occur.
 // Restrict expansion to labels already used by the local lexical index.
 pub(crate) fn concept_labels(key: &str) -> Option<&'static [&'static str]> {
-    CONCEPTS.iter().find(|(name, _)| *name == key).map(|(_, labels)| *labels)
+    CONCEPTS
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, labels)| *labels)
 }
 
 // A long numbered reference is more specific than surrounding prose.
 // Leave short product names, protocol versions and numbers alone.
 pub(crate) fn numbered_reference(token: &str) -> bool {
     let stem = token.trim_end_matches(|c: char| c.is_ascii_digit());
-    token.len() <= 64 && token.len() - stem.len() >= 4
-        && stem.len() >= 2 && stem.bytes().all(|c| c.is_ascii_alphabetic() || matches!(c,b'_' | b'-'))
+    token.len() <= 64
+        && token.len() - stem.len() >= 4
+        && stem.len() >= 2
+        && stem
+            .bytes()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'-'))
         && stem.bytes().any(|c| c.is_ascii_alphabetic())
 }
 
 pub(crate) fn lookup_plan(text: &str) -> (Vec<String>, Vec<String>) {
     let mut terms: Vec<_> = question_terms(question_body(text)).into_iter().collect();
-    terms.sort_by(|(a,x),(b,y)| y.kind.weight().total_cmp(&x.kind.weight())
-        .then_with(|| b.len().cmp(&a.len())).then_with(|| a.cmp(b)));
-    let mut anchors: Vec<_> = terms.iter()
-        .filter(|(_, t)| matches!(t.kind, TermKind::Word | TermKind::Identifier | TermKind::Concept))
-        .map(|(s,_)| s.clone()).take(16).collect();
-    let mut keys: Vec<_> = terms.into_iter().map(|(s,_)| s).take(16).collect();
+    terms.sort_by(|(a, x), (b, y)| {
+        y.kind
+            .weight()
+            .total_cmp(&x.kind.weight())
+            .then_with(|| b.len().cmp(&a.len()))
+            .then_with(|| a.cmp(b))
+    });
+    let mut anchors: Vec<_> = terms
+        .iter()
+        .filter(|(_, t)| {
+            matches!(
+                t.kind,
+                TermKind::Word | TermKind::Identifier | TermKind::Concept
+            )
+        })
+        .map(|(s, _)| s.clone())
+        .take(16)
+        .collect();
+    let mut keys: Vec<_> = terms.into_iter().map(|(s, _)| s).take(16).collect();
     if let Some(words) = keyword_terms(text) {
         for w in words.into_iter().rev() {
-            if !anchors.contains(&w) { anchors.insert(0, w.clone()); }
-            if !keys.contains(&w) {keys.insert(0,w);}
+            if !anchors.contains(&w) {
+                anchors.insert(0, w.clone());
+            }
+            if !keys.contains(&w) {
+                keys.insert(0, w);
+            }
         }
     }
     (keys, anchors)
@@ -374,7 +444,11 @@ pub(crate) fn index_body(text: &str, workspace: Option<&str>) -> String {
     if has_han(text) {
         let mut terms: Vec<_> = analyze(text, MAX_DOCUMENT_CHARS).into_keys().collect();
         terms.sort_unstable();
-        for term in terms.into_iter().filter(|s| has_han(s) || s.starts_with('@')).take(512) {
+        for term in terms
+            .into_iter()
+            .filter(|s| has_han(s) || s.starts_with('@'))
+            .take(512)
+        {
             result.push(' ');
             result.push_str(&term);
         }
@@ -394,8 +468,17 @@ pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
     let body = if technical_anchors(&query).is_empty() {
         &query
     } else {
-        ["的问题根因", "的根本原因", "的根因", "的原因", "的问题", "根因是什么"]
-            .iter().find_map(|tail| query.strip_suffix(tail)).unwrap_or(&query)
+        [
+            "的问题根因",
+            "的根本原因",
+            "的根因",
+            "的原因",
+            "的问题",
+            "根因是什么",
+        ]
+        .iter()
+        .find_map(|tail| query.strip_suffix(tail))
+        .unwrap_or(&query)
     };
     let mut terms = Vec::new();
     for part in body.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '、')) {
@@ -408,7 +491,11 @@ pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
                 .unwrap_or(remaining.len());
             let (term, rest) = remaining.split_at(end);
             remaining = rest;
-            let term = if RECORDING_ALIASES.contains(&term) { "录屏" } else { term };
+            let term = if RECORDING_ALIASES.contains(&term) {
+                "录屏"
+            } else {
+                term
+            };
             let term = if han {
                 term
             } else {
@@ -448,20 +535,28 @@ const RECORDING_ALIASES: &[&str] = &["屏幕录制", "录制屏幕", "屏幕录�
 
 pub(crate) fn technical_anchors(query: &str) -> Vec<String> {
     let query: String = query.chars().map(normalize_ascii).collect();
-    query.split(|ch| !identifier_char(ch))
+    query
+        .split(|ch| !identifier_char(ch))
         .map(|token| token.trim_matches(['-', '/', '_', '.']))
-        .filter(|token| is_file_identifier(token) || numbered_reference(token) || token.strip_prefix('p').is_some_and(|p| {
-            (2..=4).contains(&p.len()) && p.bytes().all(|ch| ch.is_ascii_digit())
-        }))
-        .map(str::to_owned).collect()
+        .filter(|token| {
+            is_file_identifier(token)
+                || numbered_reference(token)
+                || token.strip_prefix('p').is_some_and(|p| {
+                    (2..=4).contains(&p.len()) && p.bytes().all(|ch| ch.is_ascii_digit())
+                })
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn is_file_identifier(token: &str) -> bool {
-    (4..=64).contains(&token.len()) && token.rsplit_once('.').is_some_and(|(stem, extension)| {
-        !stem.is_empty() && (1..=8).contains(&extension.len())
-            && extension.bytes().all(|ch| ch.is_ascii_alphabetic())
-            && token.chars().all(identifier_char)
-    })
+    (4..=64).contains(&token.len())
+        && token.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty()
+                && (1..=8).contains(&extension.len())
+                && extension.bytes().all(|ch| ch.is_ascii_alphabetic())
+                && token.chars().all(identifier_char)
+        })
 }
 
 fn keyword_postings(word: &str) -> Vec<String> {
@@ -485,7 +580,8 @@ fn keyword_postings(word: &str) -> Vec<String> {
 pub(crate) fn matches_keyword(fields: &[&str], term: &str) -> bool {
     fields.iter().any(|field| {
         if term.starts_with(is_han) {
-            return field.contains(term) || term == "录屏" && RECORDING_ALIASES.iter().any(|alias| field.contains(alias));
+            return field.contains(term)
+                || term == "录屏" && RECORDING_ALIASES.iter().any(|alias| field.contains(alias));
         }
         let normalized: String = field.chars().map(normalize_ascii).collect();
         if term.contains(['-', '/', '_', '.']) {
@@ -587,7 +683,11 @@ fn analyze(text: &str, max_chars: usize) -> HashMap<String, Term> {
             }
         }
     }
-    if RECORDING_ALIASES.iter().any(|alias| normalized.contains(alias)) && !terms.contains_key("录屏") {
+    if RECORDING_ALIASES
+        .iter()
+        .any(|alias| normalized.contains(alias))
+        && !terms.contains_key("录屏")
+    {
         add_term(&mut terms, "录屏", TermKind::Word);
     }
     for (concept, labels) in CONCEPTS {
@@ -659,9 +759,37 @@ fn is_stop(word: &str) -> bool {
 // Common engineering terms that preserve meaning across Chinese narration and English logs.
 // A concept contributes one feature even if a field contains multiple synonyms.
 const CONCEPTS: &[(&str, &[&str])] = &[
-    ("@load_test", &["压测", "压力测试", "负载测试", "load test", "stress test"]),
-    ("@concurrent_requests", &["并发", "一起压测", "一起请求", "同时请求", "同时访问", "concurrent", "concurrency"]),
-    ("@tail_latency", &["最慢的请求", "最慢请求", "长尾延迟", "尾延迟", "尾部耗时", "p90", "p95", "p99", "p999", "tail latency"]),
+    (
+        "@load_test",
+        &["压测", "压力测试", "负载测试", "load test", "stress test"],
+    ),
+    (
+        "@concurrent_requests",
+        &[
+            "并发",
+            "一起压测",
+            "一起请求",
+            "同时请求",
+            "同时访问",
+            "concurrent",
+            "concurrency",
+        ],
+    ),
+    (
+        "@tail_latency",
+        &[
+            "最慢的请求",
+            "最慢请求",
+            "长尾延迟",
+            "尾延迟",
+            "尾部耗时",
+            "p90",
+            "p95",
+            "p99",
+            "p999",
+            "tail latency",
+        ],
+    ),
     (
         "@auth",
         &[
@@ -679,12 +807,56 @@ const CONCEPTS: &[(&str, &[&str])] = &[
         ],
     ),
     ("@background", &["后台", "background"]),
-    ("@window_visibility", &["窗口", "黑窗", "隐藏终端", "console window", "hide window"]),
-    ("@agent_handoff", &["接手", "续接", "交接", "换了助手", "新会话能召回", "handoff"]),
-    ("@recent_work", &["刚刚那次", "刚写入", "最新会话", "近期会话", "最近会话", "latest session"]),
-    ("@stale_context", &["旧记录", "旧会话", "过去类似的记录", "历史相似记录", "stale context"]),
-    ("@full_text_index", &["全文检索", "全文搜索", "排除fts", "fts5", "full text search"]),
-    ("@graph_neurons", &["图里的节点", "神经元", "图节点", "图谱节点", "graph node"]),
+    (
+        "@window_visibility",
+        &["窗口", "黑窗", "隐藏终端", "console window", "hide window"],
+    ),
+    (
+        "@agent_handoff",
+        &[
+            "接手",
+            "续接",
+            "交接",
+            "换了助手",
+            "新会话能召回",
+            "handoff",
+        ],
+    ),
+    (
+        "@recent_work",
+        &[
+            "刚刚那次",
+            "刚写入",
+            "最新会话",
+            "近期会话",
+            "最近会话",
+            "latest session",
+        ],
+    ),
+    (
+        "@stale_context",
+        &[
+            "旧记录",
+            "旧会话",
+            "过去类似的记录",
+            "历史相似记录",
+            "stale context",
+        ],
+    ),
+    (
+        "@full_text_index",
+        &[
+            "全文检索",
+            "全文搜索",
+            "排除fts",
+            "fts5",
+            "full text search",
+        ],
+    ),
+    (
+        "@graph_neurons",
+        &["图里的节点", "神经元", "图节点", "图谱节点", "graph node"],
+    ),
     ("@branding", &["品牌", "标志", "brand", "logo"]),
     ("@cache", &["缓存", "cache"]),
     (
@@ -715,30 +887,158 @@ const CONCEPTS: &[(&str, &[&str])] = &[
             "bearer",
         ],
     ),
-    ("@desktop_client", &["桌面端", "电脑端", "电脑上", "桌面客户端", "desktop client"]),
-    ("@mobile_client", &["移动端", "手机端", "手机上", "移动客户端", "mobile client"]),
+    (
+        "@desktop_client",
+        &["桌面端", "电脑端", "电脑上", "桌面客户端", "desktop client"],
+    ),
+    (
+        "@mobile_client",
+        &["移动端", "手机端", "手机上", "移动客户端", "mobile client"],
+    ),
     ("@daemon", &["守护进程", "服务进程", "daemon"]),
     (
         "@deployment",
-        &["部署", "发布", "发版", "发新包", "版本上线", "deploy", "deployment", "release"],
+        &[
+            "部署",
+            "发布",
+            "发版",
+            "发新包",
+            "版本上线",
+            "deploy",
+            "deployment",
+            "release",
+        ],
     ),
-    ("@rollback", &["回滚", "版本回退", "还原版本", "恢复运行", "怎么恢复", "如何恢复",
-        "换回旧版", "回到上一版", "rollback", "roll back", "revert release"]),
-    ("@prior_build", &["旧版本", "旧版", "上一版", "之前的版本", "之前程序", "旧程序",
-        "二进制", "last known good", "previous build", "old binary"]),
-    ("@parallel_tasks", &["并行任务", "并发任务", "多个任务", "多条任务", "同时跑", "好几项",
-        "好几篇", "生成多篇", "parallel tasks", "concurrent tasks"]),
-    ("@task_cancel", &["强停", "停掉", "停止任务", "中止任务", "取消执行", "取消任务", "只取消", "中断任务",
-        "cancel task", "abort task", "terminate task"]),
-    ("@task_isolation", &["单独", "只停", "单个任务", "其中一条", "其中一篇", "互不影响",
-        "另一条任务", "相互独立", "任务隔离", "one of them", "other tasks"]),
-    ("@hover", &["悬停", "指针经过", "鼠标经过", "鼠标移上", "划过", "hover", "mouseover"]),
-    ("@graph_edge", &["关联线", "连线", "线路", "连边", "边颜色", "分段着色",
-        "edge color", "graph edge", "link colour"]),
-    ("@browser_storage", &["浏览器持久存储", "浏览器存储", "浏览器本地存储", "localstorage",
-        "sessionstorage", "web storage", "browser storage"]),
-    ("@live_subscription", &["订阅实时", "实时通知", "实时订阅", "事件推送", "服务器推送",
-        "实时进展", "sse", "eventsource", "server sent events"]),
+    (
+        "@rollback",
+        &[
+            "回滚",
+            "版本回退",
+            "还原版本",
+            "恢复运行",
+            "怎么恢复",
+            "如何恢复",
+            "换回旧版",
+            "回到上一版",
+            "rollback",
+            "roll back",
+            "revert release",
+        ],
+    ),
+    (
+        "@prior_build",
+        &[
+            "旧版本",
+            "旧版",
+            "上一版",
+            "之前的版本",
+            "之前程序",
+            "旧程序",
+            "二进制",
+            "last known good",
+            "previous build",
+            "old binary",
+        ],
+    ),
+    (
+        "@parallel_tasks",
+        &[
+            "并行任务",
+            "并发任务",
+            "多个任务",
+            "多条任务",
+            "同时跑",
+            "好几项",
+            "好几篇",
+            "生成多篇",
+            "parallel tasks",
+            "concurrent tasks",
+        ],
+    ),
+    (
+        "@task_cancel",
+        &[
+            "强停",
+            "停掉",
+            "停止任务",
+            "中止任务",
+            "取消执行",
+            "取消任务",
+            "只取消",
+            "中断任务",
+            "cancel task",
+            "abort task",
+            "terminate task",
+        ],
+    ),
+    (
+        "@task_isolation",
+        &[
+            "单独",
+            "只停",
+            "单个任务",
+            "其中一条",
+            "其中一篇",
+            "互不影响",
+            "另一条任务",
+            "相互独立",
+            "任务隔离",
+            "one of them",
+            "other tasks",
+        ],
+    ),
+    (
+        "@hover",
+        &[
+            "悬停",
+            "指针经过",
+            "鼠标经过",
+            "鼠标移上",
+            "划过",
+            "hover",
+            "mouseover",
+        ],
+    ),
+    (
+        "@graph_edge",
+        &[
+            "关联线",
+            "连线",
+            "线路",
+            "连边",
+            "边颜色",
+            "分段着色",
+            "edge color",
+            "graph edge",
+            "link colour",
+        ],
+    ),
+    (
+        "@browser_storage",
+        &[
+            "浏览器持久存储",
+            "浏览器存储",
+            "浏览器本地存储",
+            "localstorage",
+            "sessionstorage",
+            "web storage",
+            "browser storage",
+        ],
+    ),
+    (
+        "@live_subscription",
+        &[
+            "订阅实时",
+            "实时通知",
+            "实时订阅",
+            "事件推送",
+            "服务器推送",
+            "实时进展",
+            "sse",
+            "eventsource",
+            "server sent events",
+        ],
+    ),
     ("@dedup", &["去重", "复用旧", "dedup", "deduplication"]),
     ("@embedding", &["嵌入", "向量化", "embedding", "embeddings"]),
     (
@@ -751,8 +1051,21 @@ const CONCEPTS: &[(&str, &[&str])] = &[
     ),
     ("@foreground", &["前台", "foreground"]),
     ("@health", &["探活", "健康检查", "health", "healthcheck"]),
-    ("@service_availability", &["服务没跑起来", "服务没启动", "服务没起来", "服务是否在跑", "进程未启动",
-        "正常监听", "服务在线", "http 200", "service is down", "server is running"]),
+    (
+        "@service_availability",
+        &[
+            "服务没跑起来",
+            "服务没启动",
+            "服务没起来",
+            "服务是否在跑",
+            "进程未启动",
+            "正常监听",
+            "服务在线",
+            "http 200",
+            "service is down",
+            "server is running",
+        ],
+    ),
     ("@index", &["索引", "index", "indexing"]),
     (
         "@init",
@@ -1198,18 +1511,26 @@ mod tests {
 
     #[test]
     fn terse_technical_question_and_recording_alias_keep_evidence_requirements() {
-        assert_eq!(keyword_terms("200并发P99的问题根因").unwrap(), ["200", "并发", "p99"]);
+        assert_eq!(
+            keyword_terms("200并发P99的问题根因").unwrap(),
+            ["200", "并发", "p99"]
+        );
         assert_eq!(keyword_terms("屏幕录制").unwrap(), ["录屏"]);
         assert!(matches_keyword(&["屏幕录制口径"], "录屏"));
         assert!(!matches_keyword(&["采集程序运行日志"], "录屏"));
-        assert!(!matches_keyword(&["performance-final.jsonl"], "performance-final.json"));
+        assert!(!matches_keyword(
+            &["performance-final.jsonl"],
+            "performance-final.json"
+        ));
         let mut index = LexicalIndex::default();
         let node = NodeRef::Memory(0);
         let line = "[PC5K] F:吞吐已经饱和。 | C:performance-final.json";
         index.insert(node, &[line]);
         let terms = keyword_terms("performance-final.json").unwrap();
         let hits = index.search("performance-final.json", Some(&terms), |_, search| {
-            search.is_some_and(|tokens| tokens.iter().all(|term| matches_keyword(&[line], term))).then_some(true)
+            search
+                .is_some_and(|tokens| tokens.iter().all(|term| matches_keyword(&[line], term)))
+                .then_some(true)
         });
         assert_eq!(hits.first().map(|hit| hit.node), Some(node));
     }
@@ -1235,7 +1556,10 @@ mod tests {
         let mut index = LexicalIndex::default();
         let exact = NodeRef::Memory(0);
         let weak = NodeRef::Memory(1);
-        index.insert(exact, &["下线新版本前留存上一版二进制，故障时回滚生产部署。"]);
+        index.insert(
+            exact,
+            &["下线新版本前留存上一版二进制，故障时回滚生产部署。"],
+        );
         index.insert(weak, &["遇到启动错误，使用 Windows 光盘恢复出厂设置。"]);
         let query = "发版遇到事故，如何恢复之前的版本？";
         let hits = index.search(query, None, |_, _| Some(true));
