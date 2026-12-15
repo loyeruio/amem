@@ -217,6 +217,19 @@ impl EmbeddingClient {
     }
 
     async fn request_batch(&self, texts: &[String], secret: &str) -> Result<Vec<Vec<f32>>> {
+        self.fetch_embeddings(texts, secret).await?.into_vectors(texts.len(), self.cfg.dimensions)
+    }
+
+    // Discovery is limited to a single fixed probe and never populates the index or cache.
+    pub(crate) async fn probe_dimensions(&self) -> Result<usize> {
+        let secret = self.credential_or_error()?;
+        let parsed = self.fetch_embeddings(&["Amem model connection test".to_owned()], secret).await?;
+        let size = parsed.data.first().map_or(0, |item| item.embedding.len());
+        parsed.into_vectors(1, size)?;
+        Ok(size)
+    }
+
+    async fn fetch_embeddings(&self, texts: &[String], secret: &str) -> Result<EmbeddingResponse> {
         let input: Vec<_> = texts.iter().map(|text| redact(text)).collect();
         let req = EmbeddingRequest {
             model: &self.cfg.model,
@@ -243,7 +256,7 @@ impl EmbeddingClient {
             } else {
                 anyhow!("EMBEDDING_INVALID_RESPONSE: malformed JSON")
             })?;
-        parsed.into_vectors(texts.len(), self.cfg.dimensions)
+        Ok(parsed)
     }
 
     fn credential_or_error(&self) -> Result<&str> {

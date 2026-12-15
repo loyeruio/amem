@@ -1,9 +1,12 @@
 .project-review {
   --inset: clamp(20px, 3.1vw, 48px);
   height: 100%; min-height: 0; width: 100%;
-  display: grid; grid-template-columns: clamp(245px, 27%, 358px) minmax(0, 1fr);
-  gap: 12px; padding: 10px 12px 10px 0; color: var(--ink); font-size: 14px;
+  display: grid; grid-template-columns: var(--project-list-width) 12px minmax(0, 1fr);
+  padding: 10px 12px 10px 0; color: var(--ink); font-size: 14px;
 }
+.project-review > .panel-resize-handle { position: relative; inset: auto; width: 100%; z-index: 1; }
+.project-review > .panel-resize-handle::after { background-color: var(--line); }
+.project-review > .panel-resize-handle:is(:hover, :focus-visible, :active)::after { background-color: var(--accent); }
 .project-review > :is(main, aside) {
   min-width: 0; min-height: 0; display: flex; flex-direction: column;
   border-radius: 18px; box-shadow: var(--shadow); background: var(--surface);
@@ -23,6 +26,9 @@
 .pr-row, .pr-pages, .pr-tabs, .pr-picker summary, .pr-options label, .pr-filters, .pr-check { display: flex; align-items: center; gap: 8px; }
 .pr-row { flex-wrap: wrap; }
 .pr-row > :last-child { margin-left: auto; }
+.project-review aside > .pr-row .indexed-filter { margin-left: auto; }
+.project-review aside > .pr-row .indexed-filter[aria-pressed="true"] { color: var(--accent); background: var(--accent-pale); }
+.project-review aside > .pr-row .indexed-filter + .icon-button { margin-left: 0; }
 .pr-path { padding: 0 6px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; flex: none; }
 .pr-picker { position: relative; min-width: 0; }
 .pr-picker summary, .pr-filters button, .pr-pages button { border-radius: 10px; font-size: 13px; padding: 8px 10px; color: var(--accent); }
@@ -55,6 +61,7 @@
 .pr-task header strong, .pr-note strong { color: var(--accent); font-size: 13px; }
 .pr-task :is(section, .pr-claims), .pr-note { padding: 18px 0; border-top: 1px solid var(--line); }
 .pr-task header { padding-bottom: 20px; }
+.pr-task header .pr-long-request { font-size: 17px; font-weight: 500; line-height: 1.75; }
 .pr-task p, .pr-note p { margin-top: 10px; font-size: 15px; }
 .pr-task section:first-of-type p:not(.pr-tip) { padding-left: 14px; border-left: 2px solid var(--line-strong); }
 .pr-task .pr-ref { color: var(--accent-hover); font-size: 12px; border-radius: 6px; padding: 1px 4px; white-space: nowrap; }
@@ -71,7 +78,12 @@
 .pr-files > div { display: flex; align-items: baseline; gap: 10px; margin-top: 6px; }
 .pr-files small { flex: none; }
 .pr-files code { font-size: 12px; }
-.pr-filters { flex-wrap: wrap; padding: 12px 0; gap: 4px; }
+.pr-feed > p.pr-tip { margin-inline: auto; }
+.pr-note-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding-block: 12px; }
+.pr-filters { flex-wrap: wrap; gap: 4px; }
+.pr-note-scope { margin-inline-start: auto; display: flex; align-items: center; gap: 6px; }
+.pr-note-scope .help-tip-trigger { width: 30px; height: 30px; color: var(--muted); border-radius: 50%; }
+.pr-note-scope .help-tip-trigger:is(:hover, :focus-visible) { color: var(--accent); background: var(--accent-pale); }
 .pr-options .pr-tip { padding: 16px; }
 .pr-tabs .pr-options .pr-pages button { width: auto; color: var(--accent); padding: 8px; }
 .pr-tabs .pr-options .pr-pages { gap: 0; font-size: 12px; justify-content: space-between; }
@@ -97,7 +109,8 @@
 .pr-topic > small { display: block; margin-top: 6px; }
 .pr-note .pr-note-wiki { margin-top: 6px; text-align: left; }
 @media (max-width: 800px) {
-  .project-review { padding: 0 10px 10px; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .project-review > .panel-resize-handle { display: none; }
+  .project-review { gap: 12px; padding: 0 10px 10px; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .project-review > aside { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 5px; padding: 8px; }
   .project-review h1 { font-size: 17px; }
   .pr-list { grid-column: 1 / -1; display: flex; overflow: auto; }

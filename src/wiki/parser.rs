@@ -122,29 +122,32 @@ pub fn extract_wikilinks(text: &str) -> Vec<String> {
 /// Extract a single Markdown section by heading name (H2/H3) for low-token progressive reading.
 pub fn extract_section(raw: &str, section_name: &str) -> Option<String> {
     let target = section_name.trim().to_lowercase();
+    if target.is_empty() { return None; }
+    let mut fence: Option<(char, usize)> = None;
     let mut capturing = false;
     let mut capture_level = 0usize;
     let mut buf = Vec::new();
 
     for line in raw.lines() {
         let trimmed = line.trim();
-        let heading_level = if trimmed.starts_with("### ") {
-            3
-        } else if trimmed.starts_with("## ") {
-            2
-        } else if trimmed.starts_with("# ") {
-            1
-        } else {
-            0
-        };
-
-        if heading_level > 0 {
+        // Headings inside a fenced example neither open nor end a section.
+        let in_code = fence.is_some();
+        if let Some(mark @ ('`' | '~')) = trimmed.chars().next() {
+            let width = trimmed.chars().take_while(|c| *c == mark).count();
+            match fence {
+                None if width >= 3 => fence = Some((mark, width)),
+                Some((m, n)) if m == mark && width >= n && trimmed[width..].trim().is_empty() => fence = None,
+                _ => {}
+            }
+        }
+        let heading_level = trimmed.bytes().take_while(|b| *b == b'#').count();
+        if !in_code && (1..=6).contains(&heading_level) && trimmed[heading_level..].starts_with(char::is_whitespace) {
             let h_text = trimmed.trim_start_matches('#').trim().to_lowercase();
             if capturing {
                 if heading_level <= capture_level {
                     break;
                 }
-            } else if h_text == target || h_text.contains(&target) {
+            } else if h_text == target {
                 capturing = true;
                 capture_level = heading_level;
                 buf.push(line);
@@ -200,6 +203,15 @@ pub(crate) fn project_wiki_workspace(slug: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_lookup_never_returns_the_wrong_article() {
+        let md = "## Rollout plan\nold\n~~~md\n## Rollout\n~~~\n## Rollout\nok\n#### Details\nmore\n## Next\nend";
+        assert_eq!(extract_section(md, " rollout ").as_deref(), Some("## Rollout\nok\n#### Details\nmore"));
+        for name in [" ", "missing", "plan", "Roll"] {
+            assert!(extract_section(md, name).is_none());
+        }
+    }
 
     #[test]
     fn parses_frontmatter_headings_and_wikilinks() {

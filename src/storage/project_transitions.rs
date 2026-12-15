@@ -1,4 +1,4 @@
-use super::{excerpt, fetch, json, memory_hash, Connection, Result, Value};
+use super::{excerpt, fetch, json, Connection, Result, Value};
 use crate::config::now_ts;
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
@@ -42,10 +42,7 @@ pub(crate) fn project_record(db: &Connection, roots: &[String], id: &str) -> Res
         .as_ref()
         .map_or(row.line.as_str(), |n| n.text.as_str());
     item["text"] = json!(excerpt(crate::quality::omit_context(text), 320));
-    item["revision"] = json!(memory_hash(
-        &row.line,
-        row.note.as_ref().map(|n| n.text.as_str())
-    ));
+    item["revision"] = json!(row.revision(row.explicit_raw(db)?.as_deref()));
     item["origin"] = json!(if row.extracted || row.mode == "passive" {
         "inference"
     } else if row.note.is_some() {

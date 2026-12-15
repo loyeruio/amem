@@ -1,3 +1,5 @@
+mod sample;
+
 use super::{local_source, Api};
 use super::cost::{input_budget, Estimate, DEFAULT_INPUT_BUDGET};
 use crate::collector::{
@@ -100,6 +102,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/personal/annotations", get(status).post(start))
         .route("/v1/personal/annotations/stop", post(stop))
+        .route("/v1/personal/annotations/sample", get(sample_info).post(sample_start))
         .route("/v1/personal/wiki-organization", get(library_status).post(library_start))
         .route(SESSION_ORGANIZATION_PATH, get(session_status).post(session_start))
         .route(SESSION_SAVE_ANNOTATION_PATH, post(save_agent_annotation))
@@ -187,10 +190,47 @@ async fn start(
     Extension(jobs): Extension<Jobs>,
     Json(request): Json<Request>,
 ) -> Api<(StatusCode, Json<Value>)> {
-    start_annotation(state, jobs, request).await
+    start_annotation(state, jobs, request, None).await
 }
 
-async fn start_annotation(state: AppState, jobs: Jobs, request: Request) -> Api<(StatusCode, Json<Value>)> {
+// A separate endpoint makes old clients and servers fail closed. A sample
+// cannot be mistaken for a confirmed full-library job.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sample {
+    #[serde(default)]
+    selection: Option<String>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+const SAMPLE_CANDIDATES: usize = 24;
+
+fn sample_rows(state: &AppState, limit: usize) -> Api<Vec<SessionSummary>> {
+    Ok(state.store.recent_annotation_sessions(None, SAMPLE_CANDIDATES as i64).map_err(|_| unavailable())?
+        .into_iter().filter(|row| local_source(state, &row.session_id).is_some())
+        .take(limit).collect())
+}
+
+async fn sample_info(State(state): State<AppState>, Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
+    let rows = sample_rows(&state, sample::LIMIT)?;
+    let progress = jobs.0.lock().map_err(|_| unavailable())?.status.clone();
+    let ready = LlmClient::for_confirmed_extraction(&state.cfg).is_ok_and(|model| model.can_extract_sessions());
+    Ok(Json(json!({"sessions":rows.len(), "model_ready":ready, "progress":progress})))
+}
+
+async fn sample_start(
+    State(state): State<AppState>, Extension(jobs): Extension<Jobs>, Json(sample): Json<Sample>,
+) -> Api<(StatusCode, Json<Value>)> {
+    if sample.confirm != sample.selection.is_some() {
+        return Err((StatusCode::PRECONDITION_REQUIRED, "Preview the sample and confirm its selection"));
+    }
+    start_annotation(state, jobs, Request {
+        session_id: None, confirm_all: false, dry_run: !sample.confirm, max_input_tokens_budget: Some(sample::BUDGET),
+    }, Some(sample)).await
+}
+
+async fn start_annotation(state: AppState, jobs: Jobs, request: Request, sample: Option<Sample>) -> Api<(StatusCode, Json<Value>)> {
     if request
         .session_id
         .as_deref()
@@ -198,16 +238,17 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request) -> Api<
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid session"));
     }
-    if !request.dry_run && request.session_id.is_none() && !request.confirm_all {
+    if sample.is_none() && !request.dry_run && request.session_id.is_none() && !request.confirm_all {
         return Err((
             StatusCode::PRECONDITION_REQUIRED,
             "Confirm full-library model usage first",
         ));
     }
-    let mut sessions = state
-        .store
-        .annotation_sessions(request.session_id.as_deref())
-        .map_err(|_| unavailable())?;
+    let mut sessions = if sample.is_some() {
+        sample_rows(&state, SAMPLE_CANDIDATES)?
+    } else {
+        state.store.annotation_sessions(request.session_id.as_deref()).map_err(|_| unavailable())?
+    };
     if sessions.is_empty()
         || request
             .session_id
@@ -216,7 +257,7 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request) -> Api<
     {
         return Err((StatusCode::NOT_FOUND, "No local transcript to annotate"));
     }
-    if request.session_id.is_none() {
+    if sample.is_none() && request.session_id.is_none() {
         // The registry already orders sessions by recency. Stable grouping keeps
         // that order within a project while avoiding unrelated prompt switches.
         let mut keys = std::collections::HashMap::new();
@@ -237,12 +278,47 @@ async fn start_annotation(state: AppState, jobs: Jobs, request: Request) -> Api<
         ))?
         .with_prompts(PromptSource::new(state.llm.prompt_source().read()));
     let budget = input_budget(request.max_input_tokens_budget, DEFAULT_INPUT_BUDGET)?;
-    if request.dry_run {
-        let preview = tokio::task::spawn_blocking(move || estimate_annotations(&state, &model, &sessions).preview(&model, budget))
-            .await.map_err(|_| unavailable())?;
-        let value = serde_json::to_value(preview).map_err(|_| unavailable())?;
-        return Ok((StatusCode::OK, Json(value)));
-    }
+    let (sessions, model): (Vec<_>, _) = if let Some(sample) = sample {
+        let worker = state.clone();
+        let ((selected, estimate), model) = tokio::task::spawn_blocking(move || {
+            (sample::plan(&worker, &model, sessions, budget), model)
+        }).await.map_err(|_| unavailable())?;
+        let target = model.configuration();
+        let rows: Vec<_> = selected.iter().map(|(row, scope)| json!({
+            "id":row.session_id, "agent":row.agent_product, "title":row.mission.chars().take(96).collect::<String>(),
+            "updated":row.last_active_at, "partial":scope.partial,
+            "processed_turns":scope.start, "sample_turns":scope.end - scope.start,
+        })).collect();
+        let scopes: Vec<_> = selected.iter().map(|(_, scope)| scope).collect();
+        let key = sha256_hex(&json!([
+            target.base_url, target.model, budget, extraction_prompt(&model), rows, scopes
+        ]).to_string());
+        if !sample.confirm {
+            let mut value = serde_json::to_value(estimate.preview(&model, budget)).map_err(|_| unavailable())?;
+            value["destination"] = json!(reqwest::Url::parse(&target.base_url).map_err(|_| unavailable())?.origin().ascii_serialization());
+            value["selected"] = json!(rows);
+            value["selection_status"] = json!(if selected.is_empty() {
+                "empty"
+            } else if selected.iter().any(|(_, scope)| scope.partial) {
+                "partial"
+            } else {
+                "complete"
+            });
+            if !selected.is_empty() { value["selection"] = json!(key); }
+            return Ok((StatusCode::OK, Json(value)));
+        }
+        if selected.is_empty() || sample.selection.as_deref() != Some(key.as_str()) {
+            return Err((StatusCode::CONFLICT, "The sessions or model changed. Preview again."));
+        }
+        (selected.into_iter().map(|(row, scope)| (row, Some(scope))).collect(), model)
+    } else {
+        if request.dry_run {
+            let preview = tokio::task::spawn_blocking(move || estimate_annotations(&state, &model, &sessions).preview(&model, budget))
+                .await.map_err(|_| unavailable())?;
+            return Ok((StatusCode::OK, Json(serde_json::to_value(preview).map_err(|_| unavailable())?)));
+        }
+        (sessions.into_iter().map(|row| (row, None)).collect(), model)
+    };
     let keep_running = Arc::new(AtomicBool::new(true));
     {
         let mut job = jobs.0.lock().map_err(|_| unavailable())?;
@@ -392,7 +468,7 @@ async fn session_start(
     let session_id = request.target.session_id;
     if request.action == SessionOrganizationAction::Annotations {
         return start_annotation(state, jobs, Request { session_id: Some(session_id), confirm_all: false,
-            dry_run: request.dry_run, max_input_tokens_budget: request.max_input_tokens_budget }).await;
+            dry_run: request.dry_run, max_input_tokens_budget: request.max_input_tokens_budget }, None).await;
     }
     if !state.llm.is_configured() {
         return Err((StatusCode::PRECONDITION_FAILED, "Enable a language model in settings"));
@@ -445,14 +521,14 @@ async fn run_session_wiki(state: AppState, jobs: Jobs, session_id: String) {
 async fn run(
     state: AppState,
     model: LlmClient,
-    sessions: Vec<SessionSummary>,
+    sessions: Vec<(SessionSummary, Option<sample::Scope>)>,
     jobs: Jobs,
     keep_running: Arc<AtomicBool>,
 ) {
     let revision = model.prompt_source().read().annotation_revision();
     let mut outcome = "completed";
     let mut error_code = None;
-    for session in sessions {
+    for (session, scope) in sessions {
         if !keep_running.load(Ordering::Relaxed) {
             break;
         }
@@ -482,6 +558,7 @@ async fn run(
             &session,
             &turns,
             &checkpoint,
+            scope.as_ref(),
         )
         .await
         {
@@ -602,8 +679,15 @@ async fn annotate_session(
     session: &SessionSummary,
     turns: &[TranscriptTurn],
     checkpoint: &Path,
+    scope: Option<&sample::Scope>,
 ) -> Result<()> {
     let (mut processed, mut prefix) = resume_at(checkpoint, turns)?;
+    let turns = if let Some(scope) = scope {
+        ensure!(scope.matches(processed, prefix.clone(), turns), "Sample changed since preview");
+        &turns[..scope.end]
+    } else {
+        turns
+    };
     for batch in turns[processed..].chunks(MAX_CHUNKS) {
         ensure!(keep_running.load(Ordering::Relaxed), "annotation stopped");
         let window = extraction_window(session, batch);

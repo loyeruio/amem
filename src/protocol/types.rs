@@ -161,6 +161,7 @@ pub struct MemoryHit {
     pub scope: String,
     pub source_agent: String,
     pub source_session_id: Option<String>,
+    #[serde(serialize_with = "display_workspace")]
     pub workspace_path: Option<String>,
     pub triggered_by: Vec<String>,
 }
@@ -176,10 +177,29 @@ pub struct WikiHit {
     pub triggered_by: Vec<String>,
 }
 
+// Presentation only. Keep native paths (and their identity hashes) untouched.
+fn shown_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if matches!(path.as_bytes(), [b'a'..=b'z', b':', b'/' | b'\\', ..]) {
+        let mut shown = path.to_owned();
+        shown[..1].make_ascii_uppercase();
+        return shown.into();
+    }
+    path.into()
+}
+
+fn display_workspace<S: serde::Serializer>(value: &Option<String>, out: S) -> Result<S::Ok, S::Error> {
+    value.as_deref().map(shown_path).serialize(out)
+}
+
+pub(crate) fn display_roots<S: serde::Serializer>(values: &[String], out: S) -> Result<S::Ok, S::Error> {
+    out.collect_seq(values.iter().map(|path| shown_path(path)))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub session_id: String,
     pub agent_product: String,
+    #[serde(serialize_with = "display_workspace")]
     pub workspace_path: Option<String>,
     pub mission: String,
     pub rolling_digest: String,
@@ -449,6 +469,8 @@ pub struct ConsolidateResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub memories_active: usize,
     pub wiki_pages: usize,
     pub cues_total: usize,
@@ -499,6 +521,8 @@ pub(crate) const AGENT_COMMENT_PATH: &str = "/v1/personal/insights/agent-comment
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct AgentCommentSubmission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbti_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub turn_index: Option<usize>,
     pub comment: String,
@@ -506,4 +530,21 @@ pub(crate) struct AgentCommentSubmission {
     pub confirm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_harness: Option<String>,
+}
+
+#[cfg(test)]
+mod path_display_tests {
+    use super::*;
+    #[test]
+    fn session_output_only_normalizes_absolute_windows_volume_letters() {
+        for (native, display) in [(r"e:\Work\Foo", r"E:\Work\Foo"), ("d:/dev","D:/dev"),
+            ("e:file","e:file"), ("/mnt/e/x","/mnt/e/x"), (r"\\host\share",r"\\host\share")] {
+            let session = SessionSummary {
+                session_id: "a".into(), agent_product:"test".into(), workspace_path:Some(native.into()),
+                mission:String::new(),rolling_digest:String::new(),status:"idle".into(),last_active_at:1,
+            };
+            assert_eq!(serde_json::to_value(&session).unwrap()["workspace_path"],display);
+            assert_eq!(session.workspace_path.as_deref(),Some(native));
+        }
+    }
 }

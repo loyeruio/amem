@@ -1,9 +1,9 @@
 use crate::config::AppConfig;
 use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
 use crate::engine::compressor::{build_compact_code, format_compact_line};
-use crate::engine::graph::{NeuronGraph, QuantizedVec, MIN_SYNONYM_SIMILARITY, SYNONYM_LIMIT};
+use crate::engine::graph::{NeuronGraph, MIN_SYNONYM_SIMILARITY, SYNONYM_LIMIT};
 use crate::protocol::types::ConsolidateResponse;
-use crate::storage::sqlite::{GraphSnapshot, SqliteStore, StoredCueRow, StoredMemoryRow};
+use crate::storage::sqlite::{SqliteStore, StoredMemoryRow};
 use crate::wiki::distiller::{distill_all_clusters_into_wiki, distill_clusters_into_wiki, WikiProgress};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -23,13 +23,13 @@ pub async fn embed_pending_cues(
         return Ok(0);
     }
     let mut changed = Vec::new();
-    let embedded = persist_cue_batches(store, graph, embedder, &pending, Some(&mut changed)).await?;
+    let embedded = persist_cue_batches(store, graph, embedder, &pending, &mut changed).await?;
     if embedded > 0 && !store.paged()? {
         let links = store.load_cue_synapses()?;
         let graph_needs_reload = {
             let mut active = graph.write().expect("graph write lock poisoned");
-            if changed.iter().all(|(id, _, _)| active.cue_id_to_idx.contains_key(id)) {
-                active.refresh_cue_vectors(changed.into_iter().map(|(id, _, vector)| (id, vector)).collect(), links);
+            if changed.iter().all(|(id, _)| active.cue_id_to_idx.contains_key(id)) {
+                active.refresh_cue_vectors(changed, links);
                 false
             } else {
                 true
@@ -43,65 +43,12 @@ pub async fn embed_pending_cues(
     Ok(embedded)
 }
 
-pub(crate) async fn embed_pending_hub_cues(
-    store: &SqliteStore,
-    loaded_graph: Option<&Arc<RwLock<NeuronGraph>>>,
-    cold_vectors: &mut Option<Arc<RwLock<NeuronGraph>>>,
-    embedder: &EmbeddingClient,
-    batch_limit: usize,
-) -> Result<usize> {
-    let pending = store.take_pending_cues(batch_limit, embedder.index())?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let graph = if let Some(graph) = loaded_graph {
-        graph
-    } else {
-        if cold_vectors.is_none() {
-            let store = store.clone();
-            let index = embedder.index().clone();
-            *cold_vectors = Some(tokio::task::spawn_blocking(move || -> Result<_> {
-                let snapshot = GraphSnapshot {
-                    cues: store.load_embedding_cues(&index)?,
-                    memories: Vec::new(), wikis: Vec::new(), synapses: Vec::new(),
-                };
-                Ok(Arc::new(RwLock::new(NeuronGraph::from_snapshot(snapshot))))
-            }).await??);
-        }
-        cold_vectors.as_ref().expect("initialized cold vector view")
-    };
-    let mut vectors = Vec::new();
-    let embedded = persist_cue_batches(store, graph, embedder, &pending, Some(&mut vectors)).await?;
-    if vectors.is_empty() {
-        return Ok(0);
-    }
-    if loaded_graph.is_some() {
-        let graph = graph.clone();
-        let store = store.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let links = store.load_cue_synapses()?;
-            let changed = vectors.into_iter().map(|(id, _, vector)| (id, vector)).collect();
-            graph.write().expect("graph write lock poisoned").refresh_cue_vectors(changed, links);
-            Ok(())
-        }).await??;
-    } else {
-        let cues = vectors.into_iter().map(|(id, term, vector)| StoredCueRow {
-            id, norm_term: term.to_lowercase(), term,
-            embedding: Some(QuantizedVec::quantize(&vector)), degree: 0,
-        }).collect();
-        graph.write().expect("graph write lock poisoned").extend_snapshot(GraphSnapshot {
-            cues, memories: Vec::new(), wikis: Vec::new(), synapses: Vec::new(),
-        });
-    }
-    Ok(embedded)
-}
-
 async fn persist_cue_batches(
     store: &SqliteStore,
     graph: &Arc<RwLock<NeuronGraph>>,
     embedder: &EmbeddingClient,
     pending: &[(String, String)],
-    mut changed: Option<&mut Vec<(String, String, Vec<f32>)>>,
+    changed: &mut Vec<(String, Vec<f32>)>,
 ) -> Result<usize> {
     let mut embedded = 0;
     for batch in pending.chunks(embedder.batch_size()) {
@@ -119,7 +66,7 @@ async fn persist_cue_batches(
             }
         };
 
-        for ((cue_id, term), vector) in batch.iter().zip(vectors.into_iter()) {
+        for ((cue_id, _), vector) in batch.iter().zip(vectors.into_iter()) {
             let synonyms: Vec<(String, f32)> = {
                 let graph = graph.read().expect("graph read lock poisoned");
                 graph
@@ -142,9 +89,7 @@ async fn persist_cue_batches(
                 embedder.index(),
                 &synonyms,
             )?;
-            if let Some(vectors) = &mut changed {
-                vectors.push((cue_id.clone(), term.clone(), vector));
-            }
+            changed.push((cue_id.clone(), vector));
             embedded += 1;
         }
     }
@@ -394,40 +339,6 @@ mod tests {
         assert_eq!(embed_pending_cues(&store, &graph, &embedder, 1000).await.unwrap(), 2);
         assert_eq!(store.take_pending_cues(1000, embedder.index()).unwrap().len(), 1);
         assert_eq!(graph.read().unwrap().cue_vectors.iter().filter(|vector| vector.is_some()).count(), 2);
-        server.finish().await;
-    }
-
-    #[tokio::test]
-    async fn hub_updates_cue_vectors_and_links_without_replacing_the_memory_graph() {
-        let server = MockServer::start(vec![
-            MockResponse::json(200, embedding_response(1)),
-            MockResponse::json(200, embedding_response(2)),
-        ]).await;
-        let store = store_with_cues(3);
-        let embedder = embedding_client(server.base_url.clone(), 2);
-        // Cold embedding stores vectors even when nobody has used recall.
-        let mut cold = None;
-        assert_eq!(embed_pending_hub_cues(&store, None, &mut cold, &embedder, 1).await.unwrap(), 1);
-        assert!(cold.as_ref().unwrap().read().unwrap().mem_meta.is_empty());
-        let snapshot = store.load_graph_snapshot(embedder.index()).unwrap();
-        let graph = Arc::new(RwLock::new(NeuronGraph::from_snapshot(snapshot)));
-        let memory = crate::engine::graph::NodeRef::Memory(0);
-        let memory_edges = graph.read().unwrap().neighbors(memory).len();
-        assert_eq!(embed_pending_hub_cues(&store, Some(&graph), &mut cold, &embedder, 2).await.unwrap(), 2);
-        let refreshed = graph.read().unwrap();
-        let rebuilt = NeuronGraph::from_snapshot(store.load_graph_snapshot(embedder.index()).unwrap());
-        assert_eq!(refreshed.neighbors(memory).len(), memory_edges);
-        assert_eq!(refreshed.cue_vectors.iter().filter(|item| item.is_some()).count(), 3);
-        for index in 0..3 {
-            let cue = crate::engine::graph::NodeRef::Cue(index);
-            let updated = refreshed.neighbors(cue);
-            let expected = rebuilt.neighbors(cue);
-            assert_eq!(updated.len(), expected.len());
-            assert!(updated.iter().all(|edge| expected.iter().any(|other| {
-                edge.target == other.target && edge.weight == other.weight
-            })));
-        }
-        drop(refreshed);
         server.finish().await;
     }
 }

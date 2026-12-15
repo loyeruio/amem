@@ -1,3 +1,4 @@
+import { ImpressionSheet, PortraitDetails } from "./ImpressionSheet.jsx";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ShareNetworkIcon } from "@phosphor-icons/react/dist/csr/ShareNetwork";
 import { TrashIcon } from "@phosphor-icons/react/dist/csr/Trash";
@@ -18,6 +19,7 @@ import { harnessBrand } from "./harnessBrands.js";
 import "./profileStudio.css";
 import { exportReviews, publicRules } from "./profileShareData.js";
 
+const FirstImpression = lazy(() => import("./FirstImpression.jsx"));
 const ProfileShareCard = lazy(() => import("./ProfileShareCard.jsx"));
 
 const CATEGORIES = [
@@ -62,7 +64,7 @@ function ProfileSourceLink({ title, onClick }) {
   </button>;
 }
 
-function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect, onOpenSource, t }) {
+function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect, onOpenSource, onDraft, hasDraft, zh, t }) {
   const boxRef = useRef(null);
   const wheelState = useRef({ last: 0, direction: 0, delta: 0, flipped: false });
   const count = quotes.length;
@@ -109,11 +111,26 @@ function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect,
           onStep(1);
         }
       }}>
-      <blockquote key={`${activeIndex}:${active.quote}`} data-direction={count > 1 ? direction : undefined}>
-        “{active.quote}”
-      </blockquote>
+      {/* All readings share one grid cell. The tallest reserves space even
+          after a font load or resize. Only the active reading is accessible. */}
+      <div className="persona-quote-stack" aria-live="polite" aria-atomic="true">
+        {quotes.map((item, idx) => <div key={item.quote} aria-hidden={idx !== activeIndex}>
+          <div className="persona-memory-date">
+            <strong>{zh ? "那次你说" : "In your words"}</strong>
+            {item.agent && <span>{agentLabel(item.agent)}</span>}
+            {item.date && <time>{item.date}</time>}
+          </div>
+          <blockquote data-direction={idx === activeIndex && count > 1 ? direction : undefined}>
+            “{item.quote}”
+          </blockquote>
+          {item.context && <div className="persona-memory-scene">{item.context}</div>}
+        </div>)}
+      </div>
       <figcaption>
-        <span>{t("In your own words")}</span>
+        <button type="button" className="persona-quote-origin" onClick={() => onDraft(active.quote)}>
+          <NotePencil size={14} aria-hidden="true" />
+          {hasDraft ? (zh ? "继续编辑规范" : "Resume draft") : (zh ? "写成协作规范" : "Draft guideline")}
+        </button>
         {count > 1 && <span className="persona-signature-controls">
           {quotes.map((item, idx) => <button type="button" key={item.quote}
             className="persona-signature-dot"
@@ -122,10 +139,12 @@ function SignatureQuoteWheel({ quotes, activeIndex, direction, onStep, onSelect,
             title={item.quote}
             onClick={() => onSelect(idx)} />)}
         </span>}
-        {active.sessionId && onOpenSource && <button className="persona-quote-origin" type="button"
+        {onOpenSource && quotes.some((item) => item.sessionId) &&
+          <button className="persona-quote-origin" type="button" aria-hidden={!active.sessionId}
+          disabled={!active.sessionId}
           title={active.label || t("Open the original quote")}
           onClick={() => onOpenSource({ sessionId: active.sessionId, turnIndex: active.turnIndex })}>
-          {t("Open the original quote")}<ArrowUpRight size={13} aria-hidden="true" />
+          {zh ? "回到原话" : "Open turn"}<ArrowUpRight size={13} aria-hidden="true" />
         </button>}
       </figcaption>
     </figure>
@@ -195,7 +214,7 @@ function useImpressionCopyMotion(text) {
   return copy;
 }
 
-function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen, onEvidenceChange, onOpenSource, onShare, generation, t, language }) {
+function AgentImpressionRow({ agent, impression, quote, submission, onOpenSource, onShare, generation, t, language }) {
   const archetype = impression.mbti_archetype;
   const summary = cleanText(impression.summary);
   const headline = cleanText(impression.headline);
@@ -217,18 +236,17 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
   const brand = harnessBrand(agent.agent);
   return (
     <div className="persona-ai-shell" data-can-regenerate={!!generation || undefined}>
-    <details className="persona-card persona-ai-card" open={evidenceOpen}
+    <div className="persona-card persona-ai-card"
       style={{ "--deck-brand": brand.ink, "--deck-brand-dark": brand.darkInk }}>
-      <summary onClick={(event) => {
-        event.preventDefault();
-        onEvidenceChange(!evidenceOpen);
-      }}>
+      <ImpressionSheet onOpenSource={onOpenSource}
+        title={<><HarnessIcon agent={agent.agent} size={30} />{agentLabel(agent.agent)}</>}
+        lead={quote || headline || t("Read this AI’s observations")}
+        trigger={<button type="button" className="persona-ai-face" aria-label={agentLabel(agent.agent) + " · " + t("Show evidence")}>
         <span className="persona-ai-identity">
           <HarnessIcon agent={agent.agent} size={36} />
           <strong>{agentLabel(agent.agent)}</strong>
           <span className="persona-ai-disclose">
             <span className="persona-ai-expand">{t("Show evidence")}</span>
-            <span className="persona-ai-collapse">{t("Hide evidence")}</span>
             <ChevronDown className="persona-disclosure" size={17} weight="bold" aria-hidden="true" />
           </span>
         </span>
@@ -248,11 +266,11 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
           {agent.session_count != null && <span>{t("{0} sessions", [format.format(agent.session_count)])}</span>}
           {agent.memory_count != null && <span>{t("{0} memories", [format.format(agent.memory_count)])}</span>}
         </span>
-      </summary>
-      <div className="persona-ai-details">
+      </button>}>
+      {openSource => <div className="persona-ai-details">
         {submission && !submission.session_id && <p>{t("This Agent sent its impression directly without attaching a conversation.")}</p>}
         {submission?.session_id && <ProfileSourceLink title={t("Open the conversation behind this impression")}
-          onClick={() => onOpenSource?.({ sessionId: submission.session_id, turnIndex: submission.turn_index })} />}
+          onClick={() => openSource({ sessionId: submission.session_id, turnIndex: submission.turn_index })} />}
         {amemDraft && <div className="persona-generated-observation">
           <h3>{t("Amem draft")}</h3>
           <p ref={draftCopy} aria-live="polite">{amemDraft}</p>
@@ -276,7 +294,7 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
                 {(topic.sources || []).map((source, index) => (
                   <button type="button" key={source.session_id + ":" + (source.turn_index ?? index)} className="agent-topic-source"
                     title={[source.label?.trim(), source.quote?.trim()].filter(Boolean).join(" · ")}
-                    onClick={() => onOpenSource?.({ sessionId: source.session_id, turnIndex: source.turn_index })}>
+                    onClick={() => openSource({ sessionId: source.session_id, turnIndex: source.turn_index })}>
                     {t("Source {0}", [index + 1])}<ArrowUpRight size={11} aria-hidden="true" />
                   </button>
                 ))}
@@ -286,13 +304,14 @@ function AgentImpressionRow({ agent, impression, quote, submission, evidenceOpen
         </section>}
         {sources.length > 0 && <ul className="agent-evidence-list">
           {sources.map(({ sessionId, turnIndex, label, quote: excerpt }) => <li key={sessionId + ":" + (turnIndex ?? "")}>
-            <ProfileSourceLink title={label} onClick={() => onOpenSource?.({ sessionId, turnIndex })} />
+            <ProfileSourceLink title={label} onClick={() => openSource({ sessionId, turnIndex })} />
             {excerpt && <p>{turnIndex == null
               ? (zh ? "会话摘录 · " : "Excerpt · ") + excerpt : `“${excerpt}”`}</p>}
           </li>)}
         </ul>}
-      </div>
-    </details>
+      </div>}
+      </ImpressionSheet>
+    </div>
     <div className="persona-ai-actions">
       {generation}
       <button type="button" className="persona-icon-button persona-ai-share" onClick={onShare}
@@ -316,8 +335,11 @@ function profileReviews(agents, impressions, submissions) {
   const reviews = [];
   const remaining = [];
   for (const agent of allAgents.values()) {
-    const impression = byAgent.get(agent.agent) || {};
+    const base = byAgent.get(agent.agent) || {};
     const submission = submissions[agent.agent];
+    const impression = submission?.mbti_code ? { ...base, mbti_archetype: {
+      code: submission.mbti_code, title: "", reason: "",
+    } } : base;
     const headline = cleanText(impression?.headline);
     const summary = cleanText(impression?.summary);
     const evidenced = impression?.evidence_sessions?.length || agent.memory_count > 0;
@@ -371,6 +393,7 @@ function ResearchProgress({ progress, message, onStop, t }) {
   const current = actions.findLast(item => item.stage === progress.stage);
   const stage = progress.stage?.startsWith("agent:")
     ? t("Analyzing {0}…", [agentLabel(progress.stage.slice(6))])
+    : progress.stage === "profile-review" ? t("Checking impressions against your words…")
     : progress.stage === "synthesis"
       ? t("Synthesizing cross-AI impressions and guidelines…")
       : t("Preparing local session corpus…");
@@ -380,6 +403,7 @@ function ResearchProgress({ progress, message, onStop, t }) {
   const percent = done ? 100 : Math.min(95, Math.round(((progress.completed + sections) / Math.max(1, progress.total)) * 100));
   const status = progress.running
     ? progress.stopping ? t("Stopping research…") : stage
+    : done && progress.review_held ? t("Some drafts lacked evidence. Previous impressions kept where available.")
     : done ? t("Impressions updated")
     : progress.draft_available ? t("Draft saved")
     : progress.outcome === "stopped" ? t("Research stopped") : t("Research incomplete");
@@ -398,6 +422,12 @@ function ResearchProgress({ progress, message, onStop, t }) {
         <strong>{t("Research details")}</strong>
         {progress.total > 0 && <span>{progress.completed} / {progress.total}</span>}
       </div>
+      {done && progress.cards_updated?.length > 0 && <p className="profile-research-current">
+        {t("Reviewed this time")} · {progress.cards_updated.map(agentLabel).join(" · ")}
+      </p>}
+      {done && progress.cards_retained?.length > 0 && <p className="profile-research-current">
+        {t("Kept earlier wording")} · {progress.cards_retained.map(agentLabel).join(" · ")}
+      </p>}
       {progress.running && current && <p className="profile-research-current">{researchActivityText(current, t)}</p>}
       {message && <p className="profile-research-current">{message}</p>}
       {recent.length > 0 && <ol className="profile-recent-actions" aria-label={t("Recent research steps")}>
@@ -419,13 +449,14 @@ function AgentGenerationControl({ agent, signed, progress, blocked, onReview, on
   const running = progress?.running;
   const outcome = progress?.outcome;
   const status = running
-    ? (progress.stopping ? t("Stopping research…") : t("Regenerating {0}’s impression…", [label]))
+    ? (progress.stopping ? t("Stopping research…") : progress.stage === "card-review" ? t("Checking impressions against your words…") : t("Regenerating {0}’s impression…", [label]))
     : outcome === "completed" ? t("{0}’s impression updated", [label])
     : outcome === "budget_paused" ? t("The next request was estimated to exceed the remaining budget. The previous card is still available.")
     : outcome === "stopped" ? t("Research stopped")
     : outcome === "failed" ? t("Could not regenerate this impression.") : "";
   const cause = progress?.error;
   const error = cause === "PI_NO_SOURCES" ? "Pi couldn't verify any source conversations."
+    : cause === "PI_REVIEW_HELD" || cause === "PI_REVIEW_INVALID" ? "Could not verify the new impression. The previous card was kept."
     : cause === "PROFILE_CARD_INVALID" ? "The model didn’t return a usable impression."
     : cause === "PI_RUNTIME_UNAVAILABLE" ? "Pi needs a working Node.js runtime."
     : cause === "PI_MODEL_AUTH" ? "The model rejected the configured API key."
@@ -617,7 +648,6 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   const [notice, setNotice] = useState("");
   const [copiedMd, setCopiedMd] = useState(false);
   const [pane, setPane] = useState("impressions");
-  const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [category, setCategory] = useState("all");
   const [editor, setEditor] = useState(null);
   const summaryTrigger = useRef(null);
@@ -666,7 +696,6 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   }, [active, loadInsights]);
 
   const [reviewGeneration, setReviewGeneration] = useState(null);
-  const [reuseEvidence, setReuseEvidence] = useState(true);
   const [startingGeneration, setStartingGeneration] = useState(false);
   const [generationStartError, setGenerationStartError] = useState("");
   const estimateTrigger = useRef(null);
@@ -758,15 +787,35 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
       : signatureQuote
         ? [{ quote: signatureQuote, session_id: signatureSource?.session_id, turn_index: signatureSource?.turn_index, label: signatureSource?.label }]
         : [];
-    return rawList
-      .map((item) => ({
-        quote: item.quote?.trim() || "",
-        sessionId: item.session_id || "",
-        turnIndex: item.turn_index,
-        label: readableSourceTitle(item.label) || cleanText(item.label),
-      }))
-      .filter((item) => Boolean(item.quote));
-  }, [insights.signature_quotes, signatureQuote, signatureSource]);
+    // Local recollections never enter the public share payload.
+    const moments = (data?.observations?.items || [])
+      .filter(item => item.available && item.session_id && item.quote?.trim()
+        && (!item.feedback || item.feedback.view === "consistent"))
+      .map(item => ({
+        quote: item.quote.trim(), sessionId: item.session_id, turnIndex: item.turn_index,
+        agent: item.agent, context: item.context, label: item.context,
+        date: item.timestamp ? new Date(item.timestamp * 1000).toLocaleDateString(language,
+          { year: "numeric", month: "short", day: "numeric" }) : "",
+      }));
+    const signatures = rawList.map(item => ({
+      quote: item.quote?.trim() || "",
+      sessionId: item.session_id || "",
+      turnIndex: item.turn_index,
+      label: readableSourceTitle(item.label),
+    })).filter(item => item.quote && !data?.observations?.items?.some(observation =>
+      observation.session_id === item.sessionId && observation.turn_index === item.turnIndex));
+    const seen = new Set();
+    const all = [...moments, ...signatures].filter(item => {
+      if (seen.has(item.quote)) return false;
+      seen.add(item.quote);
+      return true;
+    });
+    if (!moments.length) return all;
+    const today = new Date();
+    const day = Math.floor((today.getTime() - today.getTimezoneOffset() * 60000) / 86400000);
+    const start = day % moments.length;
+    return [...all.slice(start), ...all.slice(0, start)];
+  }, [insights.signature_quotes, signatureQuote, signatureSource, data?.observations, language]);
   const [quoteState, setQuoteState] = useState({ index: 0, direction: 1 });
   const activeQuoteIndex = signatureQuotes.length
     ? ((quoteState.index % signatureQuotes.length) + signatureQuotes.length) % signatureQuotes.length
@@ -783,7 +832,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
       direction: nextIdx === prev.index ? prev.direction : (nextIdx > prev.index ? 1 : -1),
     }));
   }, []);
-  const hasEditorial = Boolean(publicTitle || oneLiner || shareSummary || signatureQuotes.length);
+  const hasEditorial = Boolean(publicTitle || oneLiner || shareSummary || insights.signature_quotes?.length || signatureQuote);
   const tags = Array.from(new Set((insights.identity_tags || []).map(cleanText).filter(Boolean)));
   const displayedTags = hasEditorial ? tags.slice(0, 5) : [];
   const legacyTitle = hasEditorial ? "" : tags[0];
@@ -827,7 +876,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
   };
 
   const hasVerifiedEvidence = Boolean((insights.agent_impressions || []).some((item) => item.evidence_sessions?.length));
-  const useExistingEvidence = hasVerifiedEvidence && reuseEvidence;
+  const useExistingEvidence = hasVerifiedEvidence && (reviewGeneration?.reuseEvidence
+    ?? !!data?.draft_reusing?.includes(language === "zh-CN" ? "zh-CN" : "en"));
   const reviewingObservations = Boolean(reviewGeneration?.observations);
   const zh = language === "zh-CN";
   const usePerspectives = reviewGeneration?.reference && !reviewGeneration.skipReference;
@@ -931,6 +981,14 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
     persistInsights({ guidelines: next }, t("Guideline removed."));
   };
 
+  const hasDraft = !!(newRule.rule.trim() || newRule.title.trim());
+  const draftQuote = quote => {
+    if (!hasDraft) setNewRule({ category: "communication", severity: "prefer", title: "", rule: quote });
+    setPane("guidelines");
+    setAddingRule(true);
+    scroll.current?.scrollTo({ top: 0, behavior: "instant" });
+  };
+
   const saveNewRule = async (event) => {
     event.preventDefault();
     if (!newRule.rule.trim()) return;
@@ -947,7 +1005,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
       evidence_session_id: null,
       origin: "manual",
     };
-    await persistInsights({ guidelines: [item, ...(insights.guidelines || [])] }, t("Guideline saved and synced."));
+    if (!await persistInsights({ guidelines: [item, ...(insights.guidelines || [])] }, t("Guideline saved and synced."))) return;
     setNewRule({ category: "communication", severity: "prefer", title: "", rule: "" });
     setAddingRule(false);
   };
@@ -1063,7 +1121,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
 
         {loading ? <div className="profile-loading">{t("Loading AI impressions…")}</div> : (
           <div className="profile-layout">
-            {pane === "impressions" && <div className="profile-impressions profile-section">
+            {pane === "impressions" && <div className="profile-impressions profile-section" data-first-card={data && !reviews.length || undefined}
+              data-empty-portrait={data && !reviews.length && !hasEditorial && !displayedSummary && !insights.generated_at || undefined}>
               <section className="persona-card persona-main-card" aria-label={t("Cross-AI profile")}>
                 <header className="persona-card-header">
                   <div className="persona-card-meta">
@@ -1106,22 +1165,23 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                     {displayedTags.length > 0 && <div className="profile-tag-row">
                       {displayedTags.map((tag) => <span className="profile-tag" key={tag}>{tag}</span>)}
                     </div>}
+                  </div>
+                  {(signatureQuotes.length > 0 || corpus.agents.length > 0) && <aside className="portrait-context">
                     {signatureQuotes.length > 0 && <SignatureQuoteWheel quotes={signatureQuotes}
                       activeIndex={activeQuoteIndex} direction={quoteState.direction}
-                      onStep={stepSignatureQuote} onSelect={selectSignatureQuote} onOpenSource={onOpenSource} t={t} />}
-                  </div>
-                </div>
-
-                <footer className="persona-card-facts">
+                      onStep={stepSignatureQuote} onSelect={selectSignatureQuote} onOpenSource={onOpenSource}
+                      onDraft={draftQuote} hasDraft={hasDraft} zh={zh} t={t} />}
+                    <div className="persona-card-facts">
                   <dl className="persona-metrics">
                     {metrics.map(({ value, label }) => <div key={label}>
                       <dt>{label}</dt><dd>{value}</dd>
                     </div>)}
                   </dl>
-                </footer>
+                    </div>
+                  </aside>}
+                </div>
 
-                {(displayedSummary || legacyTitle || contributingAgents.length > 0 || archetype) && <details className="persona-summary-details">
-                  <summary>{t("Read the full portrait")}<ChevronDown size={14} aria-hidden="true" /></summary>
+                {(displayedSummary || legacyTitle || contributingAgents.length > 0 || archetype) && <PortraitDetails>
                   {legacyTitle && <strong>{legacyTitle}</strong>}
                   {displayedSummary && <p>{displayedSummary}</p>}
                   {!hasEditorial && tags.length > 1 && <p>{tags.slice(1, 7).join(" · ")}</p>}
@@ -1134,7 +1194,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                     <span>{t("Across your AI tools")}</span>
                     <div>{contributingAgents.map(agent => <HarnessIcon key={agent} agent={agent} named size={26} />)}</div>
                   </div>}
-                </details>}
+                </PortraitDetails>}
               </section>
 
               <section className="profile-section persona-review-section">
@@ -1148,7 +1208,7 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                         data-deck-id={agent.agent} data-deck-label={agentLabel(agent.agent)}
                         onShare={canShare(agent.agent) ? (event) => openShare(event, agent.agent) : undefined}
                         submission={submission}
-                        evidenceOpen={evidenceOpen} onEvidenceChange={setEvidenceOpen} onOpenSource={onOpenSource}
+                        onOpenSource={onOpenSource}
                         generation={agent.session_count > 0 && <AgentGenerationControl agent={agent.agent} signed={!!submission}
                           progress={cardProgress?.agent === agent.agent ? cardProgress : null}
                           blocked={blockedGeneration} onReview={openGenerationReview} onStop={stopGenerate} t={t} />}
@@ -1156,11 +1216,10 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                     ))}
                   </ProfileCardDeck>
                 ) : (
-                  <div className="persona-card profile-empty-card">
-                    <p>{corpus.agents.length ? t("No AI impressions yet") : t("No AI sessions indexed yet. Configure your Harness directories in Personal settings.")}</p>
-                    {!corpus.agents.length && <button type="button" className="secondary-button"
-                      onClick={() => onOpenSettings?.("sources")}>{t("Agent sources")}</button>}
-                  </div>
+                  <Suspense fallback={<p>{t("No AI impressions yet")}</p>}>
+                    <FirstImpression hasSessions={!!corpus.agents.length} modelReady={!!data?.model_ready}
+                      onSettings={onOpenSettings} onGenerate={openGenerationReview} blocked={blockedGeneration} />
+                  </Suspense>
                 )}
 
                 {remaining.length > 0 && <details className="persona-remaining">
@@ -1177,12 +1236,12 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                 </details>}
               </section>
 
-              {data && !data.model_ready && <aside className="persona-model-note">
+              {data && !data.model_ready && reviews.length > 0 && <aside className="persona-model-note">
                 <span>{t("Connect a model for a cross-AI portrait, or ask your own Agent to sign an impression via MCP.")}</span>
                 <button type="button" className="text-button" onClick={() => onOpenSettings?.("models")}>{t("Configure model")}</button>
                 <button type="button" className="text-button" onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(t("Based on our work together, write me a first-person impression. Show it to me, then save it with memory_submit_impression after I approve. You can omit the session ID."));
+                    await navigator.clipboard.writeText(zh ? "请根据你和我的实际交流写一条署名短评，有把握可附 MBTI 协作类型。一起给我看，确认后用 memory_submit_impression 保存，类型填 mbti_code。" : "Draft your own impression and optional collaboration mbti_code. Show both together and use memory_submit_impression after approval.");
                     setNotice(t("Copied"));
                   } catch { setError(t("Could not copy")); }
                 }}>{t("Copy prompt for my agent")}</button>
@@ -1198,81 +1257,97 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
                 disabled={!!blockedGeneration || !data.observation_model || !corpus.total_sessions}
                 onReview={event => openGenerationReview(event, null, data.observation_model)}
                 ring={observationProgress?.running && <ResearchRing running
-                  spin={observationProgress.stage === "observations-writing"}
+                  spin={["observations-writing", "observations-review"].includes(observationProgress.stage)}
                   percent={Math.round(100 * observationProgress.completed / observationProgress.total)} />} />}
             </div>}
 
             {pane === "guidelines" && <section className="profile-section profile-guidelines">
               <header className="persona-section-title persona-charter-heading">
-                <h2>{t("My AI collaboration charter")}</h2>
+                <div>
+                  <h2>{t("My AI collaboration charter")}</h2>
+                  <p>{zh ? "Agent 读取个人上下文时，会看到你启用的规范。"
+                    : "Agents can read enabled guidelines in your personal context. You decide which suggestions to adopt."}</p>
+                </div>
                 <button type="button" className="secondary-button" onClick={() => setAddingRule((open) => !open)}>
                   <Plus size={15} />{t("Add guideline")}
                 </button>
               </header>
+
+              {addingRule && <>
+                <p className="persona-draft-note">{zh
+                  ? "下次遇到同样的情况，你希望 AI 怎么做？改好后再保存，保存后会同步到个人上下文。"
+                  : "What should AI do next time? Edit before saving. Saved guidelines sync to your personal context."}</p>
+                <GuidelineEditor draft={newRule} onChange={setNewRule} onSubmit={saveNewRule}
+                  onCancel={() => {
+                    setAddingRule(false);
+                    setNewRule({ category: "communication", severity: "prefer", title: "", rule: "" });
+                  }} saving={saving} label="Save guideline" t={t} />
+              </>}
 
               {importablePreferences.length > 0 && <aside className="persona-model-note">
                 <span>{t("Found {0} saved preferences in your memory library ready to import.", [importablePreferences.length])}</span>
                 <button type="button" className="text-button" disabled={saving} onClick={importPreferences}>{t("Import into guidelines")}</button>
               </aside>}
 
-              {(insights.suggestions || []).length > 0 && <section className="persona-suggestions">
-                <header className="persona-section-title">
-                  <h3>{t("To review ({0})", [insights.suggestions.length])}</h3>
-                  <button type="button" className="text-button" disabled={saving} onClick={adoptAllSuggestions}>{t("Adopt all & sync")}</button>
-                </header>
-                <ProfileCardDeck label={t("To review ({0})", [insights.suggestions.length])} compact>
-                  {insights.suggestions.map((item) => <GuidelineCard item={item} key={item.id} t={t} onOpenSource={onOpenSource}>
-                    <button type="button" className="secondary-button" disabled={saving} onClick={() => adoptSuggestion(item)}>
-                      <Check size={14} />{t("Adopt")}
-                    </button>
-                    <button type="button" className="text-button" disabled={saving} onClick={() => dismissSuggestion(item)}>
-                      {t("Dismiss")}
-                    </button>
-                  </GuidelineCard>)}
-                </ProfileCardDeck>
-              </section>}
-
-              <div className="persona-section-title persona-rules-heading">
-                <h3>{t("Saved guidelines")}</h3>
-                <span>{t("{0} active guidelines", [activeCount])}</span>
+              <div className="persona-rule-workspace">
+                <section className="persona-saved-rules">
+                  <div className="persona-section-title persona-rules-heading">
+                    <h3>{t("Saved guidelines")}</h3>
+                    <span>{t("{0} active guidelines", [activeCount])}</span>
+                  </div>
+                  <div className="profile-filter-bar" role="group" aria-label={t("Guideline categories")}>
+                    {CATEGORIES.map(([key, label]) => (
+                      <button key={key} type="button" aria-pressed={category === key}
+                        className={category === key ? "filter-chip active" : "filter-chip"}
+                        onClick={() => setCategory(key)}>{t(label)}</button>
+                    ))}
+                  </div>
+                  {filteredGuidelines.length === 0 ? <div className="persona-card profile-empty-card">
+                    <p>{(insights.guidelines || []).length
+                      ? t("No guidelines in this category.")
+                      : t("No collaboration guidelines saved yet. Generate suggestions from your history or add one manually.")}</p>
+                  </div> : <div className="persona-rule-list" role="group" aria-label={t("Saved guidelines")}>
+                    {filteredGuidelines.map((item, index) => editingRuleId === item.id ? (
+                      <GuidelineEditor key={item.id} draft={editRuleDraft} onChange={setEditRuleDraft}
+                        onSubmit={saveEditedRule} onCancel={() => setEditingRuleId(null)} saving={saving} label="Save" t={t} />
+                    ) : (
+                      <GuidelineCard key={item.id} item={item} index={index} t={t} onOpenSource={onOpenSource}>
+                        <button type="button" role="switch" className="model-switch" aria-checked={item.enabled}
+                          disabled={saving} onClick={() => toggleRule(item.id)}>
+                          <span>{t(item.enabled ? "Enabled" : "Disabled")}</span><i aria-hidden="true" />
+                        </button>
+                        <span className="persona-rule-tools">
+                          <button type="button" className="persona-icon-button" title={t("Edit")} aria-label={t("Edit")}
+                            disabled={saving} onClick={() => {
+                              setEditingRuleId(item.id);
+                              setEditRuleDraft({ category: item.category, severity: item.severity, title: item.title, rule: item.rule });
+                            }}><NotePencil size={16} /></button>
+                          <button type="button" className="persona-icon-button content-danger" title={t("Delete")} aria-label={t("Delete")}
+                            disabled={saving} onClick={() => deleteRule(item.id)}><TrashIcon size={16} /></button>
+                        </span>
+                      </GuidelineCard>
+                    ))}
+                  </div>}
+                </section>
+                {(insights.suggestions || []).length > 0 && <section className="persona-suggestions">
+                  <header className="persona-section-title">
+                    <h3>{t("To review ({0})", [insights.suggestions.length])}</h3>
+                    {insights.suggestions.length > 1 && <button type="button" className="text-button" disabled={saving}
+                      onClick={adoptAllSuggestions}>{t("Adopt all & sync")}</button>}
+                  </header>
+                  <p className="persona-pending-hint">{zh ? "采纳后会保存为规范并同步到 MCP。" : "Adopt to save a guideline and sync it to MCP."}</p>
+                  <ProfileCardDeck label={t("To review ({0})", [insights.suggestions.length])} compact wheel dots={false}>
+                    {insights.suggestions.map((item) => <GuidelineCard item={item} key={item.id} t={t} onOpenSource={onOpenSource}>
+                      <button type="button" className="secondary-button" disabled={saving} onClick={() => adoptSuggestion(item)}>
+                        <Check size={14} />{t("Adopt")}
+                      </button>
+                      <button type="button" className="text-button" disabled={saving} onClick={() => dismissSuggestion(item)}>
+                        {t("Dismiss")}
+                      </button>
+                    </GuidelineCard>)}
+                  </ProfileCardDeck>
+                </section>}
               </div>
-              <div className="profile-filter-bar" role="group" aria-label={t("Guideline categories")}>
-                {CATEGORIES.map(([key, label]) => (
-                  <button key={key} type="button" aria-pressed={category === key}
-                    className={category === key ? "filter-chip active" : "filter-chip"}
-                    onClick={() => setCategory(key)}>{t(label)}</button>
-                ))}
-              </div>
-
-              {addingRule && <GuidelineEditor draft={newRule} onChange={setNewRule} onSubmit={saveNewRule}
-                onCancel={() => setAddingRule(false)} saving={saving} label="Save guideline" t={t} />}
-
-              {filteredGuidelines.length === 0 ? <div className="persona-card profile-empty-card">
-                <p>{(insights.guidelines || []).length
-                  ? t("No guidelines in this category.")
-                  : t("No collaboration guidelines saved yet. Generate suggestions from your history or add one manually.")}</p>
-              </div> : <ProfileCardDeck key={category} label={t("Saved guidelines")}>
-                {filteredGuidelines.map((item, index) => editingRuleId === item.id ? (
-                  <GuidelineEditor key={item.id} draft={editRuleDraft} onChange={setEditRuleDraft}
-                    onSubmit={saveEditedRule} onCancel={() => setEditingRuleId(null)} saving={saving} label="Save" t={t} />
-                ) : (
-                  <GuidelineCard key={item.id} item={item} index={index} t={t} onOpenSource={onOpenSource}>
-                    <button type="button" role="switch" className="model-switch" aria-checked={item.enabled}
-                      disabled={saving} onClick={() => toggleRule(item.id)}>
-                      <span>{t(item.enabled ? "Enabled" : "Disabled")}</span><i aria-hidden="true" />
-                    </button>
-                    <span className="persona-rule-tools">
-                      <button type="button" className="persona-icon-button" title={t("Edit")} aria-label={t("Edit")}
-                        disabled={saving} onClick={() => {
-                          setEditingRuleId(item.id);
-                          setEditRuleDraft({ category: item.category, severity: item.severity, title: item.title, rule: item.rule });
-                        }}><NotePencil size={16} /></button>
-                      <button type="button" className="persona-icon-button content-danger" title={t("Delete")} aria-label={t("Delete")}
-                        disabled={saving} onClick={() => deleteRule(item.id)}><TrashIcon size={16} /></button>
-                    </span>
-                  </GuidelineCard>
-                ))}
-              </ProfileCardDeck>}
             </section>}
           </div>
         )}
@@ -1292,19 +1367,29 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
             : "Filtered excerpts from sampled local conversations, including your words and preceding AI replies, will go to this model. Only your local observations will change."}</span>
         </div>}
         {!reviewingObservations && <div className="persona-reference">
-          {reviewGeneration.reference && <>
+          <p>{reviewGeneration.agent
+            ? (zh ? "PI 可以查这位 Agent 的本机记忆、搜索会话、核对上下文。短评只引用这位 Agent 的用户原话，已有公开画像只用于避免重复。" : "PI can look up this Agent’s local memories and conversations. Only your words from this Agent’s chats support the comment. Your public portrait helps avoid repetition.")
+            : useExistingEvidence
+              ? (zh ? "优先使用已核实的会话。生成画像时仍可补查原文。" : "Start with verified conversations. PI can still check original messages for the portrait.")
+              : (zh ? "PI 先为每位 AI 查找本机记忆、核对会话，再对照各自的短评和你的原话生成画像。" : "PI looks up local memories and chats for each AI, then compares their comments against your words.")}</p>
+          {data?.observation_model && <div className="persona-reference-target">
+            <span>{zh ? "资料发送至" : "Material sent to"}</span>
+            <bdi>{data.observation_model}</bdi>
+          </div>}
+          {reviewGeneration.reference && <section className="persona-reference-choice">
             <label className="persona-reuse-toggle">
               <input type="checkbox" checked={!!usePerspectives} disabled={startingGeneration}
+                aria-describedby="perspective-scope"
                 onChange={event => setReviewGeneration({ ...reviewGeneration, skipReference: !event.target.checked })} />
-              <span>{zh ? "先参考六维观察" : "Start with six perspectives"}</span>
+              <strong>{zh ? "参考六维观察" : "Use six perspectives"}</strong>
+              <span>{zh ? "最多核对 " + reviewGeneration.reference.count + " 条" : "Check up to " + reviewGeneration.reference.count}</span>
             </label>
-            {usePerspectives && <p>{zh
-              ? `最多核对 ${reviewGeneration.reference.count} 条。原话对得上的解读会发给 ${reviewGeneration.reference.model}。你写的补充留在本机。`
-              : `Check up to ${reviewGeneration.reference.count} readings against the original messages. Matching readings go to ${reviewGeneration.reference.model}. Your notes stay on this device.`}</p>}
-          </>}
-          <p>{reviewGeneration.agent
-            ? (zh ? "这张卡只用这位 Agent 的对话作依据。已有公开画像用于避免重复。" : "Only this Agent’s conversations count as evidence. Your public portrait helps avoid repetition.")
-            : (zh ? "各位 AI 先从自己的对话里写短评，再对照这些短评和原话写综合画像。" : "Each AI draws on its own conversations. The portrait compares their comments with the original messages.")}</p>
+            <div id="perspective-scope">
+              <p>{usePerspectives
+                ? (zh ? "只发送能核对到原话的解读。你写的补充留在本机。" : "Only readings matched to your words are sent. Your notes stay on this device.")
+                : (zh ? "本次不发送六维观察和你的补充。" : "Your observations and notes will stay on this device.")}</p>
+            </div>
+          </section>}
           {!reviewGeneration.reference && !data?.observations && data?.observation_model && !!corpus.total_sessions &&
             <button type="button" className="text-button" disabled={startingGeneration}
               onClick={() => setReviewGeneration({ observations: data.observation_model })}>
@@ -1314,7 +1399,8 @@ export default function ProfileStudio({ active, onOpenSource, onOpenSettings }) 
         {reviewGeneration.agent && insights.agent_comments?.[reviewGeneration.agent] &&
           <p className="persona-estimate-notes">{t("Amem’s new draft appears under evidence. The Agent’s signed comment stays on the card.")}</p>}
         {!reviewingObservations && !reviewGeneration.agent && hasVerifiedEvidence && <label className="persona-reuse-toggle">
-          <input type="checkbox" checked={reuseEvidence} onChange={(event) => setReuseEvidence(event.target.checked)} disabled={startingGeneration} />
+          <input type="checkbox" checked={useExistingEvidence}
+            onChange={event => setReviewGeneration({ ...reviewGeneration, reuseEvidence: event.target.checked })} disabled={startingGeneration} />
           <span>{t("Reuse verified conversations to refresh comments and per-Agent MBTI")}</span>
         </label>}
       </ModelTaskReview>}

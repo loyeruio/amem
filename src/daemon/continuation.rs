@@ -229,6 +229,7 @@ fn resume(
             }
         }
     }
+    state.store.exclude_changed_targets(&mut evidence)?;
     session.mission = excerpt(task_mission(&session.mission), 440);
     session.rolling_digest = excerpt(recorded_progress(&session.rolling_digest), 620);
     Ok((ContinuationContext::Resume { session }, evidence))

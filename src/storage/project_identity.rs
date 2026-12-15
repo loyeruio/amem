@@ -93,6 +93,11 @@ impl ProjectIndex {
         Self { groups, by_hash }
     }
 
+    pub(crate) fn named(&self, name: &str) -> Option<&Project> {
+        self.groups.iter().find(|p| p.name.eq_ignore_ascii_case(name)
+            || name.strip_prefix("local:") == Some(&p.id))
+    }
+
     pub fn group(&self, hash: &str) -> Option<&Project> {
         self.groups.get(*self.by_hash.get(hash)?)
     }
@@ -114,6 +119,21 @@ impl ProjectIndex {
         }
         scope
     }
+}
+
+/// Windows canonicalization adds a verbatim prefix while a directory
+/// exists. Reconstruct that exact key only for a missing absolute drive
+/// path. Callers also check the original stored spelling and local source.
+pub(crate) fn missing_directory_key(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    if !cfg!(windows) || !bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        || bytes.get(1..3) != Some(b":\\")
+        || path[3..].split('\\').any(|part| matches!(part, "" | "." | "..") || part.contains(['/', ':']))
+        || !matches!(Path::new(path).try_exists(), Ok(false))
+    {
+        return None;
+    }
+    Some(sha256_hex(&format!(r"\\?\{path}"))[..16].to_owned())
 }
 
 #[derive(Clone, Default)]

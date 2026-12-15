@@ -58,6 +58,12 @@ fn source_candidate(adapter: &str, root: &std::path::Path, path: &std::path::Pat
     if adapter == super::cline::ADAPTER {
         return path.starts_with(root) && super::cline::is_source(path);
     }
+    if matches!(adapter, "cursor" | "grok-build") {
+        return path.starts_with(root) && super::grok_build::session_key(path).is_some();
+    }
+    if adapter == "copilot" {
+        return path.starts_with(root) && super::copilot::session_key(path).is_some();
+    }
     if adapter == "trae-summary" {
         return path.starts_with(root) && super::trae::summary_id(path).is_some();
     }
@@ -193,7 +199,7 @@ async fn process_ready(
         info!("Passive extraction is waiting for a configured extraction model");
         return;
     }
-    // Old Edge left sealed and unsealed windows in collector-queue. Only a
+    // Earlier clients left sealed and unsealed windows in collector-queue. Only a
     // paired workspace with the original extraction capability may drain them.
     // Snapshot paths once. Never adopt new files written by a legacy daemon.
     let mut legacy = Vec::new();
@@ -201,10 +207,10 @@ async fn process_ready(
         if llm.can_extract_sessions() {
             match legacy_windows(&queue_path(false)) {
                 Ok(paths) => legacy = paths,
-                Err(error) => warn!(%error, "old Edge windows retained for retry on restart"),
+                Err(error) => warn!(%error, "pending extraction windows retained for retry on restart"),
             }
         } else {
-            info!("Old Edge windows retained until session extraction is available");
+            info!("Pending extraction windows retained until session extraction is available");
         }
     }
     info!("Passive extraction worker started");
@@ -558,8 +564,34 @@ pub fn spawn_passive_collector(
                 };
                 let parse_adapter = adapter.clone();
                 let parse_path = path.clone();
+                let roles = (personal && adapter == "codex" && (baseline || cursor == 0))
+                    .then(|| (store.roles.clone(), root.clone()));
+                let repair = (baseline && personal && cursor > 0 && matches!(adapter.as_str(),
+                    "antigravity" | "cline" | "cursor" | "trae-summary" | "copilot"))
+                    .then(|| (store.clone(), root.clone()));
                 let Ok(Ok(delta)) = tokio::task::spawn_blocking(move || {
-                    parse_log_delta(&parse_adapter, &parse_path, cursor)
+                    if let Some((roles, root)) = roles {
+                        if root.canonicalize().ok().zip(parse_path.canonicalize().ok())
+                            .is_some_and(|(root, file)| file.starts_with(root)) {
+                            roles.observe(&parse_path);
+                        }
+                    }
+                    let delta = parse_log_delta(&parse_adapter, &parse_path, cursor)?;
+                    if let Some((db, root)) = repair {
+                        if delta.new_offset == cursor && !delta.session_id.is_empty()
+                            && db.session_workspace(&delta.session_id).is_ok_and(|v|v.is_none())
+                            && root.canonicalize().ok().zip(parse_path.canonicalize().ok())
+                                .is_some_and(|(dir,file)|file.starts_with(dir))
+                        {
+                            if let Some(workspace) = delta.workspace_path.clone()
+                                .or_else(||super::workspace::from_metadata(&parse_adapter,&parse_path)) {
+                                if let Err(error) = db.fill_session_workspace(&delta.session_id, &delta.agent_product, &parse_path, &workspace) {
+                                    warn!(%error, "could not restore session workspace");
+                                }
+                            }
+                        }
+                    }
+                    Ok::<_,std::io::Error>(delta)
                 }).await else {
                     continue;
                 };
@@ -592,15 +624,17 @@ pub fn spawn_passive_collector(
                     delta.health.valid > 0 || delta.health.invalid == 0 || !delta.chunks.is_empty()
                 };
                 if observed {
-                    let mission = delta.mission.as_deref().map(|text| {
-                        redact(text)
+                    let mission = delta.mission.as_deref()
+                        .and_then(transcript_text)
+                        .map(|text| {
+                        redact(&crate::quality::answer_text(&text))
                             .chars()
                             .take(260)
                             .collect::<String>()
                             .split_whitespace()
                             .collect::<Vec<_>>()
                             .join(" ")
-                    });
+                    }).filter(|s| !s.is_empty());
                     let progress = if known_messages {
                         delta
                             .progress

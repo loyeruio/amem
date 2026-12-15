@@ -90,8 +90,50 @@ export function sendPiCommand(sessionId, command) {
   });
 }
 
+// A view switch transfers the subscription. Never retain a hidden view's handlers
+// or carry an authenticated stream across a token change.
+let activeFeed;
+
 export async function streamDaemonEvents({ signal, onOpen, onEvent }) {
+  if (signal.aborted) return;
   const token = getDaemonToken();
+  if (activeFeed && activeFeed.token !== token) activeFeed.controller.abort();
+  if (!activeFeed || activeFeed.controller.signal.aborted) {
+    const feed = { token, controller: new AbortController(), listeners: new Set() };
+    activeFeed = feed;
+    const finish = (error) => {
+      if (activeFeed === feed) activeFeed = undefined;
+      clearTimeout(feed.idle);
+      for (const listener of feed.listeners) listener.end(error);
+    };
+    readEvents(token, feed.controller.signal, () => {
+      feed.open = true;
+      for (const listener of feed.listeners) listener.onOpen?.();
+    }, (event) => {
+      for (const listener of feed.listeners) listener.onEvent(event);
+      if (event.kind === "recall_desync") feed.controller.abort();
+    }).then(() => finish(), finish);
+  }
+  const feed = activeFeed;
+  clearTimeout(feed.idle);
+  return new Promise((resolve, reject) => {
+    const leave = () => {
+      feed.listeners.delete(listener);
+      if (!feed.listeners.size) feed.idle = setTimeout(() => feed.controller.abort(), 1200);
+      resolve();
+    };
+    const listener = { onOpen, onEvent, end(error) {
+      signal.removeEventListener("abort", leave);
+      if (error) reject(error);
+      else resolve();
+    } };
+    feed.listeners.add(listener);
+    signal.addEventListener("abort", leave, { once: true });
+    if (feed.open) onOpen?.();
+  });
+}
+
+async function readEvents(token, signal, onOpen, onEvent) {
   const response = await fetch(`${baseUrl}/v1/events/stream`, {
     headers: token ? { authorization: `Bearer ${token}` } : {},
     signal,

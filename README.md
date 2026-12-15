@@ -18,6 +18,61 @@
   <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-475569">
 </p>
 
+## Quick start
+
+**1 · Install** with Node.js 20 or newer.
+
+```sh
+npm i -g @loyeruio/amem
+```
+
+Run `amem open` if your browser does not open. If PowerShell blocks scripts, use `npm.cmd` and `amem.cmd open`.
+
+[What's new in 0.1.8](./CHANGELOG.md#018) · Windows x64, Linux x64 and macOS on Apple silicon and Intel. Mac support starts with 0.1.8. Check `amem --version` after installing.
+
+**2 · Find a conversation.** Search for a familiar project under Sessions. Check Personal settings → Agent sources if it is missing. The example constellation and example card in AI Impressions need no model and leave your library untouched.
+
+**3 · Let another Agent find it.** In User guide → Connect MCP, choose a client and save the configuration. If the client was not detected, run the copied command or merge the JSON into its MCP settings. Keep Amem running and reconnect MCP or reopen the client. In a new conversation, try this.
+
+> Use Amem to find the last decision about the sign-in page. Quote the original line with a source. Tell me if it is missing.
+
+### Ask an Agent to set it up
+
+```text
+Install and start Amem Personal following its README. Check the OS, existing config, amem --version and amem status. Keep the current library and other services. Connect only this client.
+On Windows use npm.cmd and amem.cmd. Prefer install-mcp for this client. For custom JSON use install-mcp all --print-json to get absolute paths and arguments. Merge existing settings.
+Check whether this connection actually has the new Amem tools. If missing or stale, stop and ask me to reconnect MCP or reopen the client. Give me a verification prompt for a new conversation.
+After reconnecting, list sessions via session_peek and verify one actual line with session_read. Report an empty library honestly. Do not ask for keys in chat or send history to a provider without approval.
+```
+
+### Get a card of your own
+
+Try this in the chat you already have open.
+
+> Think of something we worked on together. In your own words, tell me one thing you noticed about working with me. If you have a good reason to suggest an MBTI collaboration style, include it. Show me the draft first. Once I approve it, save the card with `memory_submit_impression` and put the optional type in `mbti_code`.
+
+Open **AI Impressions** to see the signed card. A single Agent can write one without local history or a model configured in Amem. For a combined portrait, choose a provider in **Personal settings → Models** and test the connection. Hosted services receive the selected material and may charge for it. You can also use Ollama locally.
+
+<details>
+<summary>Other clients, a three-session trial and upgrades</summary>
+
+Reading logs and registering MCP have different coverage. Run `amem install-mcp workbuddy` or choose another target.
+
+| Clients | Targets |
+| --- | --- |
+| Codex, Claude Code, Cursor, Gemini CLI | `codex`, `claude-code`, `cursor`, `gemini-cli` |
+| Antigravity, WorkBuddy, TRAE | `antigravity`, `workbuddy`, `trae` |
+| Cline and Roo Code in VS Code | `cline`, `roo-code` |
+
+Use `--dry-run` for an optional preview or `--compact` for nine everyday tools. `amem install-mcp all` skips conflicting entries in detected clients and reports malformed files. Check the destination for multiple TRAE editions or alternative editors. Merge JSON manually when needed. The Windows binary is under `@loyeruio\amem\vendor\amem.exe` in the directory printed by `npm.cmd root -g`. The web command preserves your custom port and data directory.
+
+- `amem config` lists model status and presets. `amem config --provider ollama --model NAME` tests a local model and saves it if successful. Cloud presets include `openai`, `gemini`, `mistral`, `groq`, `openrouter`, `deepseek`, `siliconflow-intl` (global), `siliconflow` (China) and `qwen` (Beijing). Check the hostname against your account before testing. Pipe a key from a local secret store via `--key-stdin` or enter it in Settings. Saved keys are stored in your local settings file.
+- `amem sample` previews up to three recent conversations, preferring shorter ones within a 40,000-token input budget. When only part of a long conversation fits, the preview shows how many messages will run. The rest stays pending. Review the selection, provider and budget. After approval run `amem sample --confirm <selection>` and use `amem sample --status` to check progress. Use the same `--port` throughout for custom instances. Some sessions may yield no memories.
+- Review proposed annotations, Wiki drafts and impressions together. Save only approved items. Confirm the scope and cost of hosted processing separately. Client permissions still apply.
+- Set `AMEM_NO_AUTO_OPEN=1` to skip automatic launch. Use `amem up` for foreground operation. After upgrading, compare `amem --version` with `amem status`. When idle, restart the matching service and reconnect MCP.
+
+</details>
+
 <p align="center"><img src="./docs/assets/hero-screenshot.png" width="100%" alt="Amem 3D memory map in Full graph mode with an original conversation on the right"></p>
 <p align="center"><em>The full 3D memory graph in dark mode, with a search result and its original conversation. Screenshot uses demo data.</em></p>
 
@@ -27,7 +82,7 @@
 - **One memory across your tools.** Search supported local conversations and saved memories from the workspace or MCP. [Check your Agent’s coverage](#which-agents-have-readable-conversations)
 - **The conversation behind the memory.** Read the original transcript when available, jump from a linked note to its exact turn, and edit or delete a note when it needs correcting.
 - **A 3D map of what came back.** The WebGL star map lights up the recall path and shows how the matching memories, keywords, and Wiki pages connect.
-- **Local by default.** Sessions and memories stay on this machine by default. Pair with a Hub to sync across your devices when you need it. [Hub and Edge setup](./docs/HUB_EDGE.md)
+- **Local by default.** Sessions and memories stay on this machine by default. Pair with a Hub to sync across your devices when you need it. [Device sync with Hub](./docs/HUB_EDGE.md)
 
 ## Why Amem?
 
@@ -37,90 +92,39 @@
 | Check a result | A summary often leaves you hunting for the original message. | A linked note takes you back to the turn. |
 | Run it locally | A container stack needs its own services and storage. | Start Amem with one binary and one local data directory. |
 
-## Quick start
+## What can I do once MCP is connected?
 
-**1. Install Amem** · Node.js 20+
+### Pick up a task in another Agent
 
-```sh
-npm i -g @loyeruio/amem
-```
+Say you started a database migration in Claude Code and want Codex to finish it. Connect Codex to Amem on the same computer, reconnect MCP, then try this in the project.
 
-npm includes the Windows x64 and Linux x64 binaries. Installs and updates download only from npm. On macOS, check GitHub Releases or build from source below.
+> Find our last Claude Code conversation about the migration. Which checks passed? What still needs doing? Show me the original messages before you continue.
 
-Starting with 0.1.6, a desktop global install opens Amem in your default browser when npm allows the install script. Run `amem open` to open the workspace again, or `amem up` to run it in the terminal, including with earlier versions. Set `AMEM_NO_AUTO_OPEN=1` to skip opening the browser during installation.
+As long as Amem can read the logs, it can find those messages without a separate model. You can use the same prompt in [Antigravity](https://antigravity.google/docs/mcp/).
 
-**2. Add Amem to your client**
+### Find a conversation when you forget the project
 
-With a build that provides the installer, run `amem install-mcp all` to register detected clients, or run one of the commands below. Add `--dry-run` to preview.
+> I remember asking to keep the usage history when someone disables a token. Can you find the original conversation across my projects and check whether we changed our minds later?
 
-| Client | Setup |
+Include the project name if you remember it. When two answers disagree, ask for the dates and the conditions each answer applied to.
+
+### Check the evidence yourself
+
+Open **Project memory** and choose the view that matches your question.
+
+| What do you want to know? | Where to look |
 | --- | --- |
-| Claude Code | `amem install-mcp claude-code` |
-| Codex | `amem install-mcp codex` |
-| Cursor | `amem install-mcp cursor` |
-| Gemini CLI | `amem install-mcp gemini-cli` |
+| What did I ask for, and what did the Agent actually check? | In **Work review**, select a conversation and follow the turn number to the original message. |
+| Does that decision still apply? | Open **Project notes** to check the evidence and later changes. |
+| How do we do this next time? | Find the steps in **Project Wiki** and expand the sources to verify them. |
 
-**3. Open the workspace** at [127.0.0.1:47319](http://127.0.0.1:47319/). Start with a conversation or a saved memory.
+For a longer trail, ask the Agent to trace a decision through later changes and tests, citing each step. [How project queries work (Chinese)](docs/HUB_EDGE.md#查询范围与关联路径)
 
-**Prefer to have your agent set it up?** Paste this into your coding agent.
+### Correct a one-off request mistaken for a preference
 
-```text
-Help me install and start Amem on this machine using the README at https://github.com/loyeruio/amem.
-If a release package is unavailable, follow the source build steps. Add Amem to this client's MCP configuration.
-Open the local workspace, try a session search, and show me how to find the original message and start Amem next time.
-```
+Maybe one client needed a different delivery format. Open **AI Impressions → Six perspectives**, check the original message, then choose **Add my take → Just that situation**.
 
-## Use cases after connecting MCP
-
-### Ask your Agent to write a line about working with you
-
-> Think of something we worked on together, including this conversation. Tell me one thing you noticed, in your own voice. Show me the line, then use `memory_submit_impression` once I approve it.
-
-The signed line appears on the Agent’s card in **AI Impressions**. If the Agent attached a session, you can also open that conversation.
-
-### Correct an observation
-
-In **AI Impressions**, open an entry under **Six perspectives** to check the words behind it. For example, if a choice came from a one-off client request, choose **Add my take → Just that situation** and optionally explain why. You can also mark a misreading, a lasting preference or a change of mind. Your take appears first. You can still check the original reading, edit your note or undo it. Reload if another window saved a newer version.
-
-Generating observations requires a language model. Editing an existing observation works offline. Each perspective keeps up to six distinct moments in conversation order. The current sample and the most recent other moments stay. Older entries and their feedback can age out. Repeating a turn does not increase the count. Missing evidence stays visible as a gap.
-
-When reviewing usage, you can turn off **Start with six perspectives**. If enabled, Amem checks the current readings against their original turns. Matching short interpretations and conversation excerpts go to the selected model. One-off, misread or superseded interpretations, history and your private feedback stay local. The original conversations may still be sampled independently. You can generate impressions without prior readings.
-
-Each card uses readings and evidence from its own agent. The portrait compares this round’s comments with verified perspectives, including sources that have no card yet. Single-card refreshes use the public title and headline to avoid repetition. Updating perspectives does not rewrite your portrait or signed comments. Turn off **MBTI** before sharing to hide it in the preview, download and clipboard image.
-
-### Hand off a task to another agent
-
-You started a database migration in Claude Code and want Codex to finish it. Ask the new agent to find the earlier session, check what was verified, and identify the next unfinished step.
-
-> Use Amem to find the Claude Code session for this project's migration. Show me what was decided, which checks passed, and what's still open. Cite the source turns before we continue.
-
-**Continuing in Antigravity with Gemini?** Run Amem on the machine with the Claude Code logs and register `amem mcp` as a local server in Antigravity. Open the same project in Antigravity. When Gemini needs the reasoning behind a past decision or the result of an earlier test, it can use Amem to look up the relevant turns in the original Claude Code session. Reading an available transcript requires no model configuration in Amem. [Antigravity MCP setup](https://antigravity.google/docs/mcp/)
-
-> Continue work on this project. When you need an earlier decision or test result that the current files and chat don't explain, use Amem to check the relevant Claude Code turns before asking me to repeat the context. Cite what you found and carry on.
-
-To keep this lookup behavior across new chats, add the lookup instruction to the project's `GEMINI.md`. [Antigravity workspace rules](https://antigravity.google/docs/rules-workflows/)
-
-### Recover the reasoning behind a decision
-
-Open the project in your new agent and ask a specific question. You don’t need a session ID.
-
-> Why do we show the parent folder next to projects with the same name? Find the original explanation and tell me which checks actually ran. Flag anything still unverified.
-
-In **Project memory**, open **Project notes** to check a current decision, **Project Wiki** to read the background and follow the linked records, or **Work review** to inspect what an Agent actually checked. Adding a project note to a topic preserves its original validity period. Check historical sources from earlier versions before reusing them.
-
-Open **Decision history** in **Project notes** for recorded changes and disagreements. The page shows selected recent changes and changes related to this page. Ask an Agent to use `project_context` for a decision and `memory_evidence` for its sources. Check conflicting accounts before reusing them.
-
-Use **Project Wiki → Import Markdown** to preview a UTF-8 document up to 512 KiB and confirm the destination. Amem stores a local copy as background. It does not track the original file or infer decisions from the document.
-
-Open **Check cited passages** to locate a changed source by section and line. Keep the citation markers, review the edit, then confirm. Personal mode keeps the last eight pre-edit Markdown versions from manual edits after this upgrade. The check covers explicit markers only, up to 48 sources and 96 locations per page. Reviewing a page leaves the underlying records unchanged.
-
-In Personal, `project_context` searches the current workspace and folders you explicitly linked. It lists current notes, cautions, related Wiki topics and conversation excerpts separately. Use `memory_read_wiki` with a topic slug and `memory_evidence` with a source ID to check the record. Use `project_review` on a cited turn to inspect that task. A claim in a reply alone cannot confirm a test result.
-
-Keep the same absolute `workspace_path` for follow-ups. Use `memory_evidence` to check revisions and `session_read` to read the cited turn. These local queries work without a model configured in Amem. The search is bounded. If a source changed or you found no supporting evidence, say what’s missing.
-
-Include the page, action and constraints in the question. For example, “How did we handle simultaneous requests on the mobile returns page? Show me the original discussion.” Keep the full ticket number if you know it. Check the cited conversation before relying on a match. When paging through a large Codex log, Amem briefly reuses decoded dialogue and checks local file access on each read.
-
-The sidebar lists projects by their latest activity. Allow the initial scan to finish. For Codex, DeepSeek Harness and Grok Build, Amem uses the last dated dialogue turn when available. WorkBuddy build folders appear under their parent project. Hover over a conversation to see its original path. Display grouping does not link projects or change agent access.
+You can correct an existing observation offline. Your note stays on this computer. Amem skips the corrected interpretation when it writes the next impression, though it may still select the original conversation. You can hide the MBTI type before sharing.
 
 ### Keep a fix or working agreement for next time
 
@@ -152,7 +156,7 @@ Open **Personal settings → Agent sources** to see what Amem found on this comp
 | Partial history or format-dependent coverage | TRAE supplies local summaries. Claude Code’s fallback history contains user input only. Pi Agent and Roo Code have collector locations; original turns depend on the recorded format. Pi also supports the Amem lifecycle hook. |
 | No dedicated local reader | Doubao Office, DingTalk Wukong, Baidu Comate, Lingma and TRAE CLI have no dedicated local reader. Cloud-only chats on the ChatGPT and DeepSeek websites are also outside local collection. Installing an MCP server does not import that client's chat history. |
 
-**If your Agent can call MCP**, it can use its own model to recall existing memories and save an approved project decision with `memory_remember`, even without its own indexed session. Even a closed client with no local logs can sign a first-person impression with `memory_submit_impression` after your approval. Its name and words appear under **AI Impressions** and on its share card. Linking its own indexed session is optional. A turn annotation (`session_save_annotation`) needs a verifiable source turn; a new session Wiki (`session_save_wiki`) needs an existing indexed session and an approved draft. Amem’s built-in cross-Agent portrait generation uses its configured language model. [Local formats and paths](./docs/ADAPTERS.md#文件适配器)
+An Agent that supports MCP can look up memories, save an approved decision or [sign a card](#get-a-card-of-your-own) even if Amem cannot read that client’s chat history. Annotating a turn requires a verifiable message. Creating a session Wiki requires an indexed conversation and an approved draft. [Local formats and paths](./docs/ADAPTERS.md#文件适配器)
 
 ### With or without models
 
@@ -162,7 +166,7 @@ Open **Personal settings → Agent sources** to see what Amem found on this comp
 | **Language model configured** | Extract notes from a conversation, organize saved notes into a Wiki, or generate AI impressions and collaboration rules. Try organizing one session first. |
 | **Embedding model configured** | Search saved memories by meaning. An optional reranker can refine the results of deep recall. |
 
-Open **Settings → Models**, enable the model type you want, and enter the API base URL and model name. Enter an API key if your endpoint requires one. You can use a local OpenAI-compatible endpoint that is already running. With a hosted model, Amem sends the input needed for the operation to the provider, and the provider's usage charges apply. [Privacy details](./SECURITY.md)
+In **Personal settings → Models**, choose a provider preset and check the endpoint and model name, or enter your own. Enter an API key if your endpoint requires one. You can use a local OpenAI-compatible endpoint that is already running. With a hosted model, Amem sends the input needed for the operation to the provider, and the provider's usage charges apply. [Privacy details](./SECURITY.md)
 
 <details>
 <summary>Manual install, Windows PATH &amp; Troubleshooting</summary>

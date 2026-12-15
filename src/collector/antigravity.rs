@@ -98,7 +98,7 @@ pub(super) fn parse(path: &Path, previous: u64) -> io::Result<ParsedLogDelta> {
     Ok(ParsedLogDelta {
         session_id,
         agent_product: ADAPTER.into(),
-        workspace_path: None,
+        workspace_path: (revision != previous).then(|| super::workspace::antigravity(path)).flatten(),
         mission: turns.iter().find(|turn| turn.role == "user").map(|turn| title(&turn.text)),
         progress: turns.iter().rev().find(|turn| turn.role == "assistant").map(|turn| turn.text.clone()),
         status: (!turns.is_empty()).then_some("idle"),

@@ -1,4 +1,5 @@
 use super::server::AppState;
+use crate::protocol::types::SessionSummary;
 use crate::collector::adapters::{self, TranscriptTurn};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -85,6 +86,44 @@ pub(crate) fn load_visible(
     Ok(turns)
 }
 
+// FTS indexes text, not roles. Only expand verified local questions. Avoid
+// decoding a large log or an archive on every lookup; session_read remains available.
+pub(crate) fn append_reply(entry: &mut SessionSummary, index: usize, adapter: &str, path: &std::path::Path) {
+    const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+    if path.extension().is_some_and(|ext| ext == "zst" || ext == "zstd")
+        || !path.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES) {
+        return;
+    }
+    let Ok(turns) = load_visible(adapter, path, &entry.session_id) else { return };
+    let Some((_, text)) = entry.rolling_digest.split_once("] ") else { return };
+    if let Some(answer) = adjacent_reply(&turns, index, text) {
+        let visible = crate::quality::answer_text(text);
+        entry.rolling_digest = format!("[turn {index}] {visible}{answer}");
+    }
+}
+
+fn adjacent_reply(turns: &[TranscriptTurn], index: usize, excerpt: &str) -> Option<String> {
+    let mut dialogue = turns.iter().filter(|turn| is_dialogue(turn));
+    let anchor = dialogue.find(|turn| turn.turn_index == index)?;
+    if anchor.role != "user" || excerpt.is_empty() || !crate::quality::redact(&anchor.text).contains(excerpt) {
+        return None;
+    }
+    // A progress acknowledgement may precede the actual answer. Preserve
+    // the first and last reply with their own turn numbers and a shared budget.
+    let mut responses = dialogue.take_while(|turn| turn.role == "assistant").take(8)
+        .filter_map(|turn| crate::quality::session_digest(&turn.text).map(|text| (turn.turn_index, text)));
+    let first = responses.next()?;
+    let last = responses.last();
+    let mut answer = String::new();
+    for (num, text) in std::iter::once(first).chain(last) {
+        let remaining = 480usize.saturating_sub(answer.chars().count());
+        if remaining == 0 { break; }
+        answer.push_str(&format!("\n[turn {num}] assistant: "));
+        answer.extend(text.chars().take(remaining.min(320)));
+    }
+    Some(answer)
+}
+
 pub(crate) fn is_dialogue(turn: &TranscriptTurn) -> bool {
     matches!(turn.role.as_str(), "user" | "assistant" | "agent_handoff")
         && !turn.text.trim().is_empty()
@@ -96,6 +135,8 @@ pub(crate) struct SessionReadQuery {
     pub cursor: Option<String>,
     pub limit: Option<usize>,
     pub context: Option<usize>,
+    pub order: Option<String>,
+    pub tail: Option<usize>,
     pub workspace_path: Option<String>,
 }
 
@@ -108,6 +149,8 @@ pub(crate) struct SessionReadPage {
     pub matched_turns: Vec<usize>,
     pub next_cursor: Option<String>,
     pub turns: Vec<TurnSlice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_notes: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,8 +166,21 @@ pub(crate) struct TurnSlice {
     text: String,
 }
 
+fn visible_message(turn: &TranscriptTurn) -> std::borrow::Cow<'_, str> {
+    let visible: std::borrow::Cow<str> = if turn.role == "user" {
+        crate::quality::answer_text(&turn.text)
+    } else {
+        std::borrow::Cow::Borrowed(&turn.text)
+    };
+    match crate::quality::redact(&visible) {
+        std::borrow::Cow::Owned(clean) => std::borrow::Cow::Owned(clean),
+        _ => visible,
+    }
+}
+
 fn slice_turn(turn: &TranscriptTurn, start: usize, limit: usize) -> TurnSlice {
-    let mut chars = turn.text.chars().skip(start);
+    let visible = visible_message(turn);
+    let mut chars = visible.chars().skip(start);
     let text: String = chars.by_ref().take(limit).collect();
     TurnSlice {
         turn_index: turn.turn_index,
@@ -143,7 +199,17 @@ fn read_window(
     turns: Vec<TranscriptTurn>,
     query: SessionReadQuery,
 ) -> ReadResult<SessionReadPage> {
-    let turns: Vec<_> = turns.into_iter().filter(is_dialogue).collect();
+    let descending = match query.order.as_deref().unwrap_or("asc") {
+        "asc" => false,
+        "desc" => true,
+        _ => return Err((StatusCode::BAD_REQUEST,"order must be asc or desc")),
+    };
+    if query.tail.is_some_and(|n| !(1..=MAX_PAGE_TURNS).contains(&n)
+        || query.q.as_deref().is_some_and(|q| !q.trim().is_empty())) {
+        return Err((StatusCode::BAD_REQUEST, "Use tail=1..24 without query"));
+    }
+    let mut turns: Vec<_> = turns.into_iter().filter(is_dialogue)
+        .filter(|turn| turn.role != "user" || !crate::quality::answer_text(&turn.text).is_empty()).collect();
     let mut page = SessionReadPage {
         session_id: id,
         partial: false,
@@ -151,9 +217,18 @@ fn read_window(
         matched_turns: Vec::new(),
         next_cursor: None,
         turns: Vec::new(),
+        related_notes: Vec::new(),
+    };
+    // Work in traversal order, retaining the original turn numbers and
+    // forward character offsets even within a very long descending page.
+    if descending { turns.reverse(); }
+    let turns = match query.tail {
+        Some(n) if descending => &turns[..n.min(turns.len())],
+        Some(n) => &turns[turns.len().saturating_sub(n)..],
+        None => &turns[..],
     };
     let (start_turn, start_char) = match query.cursor {
-        None => (1, 0),
+        None => (if descending { usize::MAX } else { 1 }, 0),
         Some(cursor) => cursor
             .split_once(':')
             .and_then(|(turn, offset)| {
@@ -162,12 +237,14 @@ fn read_window(
             .filter(|(turn, _)| *turn > 0)
             .ok_or((StatusCode::BAD_REQUEST, "Invalid transcript cursor"))?,
     };
-    let start = turns.partition_point(|turn| turn.turn_index < start_turn);
+    let start = turns.partition_point(|turn| if descending {
+        turn.turn_index > start_turn
+    } else { turn.turn_index < start_turn });
     let terms = query.q.unwrap_or_default().to_lowercase();
     let terms: Vec<_> = terms.split_whitespace().collect();
     if terms.is_empty() {
         let mut remaining = PAGE_CHARS;
-        let limit = query.limit.unwrap_or(10).clamp(1, MAX_PAGE_TURNS);
+        let limit = query.limit.or(query.tail).unwrap_or(10).clamp(1, MAX_PAGE_TURNS);
         for turn in turns.iter().skip(start) {
             let offset = if turn.turn_index == start_turn {
                 start_char
@@ -199,7 +276,7 @@ fn read_window(
     let context = query.context.unwrap_or(1).min(2);
     let mut excerpts = std::collections::BTreeMap::new();
     for (index, turn) in turns.iter().enumerate().skip(start) {
-        let lower = turn.text.to_lowercase();
+        let lower = visible_message(turn).to_lowercase();
         let Some(offset) = terms.iter().try_fold(usize::MAX, |earliest, term| {
             lower.find(term).map(|offset| earliest.min(offset))
         }) else {
@@ -261,6 +338,10 @@ pub(crate) async fn read(
                 turn.source_signature = None;
             }
         }
+        let bindings: Vec<_> = page.turns.iter().map(|t|
+            (t.turn_index,t.role.as_str(),t.source_signature.as_deref())).collect();
+        page.related_notes = state.store.page_notes(&id,&bindings)
+            .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"Could not load related notes"))?;
         Ok(Json(page))
     })
     .await
@@ -270,6 +351,34 @@ pub(crate) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_window_observes_roles_and_source_identity() {
+        let mut turns = dialogue(&["原问题", "去查一下", "tool body", "已确认", "另一个问题", "其他内容"]);
+        for i in [1, 3, 5] { turns[i].role = "assistant".into(); }
+        turns[2].role = "tool".into();
+        let answer = adjacent_reply(&turns, 1, "原问题").unwrap();
+        assert!(answer.contains("[turn 2]") && answer.contains("[turn 4] assistant: 已确认"));
+        for other in ["tool body", "另一个问题", "其他内容"] {
+            assert!(!answer.contains(other));
+        }
+        assert!(adjacent_reply(&turns, 2, "去查一下").is_none());
+        assert!(adjacent_reply(&turns, 1, "stale").is_none());
+        turns[1].role = "agent_handoff".into();
+        assert!(adjacent_reply(&turns, 1, "原问题").is_none());
+    }
+
+    #[test]
+    fn wrappers_do_not_shift_signatures_or_leak_into_visible_offsets() {
+        let mut turn = dialogue(&["<user_query>第七步</user_query>"]).remove(0);
+        turn.role = "user".into();
+        let page = slice_turn(&turn, 1, 2);
+        assert_eq!(page.text, "七步");
+        assert_eq!(page.end_char, 3);
+        assert_eq!(page.source_signature, Some(crate::config::sha256_hex(&turn.text)));
+        turn.role = "assistant".into();
+        assert_eq!(visible_message(&turn), turn.text);
+    }
 
     fn dialogue(text: &[&str]) -> Vec<TranscriptTurn> {
         text.iter()

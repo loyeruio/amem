@@ -9,14 +9,14 @@ const groups = [
 ];
 
 export default function ObservatoryDock({
-  status, statusDetail, live, active, onOpenActivity, legend, activeLegend, visibleCount, onPin, onPreview, harnesses, machines, hint, onClear, clearLabel,
+  status, statusDetail, live, active, onOpenActivity, legend, activeLegend, visibleCount, onPin, onPreview, harnesses, hint, onClear, clearLabel,
 }) {
   const { t, language } = useT();
   const en = language === "en";
   const pinned = legend && legend.key === activeLegend?.key;
-  const sources = [...harnesses.map((source) => ({
+  const sources = harnesses.map((source) => ({
     key: "harness:" + source.id, kind: "harness", value: source.id, label: source.label, color: source.color,
-  })), ...machines];
+  }));
   const label = (item) => item.kind === "type" ? t(item.label) : item.label;
   const chip = (item) => (
     <button key={item.key} type="button" className="obs-legend-chip"

@@ -28,6 +28,8 @@ mod pi;
 mod agent_generation;
 #[path = "insights_copy.rs"]
 mod editorial;
+#[path = "insights_voice.rs"]
+mod voice;
 #[path = "insights_prompts.rs"]
 mod editorial_prompts;
 #[path = "insights_workspace.rs"]
@@ -36,6 +38,8 @@ mod workspace;
 mod agent_comment;
 #[path = "observations.rs"]
 mod observations;
+#[path = "insights_review.rs"]
+mod review;
 
 pub(crate) const INSIGHTS_FILE: &str = "personal-insights.json";
 
@@ -56,6 +60,11 @@ pub(crate) struct InsightsProgress {
     pub stopping: bool,
     pub draft_available: bool,
     pub sections_saved: usize,
+    pub review_held: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cards_updated: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cards_retained: Vec<String>,
     pub stage: String,
     pub completed: usize,
     pub total: usize,
@@ -216,7 +225,7 @@ struct GenerateRequest {
     #[serde(default)]
     dry_run: bool,
     #[serde(default)]
-    reuse_evidence: bool,
+    reuse_evidence: Option<bool>,
     max_input_tokens_budget: Option<u64>,
     language: Option<String>,
 }
@@ -240,6 +249,7 @@ struct InsightsSnapshot {
     personal_context: PersonalContext,
     personal_context_limit: usize,
     progress: InsightsProgress,
+    draft_reusing: Vec<&'static str>,
     model_ready: bool,
 }
 
@@ -286,10 +296,52 @@ fn insights_path() -> PathBuf {
     data_dir().join(INSIGHTS_FILE)
 }
 
+fn redact_insight(text: &str) -> std::borrow::Cow<'_, str> {
+    redact(text)
+}
+
 pub(crate) fn load_insights_store() -> PersonalInsightsStore {
     let path = insights_path();
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => {
+            let mut store = serde_json::from_slice::<PersonalInsightsStore>(&bytes).unwrap_or_default();
+            // Also protect legacy share text on read, without rewriting source logs.
+            let clean = |text: &mut String| {
+                if let std::borrow::Cow::Owned(safe) = redact(text) {
+                    *text = safe;
+                }
+            };
+            for text in [&mut store.persona_title, &mut store.one_liner,
+                &mut store.share_summary, &mut store.synthesis_summary] {
+                clean(text);
+            }
+            store.signature_quote.iter_mut().for_each(clean);
+            store.identity_tags.iter_mut().for_each(clean);
+            for card in &mut store.agent_impressions {
+                for text in [&mut card.headline, &mut card.summary, &mut card.card_comment,
+                    &mut card.card_angle, &mut card.role_badge] {
+                    clean(text);
+                }
+                card.traits.iter_mut().for_each(clean);
+                for topic in &mut card.topics { clean(&mut topic.title); }
+            }
+            for badge in store.mbti_archetype.iter_mut().chain(
+                store.agent_impressions.iter_mut().filter_map(|card| card.mbti_archetype.as_mut())
+            ) {
+                clean(&mut badge.title);
+                clean(&mut badge.reason);
+            }
+            for source in store.signature_source.iter_mut()
+                .chain(&mut store.signature_quotes)
+                .chain(store.agent_impressions.iter_mut().flat_map(|card| {
+                    card.evidence_sessions.iter_mut().chain(card.topics.iter_mut().flat_map(|t| &mut t.sources))
+                }))
+            {
+                source.quote = redact_insight(&source.quote).into_owned();
+                source.label = redact_insight(&source.label).into_owned();
+            }
+            store
+        },
         Err(_) => PersonalInsightsStore::default(),
     }
 }
@@ -372,6 +424,15 @@ async fn read_insights(
     if !progress.running {
         progress.draft_available = workspace::Workspace::exists(true) || workspace::Workspace::exists(false);
     }
+    let mut draft_reusing = Vec::new();
+    if progress.draft_available {
+        let cfg = state.cfg.extraction_llm();
+        for (language, zh) in [("zh-CN", true), ("en", false)] {
+            if workspace::Workspace::uses_existing_evidence(zh, &cfg.model) {
+                draft_reusing.push(language);
+            }
+        }
+    }
     let model_ready = LlmClient::for_confirmed_extraction(&state.cfg)
         .is_ok_and(|model| model.can_extract_sessions());
     Ok((
@@ -384,6 +445,7 @@ async fn read_insights(
             personal_context,
             personal_context_limit: MAX_PERSONAL_CONTEXT_CHARS,
             progress,
+            draft_reusing,
             model_ready,
         }),
     ))
@@ -425,7 +487,7 @@ async fn start_generate(
         |language| language == "zh-CN",
     );
     if let Some(destination) = req.observations_for {
-        if target.is_some() || req.reuse_evidence || req.observation_revision.is_some() || destination != observations::destination(&state) {
+        if target.is_some() || req.reuse_evidence.unwrap_or(false) || req.observation_revision.is_some() || destination != observations::destination(&state) {
             return Err((StatusCode::CONFLICT, "Check the selected model and refresh the preview."));
         }
         return observations::start(state, jobs, corpus, model, zh, req.dry_run, req.max_input_tokens_budget);
@@ -433,8 +495,8 @@ async fn start_generate(
     let plan = observations::guidance::Plan::prepare(
         &state, req.observation_revision.as_deref(), req.reference_model.as_deref(), req.agent.as_deref(),
     )?;
-    let reuse = target.is_none() && (req.reuse_evidence
-        || workspace::Workspace::uses_existing_evidence(zh, &model.configuration().model));
+    let reuse = target.is_none() && req.reuse_evidence.unwrap_or_else(||
+        workspace::Workspace::uses_existing_evidence(zh, &model.configuration().model));
     let prior = reuse.then(|| load_insights_store().agent_impressions.into_iter()
         .filter(|impression| !impression.evidence_sessions.is_empty()
             && corpus.agents.iter().any(|agent| agent.agent == impression.agent))
@@ -465,6 +527,8 @@ async fn start_generate(
         let turns = (pi::TOOL_BUDGET as u64 + 2).saturating_mul(agent_count as u64)
             .saturating_add((pi::SYNTHESIS_TOOL_BUDGET as u64 + 2)
                 .saturating_mul(2 * workspace::FINAL_SECTIONS.len() as u64));
+        let turns = turns + 3 + review::FORMAT_RETRIES + (corpus.agents.len().min(32) as u64).div_ceil(4)
+            + (corpus.agents.len() as u64).div_ceil(3);
         let maximum = minimum.saturating_add(turns.saturating_mul(pi::RESPONSE_BUDGET as u64 * 4));
         let estimate = Estimate {
             sessions: corpus.total_sessions,
@@ -492,6 +556,9 @@ async fn start_generate(
             stopping: false,
             draft_available: workspace::Workspace::exists(zh),
             sections_saved: 0,
+            review_held: 0,
+            cards_updated: Vec::new(),
+            cards_retained: Vec::new(),
             stage: target.as_ref().map_or_else(|| "collecting".into(), |agent| format!("agent:{}", agent.agent)),
             completed: 0,
             total: total_steps,
@@ -904,6 +971,26 @@ fn replace_impression(store: &mut PersonalInsightsStore, impression: AgentImpres
     }
 }
 
+// Give each source a turn before taking a second session from a prolific Agent.
+fn distribute_sources(
+    groups: Vec<Vec<(String, Option<usize>)>>,
+    mut seen: HashSet<String>,
+) -> Vec<(String, Option<usize>)> {
+    const LIMIT: usize = 24;
+    let mut queues: Vec<_> = groups.into_iter().map(Vec::into_iter).collect();
+    let mut chosen = Vec::new();
+    loop {
+        let before = chosen.len();
+        for queue in &mut queues {
+            if let Some(entry) = queue.find(|(id, _)| !id.is_empty() && seen.insert(id.clone())) {
+                chosen.push(entry);
+                if chosen.len() == LIMIT { return chosen; }
+            }
+        }
+        if chosen.len() == before { return chosen; }
+    }
+}
+
 async fn run_generation(
     state: AppState,
     model: LlmClient,
@@ -949,7 +1036,8 @@ async fn run_generation(
         let payload = agent_research_input(agent, perspectives.readings(&agent.agent));
 
         let system = format!("{sys_prompt}\n{archetype_instructions}");
-        match research.run(&model, &system, &payload.to_string(), &keep_running, pi::TOOL_BUDGET, None, |activity| set_activity(&jobs, activity)).await {
+        let specific = research.clone().for_agent(state.store.clone(), &agent.agent);
+        match specific.run(&model, &system, &payload.to_string(), &keep_running, pi::TOOL_BUDGET, None, |activity| set_activity(&jobs, activity)).await {
             Ok(reply) if reply.tools_used > 0 => {
                 if let Ok(parsed) = serde_json::from_str::<RawAgentImpression>(extract_json_block(&reply.text)) {
                     let mut owners = HashMap::<String, bool>::new();
@@ -1013,33 +1101,22 @@ async fn run_generation(
             job.status.stage = "synthesis".into();
             job.status.sections_saved = workspace.completed_sections();
         }
-        let mut harvest_ids = Vec::new();
-        let mut seen_harvest: HashSet<String> = read_quotes.iter().map(|quote| quote.session_id.clone()).collect();
-        for agent_corpus in agents.iter().take(6) {
-            let evidence_ids = impressions
-                .iter()
-                .find(|item| item.agent == agent_corpus.agent)
-                .into_iter()
-                .flat_map(|item| item.evidence_sessions.iter().take(4).map(|s| s.session_id.clone()));
-            let sample_ids = agent_corpus.sample_sessions.iter().take(4).map(|s| s.session_id.clone());
-            for sid in evidence_ids.chain(sample_ids) {
-                if harvest_ids.len() >= 24 {
-                    break;
-                }
-                if seen_harvest.insert(sid.clone()) {
-                    harvest_ids.push(sid);
-                }
-            }
-            if harvest_ids.len() >= 24 {
-                break;
-            }
-        }
+        let seen = read_quotes.iter().map(|quote| quote.session_id.clone()).collect();
+        let groups = agents.iter().map(|agent| {
+            let prior = impressions.iter().find(|item| item.agent == agent.agent)
+                .into_iter().flat_map(|item| item.evidence_sessions.iter().take(4))
+                .map(|source| (source.session_id.clone(), source.turn_index));
+            let samples = agent.sample_sessions.iter().take(4)
+                .map(|sample| (sample.session_id.clone(), None));
+            prior.chain(samples).collect()
+        }).collect();
+        let harvest_ids = distribute_sources(groups, seen);
         let harvested = !harvest_ids.is_empty();
-        for sid in harvest_ids {
+        for (sid, turn) in harvest_ids {
             if !keep_running.load(Ordering::Relaxed) {
                 break;
             }
-            read_quotes.extend(research.evidence_turns(&sid).await);
+            read_quotes.extend(research.evidence_turns(&sid, turn).await);
         }
         if harvested {
             if let Err(error) = workspace.save_evidence(read_quotes.clone()) {
@@ -1092,12 +1169,10 @@ async fn run_generation(
 
         // Keep the independently sampled turns for rule extraction. Only portrait and cards
         // receive the extra checked moments, before truncating each Agent's evidence window.
-        let mut distinct_turns = HashSet::new();
-        let original_turns = read_quotes.iter()
-            .filter(|quote| quote.is_user && distinct_turns.insert((quote.session_id.as_str(), quote.turn_index)))
+        let original_turns = editorial::ranked_turns(read_quotes.iter()).into_iter()
             .take(24).map(|quote| json!({
                 "session_id": quote.session_id, "turn_index": quote.turn_index,
-                "text": clean_display_snippet(&truncate_clean(&quote.text, 140)),
+                "text": clean_display_snippet(&editorial::moment_excerpt(&quote.text, 140)),
             })).collect::<Vec<_>>();
         let mut anchors = Vec::new();
         for (owner, turn) in perspectives.turns() {
@@ -1117,14 +1192,12 @@ async fn run_generation(
             let highlight_missions: Vec<_> = stats.into_iter().flat_map(|agent| &agent.sample_sessions).take(4).map(|s| {
                 json!({"session_id": s.session_id, "project": s.project, "mission": clean_display_snippet(&s.mission)})
             }).collect();
-            let mut seen_turns = HashSet::new();
-            let user_turns = read_quotes.iter().filter(|quote| {
-                quote.is_user && quote.text.chars().take(12).count() >= 12
+            let user_turns = editorial::ranked_turns(read_quotes.iter().filter(|quote| {
+                quote.text.chars().take(12).count() >= 12
                     && owned_sessions.get(&item.agent).is_some_and(|sessions| sessions.contains_key(&quote.session_id))
-                    && seen_turns.insert((quote.session_id.as_str(), quote.turn_index))
-            }).take(8).map(|quote| {
+            })).into_iter().take(8).map(|quote| {
                 json!({"session_id": quote.session_id, "turn_index": quote.turn_index,
-                    "text": clean_display_snippet(&truncate_clean(&quote.text, 140))})
+                    "text": clean_display_snippet(&editorial::moment_excerpt(&quote.text, 140))})
             }).collect::<Vec<_>>();
             json!({
                 "agent": item.agent,
@@ -1188,18 +1261,34 @@ async fn run_generation(
                 };
                 let stage_prompt = match section {
                     "roundtable" => {
-                        let candidates = synthesis_impressions.iter().map(|item| json!({
+                        let mut candidates = synthesis_impressions.iter().map(|item| json!({
                             "agent": item["agent"],
                             "voice_hint": item["voice_hint"],
                             "perspectives": perspectives.readings(item["agent"].as_str().unwrap_or_default()),
                             "first_reading": item["summary"],
                             "session_count": item["session_count"],
                             "verified_user_turns": item["verified_user_turns"],
-                            "evidence": item["evidence"],
                         })).collect::<Vec<_>>();
-                        payload = json!({"agent_impressions": candidates});
+                        voice::select(&mut candidates, zh);
                         let brief = if zh { editorial_prompts::ROUNDTABLE_ZH } else { editorial_prompts::ROUNDTABLE_EN };
                         let prompt = editorial_prompts::card_prompt(brief, &card_instructions, zh);
+                        if candidates.len() > 3 {
+                            let prepared = review::roundtable(&research, &model, &jobs, &keep_running,
+                                zh, &prompt, &candidates).await;
+                            let saved = prepared.and_then(|cards| workspace.call(workspace::SAVE,
+                                &json!({"section":section,"content":cards.to_string()}), &share_privacy));
+                            match saved {
+                                Ok(_) => {
+                                    set_activity(&jobs, pi::Activity::Checkpoint { sections: workspace.completed_sections() });
+                                    continue 'sections;
+                                }
+                                Err(error) => {
+                                    last_error = error;
+                                    break 'sections;
+                                }
+                            }
+                        }
+                        payload = json!({"agent_impressions": candidates});
                         format!("{prompt}\n{instruction}")
                     }
                     "guidelines" => {
@@ -1216,6 +1305,9 @@ async fn run_generation(
                         format!("{brief}\n{instruction}")
                     }
                     _ => {
+                        // Use original user turns and checked comments instead of
+                        // repeating every mission, derived fact and per-agent draft.
+                        payload.as_object_mut().unwrap().remove("agent_impressions");
                         payload["agent_comments"] = json!(workspace.grounded_comments(&synthesis_impressions));
                         format!("{system}\n{instruction}")
                     }
@@ -1259,11 +1351,30 @@ async fn run_generation(
         };
         read_quotes.extend(workspace.evidence().iter().cloned());
         valid_session_ids.extend(workspace.evidence().iter().map(|quote| quote.session_id.clone()));
+        let synthesis = match synthesis {
+            Ok(mut parsed) if keep_running.load(Ordering::Relaxed) => {
+                // Include verified observation anchors in the review only.
+                // Keep personal corrections and interpretations out of its evidence.
+                let mut review_turns = original_turns.clone();
+                for (_, turn) in perspectives.turns() {
+                    if !review_turns.iter().any(|q| q["session_id"] == turn.session_id && q["turn_index"] == turn.turn_index) {
+                        review_turns.push(json!({"session_id":turn.session_id,"turn_index":turn.turn_index,
+                            "text":clean_display_snippet(&editorial::moment_excerpt(&turn.text, 320))}));
+                    }
+                }
+                let checked = review::profile(&research, &model, &jobs, &keep_running, zh,
+                    &mut parsed, &read_quotes, &owned_sessions, &review_turns, &share_privacy).await;
+                checked.map(|approved| (parsed, approved))
+            }
+            Ok(_) => Err(anyhow::anyhow!("PI_STOPPED")),
+            Err(error) => Err(error),
+        };
         let mut job = jobs.0.lock().expect("insights job lock");
         match synthesis {
             _ if !keep_running.load(Ordering::Relaxed) => outcome = "stopped",
-            Ok(parsed) => {
-                let mut current_store = load_insights_store();
+            Ok((parsed, approved)) => {
+                let previous = load_insights_store();
+                let mut current_store = previous.clone();
                 for impression in &impressions {
                     replace_impression(&mut current_store, impression.clone());
                 }
@@ -1341,12 +1452,42 @@ async fn run_generation(
                         zh,
                     );
                 }
+                // A missing, rejected or locally invalid draft never blanks an older card.
+                let mut held = usize::from(!approved.portrait);
+                let mut updated = Vec::new();
+                let mut retained = Vec::new();
+                current_store.agent_impressions.retain_mut(|item| {
+                    if approved.agents.contains(&item.agent) && !item.card_comment.is_empty() {
+                        updated.push(item.agent.clone());
+                        return true;
+                    }
+                    let old = previous.agent_impressions.iter().find(|old| old.agent == item.agent);
+                    if approved.agents.contains(&item.agent) || old.is_some_and(|i| !i.card_comment.is_empty()) {
+                        held += 1;
+                    }
+                    if let Some(old) = old {
+                        if !old.card_comment.is_empty() { retained.push(item.agent.clone()); }
+                        *item = old.clone();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                job.status.review_held = held;
+                if !approved.portrait {
+                    current_store = PersonalInsightsStore {
+                        agent_impressions: current_store.agent_impressions,
+                        ..previous
+                    };
+                }
                 current_store.suggestions = new_suggestions;
                 if let Err(error) = save_insights_store(&current_store) {
                     tracing::warn!(%error, "Failed to persist personal insights");
                     outcome = "failed";
                     failed_reason = Some(error.to_string());
                 } else {
+                    job.status.cards_updated = updated;
+                    job.status.cards_retained = retained;
                     if let Err(error) = workspace.finish() {
                         tracing::warn!(%error, "Completed profile draft could not be removed");
                     }
@@ -1381,6 +1522,41 @@ async fn run_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impression_sources_hide_role_credentials_without_losing_the_message() {
+        let line = "管理员：demo/example7 用户: reader / another8，确认展示流程";
+        let payload = json!({"text":line,"turn":9}).to_string();
+        let parsed: Value = serde_json::from_str(&redact_insight(&payload)).unwrap();
+        assert_eq!(parsed["text"], "[REDACTED] [REDACTED]，确认展示流程");
+        assert_eq!(parsed["turn"], 9);
+        assert_eq!(redact_insight("看下 src/views 里的用户列表"), "看下 src/views 里的用户列表");
+        assert_eq!(redact_insight("password=example"), "[REDACTED]");
+    }
+
+    #[test]
+    fn session_reads_reach_later_agents_without_increasing_the_budget() {
+        let groups = (0..14).map(|agent| {
+            let mut rows = vec![("seen".into(), None), (format!("s{agent}"), Some(47))];
+            rows.extend((0..4).map(|i| (format!("s{agent}/{i}"), None)));
+            rows
+        }).collect();
+        let result = distribute_sources(groups, HashSet::from(["seen".into()]));
+        assert_eq!(result.len(), 24);
+        for (i, entry) in result.iter().take(14).enumerate() {
+            assert_eq!(*entry, (format!("s{i}"), Some(47)));
+        }
+        assert_eq!(result.last().unwrap().0, "s9/0");
+    }
+
+    #[test]
+    fn session_reads_skip_empty_repeated_and_exhausted_sources() {
+        let result = distribute_sources(vec![
+            vec![], vec![("a".into(), Some(4)), ("a".into(), None)],
+            vec![("".into(), None), ("a".into(), None), ("b".into(), None)],
+        ], HashSet::new());
+        assert_eq!(result, vec![("a".into(), Some(4)), ("b".into(), None)]);
+    }
 
     #[test]
     fn extract_json_block_strips_fences_and_prose() {

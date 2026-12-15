@@ -16,11 +16,17 @@ pub(crate) enum Agent {
     ClaudeCode,
     Cursor,
     GeminiCli,
+    Antigravity,
+    Workbuddy,
+    Cline,
+    RooCode,
+    Trae,
     All,
 }
 
 impl Agent {
-    const SUPPORTED: [Self; 4] = [Self::Codex, Self::ClaudeCode, Self::Cursor, Self::GeminiCli];
+    const SUPPORTED: [Self; 9] = [Self::Codex, Self::ClaudeCode, Self::Cursor, Self::GeminiCli,
+        Self::Antigravity, Self::Workbuddy, Self::Cline, Self::RooCode, Self::Trae];
 
     fn label(self) -> &'static str {
         match self {
@@ -28,15 +34,42 @@ impl Agent {
             Self::ClaudeCode => "Claude Code",
             Self::Cursor => "Cursor",
             Self::GeminiCli => "Gemini CLI",
+            Self::Antigravity => "Antigravity",
+            Self::Workbuddy => "WorkBuddy",
+            Self::Cline => "Cline",
+            Self::RooCode => "Roo Code",
+            Self::Trae => "TRAE",
             Self::All => unreachable!(),
         }
     }
 
     fn destination(self, home: &Path) -> PathBuf {
+        let app_data = || {
+            #[cfg(windows)]
+            { std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Roaming")) }
+            #[cfg(target_os="macos")]
+            { home.join("Library/Application Support") }
+            #[cfg(not(any(windows,target_os="macos")))]
+            { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".config")) }
+        };
         match self {
             Self::Codex => codex_install::settings_dir().join("config.toml"),
             Self::ClaudeCode => home.join(".claude.json"),
             Self::Cursor => home.join(".cursor").join("mcp.json"),
+            Self::Antigravity => {
+                let current = home.join(".gemini/config/mcp_config.json");
+                let legacy = home.join(".gemini/antigravity/mcp_config.json");
+                if !current.exists() && legacy.exists() { legacy } else { current }
+            }
+            Self::Workbuddy => home.join(".workbuddy/mcp.json"),
+            Self::Cline => app_data().join("Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"),
+            Self::RooCode => app_data().join("Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json"),
+            Self::Trae => {
+                let base = app_data();
+                let paths = ["Trae", "Trae CN", "TRAE SOLO", "TRAE SOLO CN"].map(|dir| base.join(dir).join("User/mcp.json"));
+                paths.iter().find(|p| p.is_file()).or_else(|| paths.iter().find(|p| p.parent().is_some_and(Path::is_dir)))
+                    .unwrap_or(&paths[0]).clone()
+            }
             Self::GeminiCli => home.join(".gemini").join("settings.json"),
             Self::All => unreachable!(),
         }
@@ -46,6 +79,7 @@ impl Agent {
         file.exists()
             || match self {
                 Self::ClaudeCode => home.join(".claude").is_dir(),
+                Self::Cline | Self::RooCode => file.parent().and_then(Path::parent).is_some_and(Path::is_dir),
                 _ => file.parent().is_some_and(Path::is_dir),
             }
     }
@@ -57,14 +91,12 @@ struct Launch {
     library: Option<String>,
 }
 
-pub(crate) fn install(
-    agent: Agent,
-    dry_run: bool,
+fn launch(
     config_file: Option<&Path>,
     data_dir: Option<&Path>,
     port: Option<u16>,
-) -> Result<()> {
-    let home = config::home_dir();
+    compact: bool,
+) -> Result<Launch> {
     let executable = std::env::current_exe().context("Find the running Amem executable")?;
     let mut args = Vec::new();
     if let Some(file) = config_file {
@@ -72,6 +104,7 @@ pub(crate) fn install(
         args.push(path_text(&path::absolute(file)?)?);
     }
     args.push("mcp".to_owned());
+    if compact { args.push("--compact".into()); }
     if let Some(port) = port {
         args.extend(["--port".into(), port.to_string()]);
     }
@@ -87,11 +120,35 @@ pub(crate) fn install(
                 .and_then(|dir| path_text(&dir))
         })
         .transpose()?;
-    let launch = Launch {
-        executable: path_text(&executable)?,
-        args,
-        library,
-    };
+    Ok(Launch { executable: path_text(&executable)?, args, library })
+}
+
+pub(crate) fn snippet(config_file: Option<&Path>, data_dir: Option<&Path>, port: Option<u16>, compact: bool) -> Result<Value> {
+    let setup = launch(config_file, data_dir, port, compact)?;
+    let mut entry = json!({"command":setup.executable, "args":setup.args});
+    if let Some(dir) = setup.library { entry["env"] = json!({(LIBRARY):dir}); }
+    Ok(json!({"mcpServers":{(SERVER):entry}}))
+}
+
+#[derive(Debug)]
+struct DifferentServer;
+impl std::fmt::Display for DifferentServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "A different '{SERVER}' already exists. Review that entry before installing.")
+    }
+}
+impl std::error::Error for DifferentServer {}
+
+pub(crate) fn install(
+    agent: Agent, dry_run: bool, config_file: Option<&Path>, data_dir: Option<&Path>,
+    port: Option<u16>, compact: bool, print_json: bool,
+) -> Result<()> {
+    if print_json {
+        println!("{}", serde_json::to_string_pretty(&snippet(config_file, data_dir, port, compact)?)?);
+        return Ok(());
+    }
+    let home = config::home_dir();
+    let launch = launch(config_file, data_dir, port, compact)?;
     let agents: &[Agent] = match agent {
         Agent::All => &Agent::SUPPORTED,
         _ => std::slice::from_ref(&agent),
@@ -114,6 +171,9 @@ pub(crate) fn install(
                 };
                 println!("{action} {} in {}", target.label(), file.display());
             }
+            Err(cause) if matches!(agent, Agent::All) && cause.is::<DifferentServer>() => {
+                eprintln!("Skipped {} in {} · {cause}", target.label(), file.display());
+            }
             Err(cause) => errors.push(format!("{} · {} · {cause}", target.label(), file.display())),
         }
     }
@@ -124,7 +184,35 @@ pub(crate) fn install(
     if !errors.is_empty() {
         bail!("{}", errors.join("\n"));
     }
+    if !dry_run {
+        println!("Reconnect amem-personal or reopen the Agent, then check session_peek in a new chat.");
+    }
     Ok(())
+}
+
+// The browser can select a known client, never an arbitrary file or command.
+pub(crate) fn detected_clients() -> Value {
+    let home = config::home_dir();
+    let mut files = serde_json::Map::new();
+    for agent in Agent::SUPPORTED {
+        let file = agent.destination(&home);
+        if agent.detected(&file, &home) {
+            if let Some(name) = clap::ValueEnum::to_possible_value(&agent) {
+                files.insert(name.get_name().to_owned(), json!(file));
+            }
+        }
+    }
+    Value::Object(files)
+}
+
+pub(crate) fn connect_client(name: &str, compact: bool, expected: &Path, config_file: Option<&Path>, port: u16) -> Result<bool> {
+    let agent = <Agent as clap::ValueEnum>::from_str(name, false).map_err(anyhow::Error::msg)?;
+    ensure!(!matches!(agent, Agent::All), "Select a single client");
+    let home = config::home_dir();
+    let file = agent.destination(&home);
+    ensure!(file == expected && agent.detected(&file, &home), "Recheck the client location");
+    let launch = launch(config_file, Some(&config::data_dir()), Some(port), compact)?;
+    install_at(agent, &file, &launch, false)
 }
 
 pub(crate) fn guide_command(config_file: Option<&Path>, port: u16) -> Option<String> {
@@ -196,11 +284,11 @@ fn install_at(agent: Agent, path: &Path, launch: &Launch, dry_run: bool) -> Resu
 }
 
 fn same_installation(command: Option<&str>, library: Option<&str>, launch: &Launch) -> bool {
-    let (Some(command), Some(library), Some(requested)) =
-        (command, library, launch.library.as_deref())
-    else {
-        return false;
-    };
+    let Some(command) = command else { return false; };
+    if library.is_none() && launch.library.is_none() {
+        return command == launch.executable;
+    }
+    let (Some(library), Some(requested)) = (library, launch.library.as_deref()) else { return false; };
     let command = Path::new(command);
     let current = Path::new(&launch.executable);
     let existing_name = command
@@ -272,7 +360,7 @@ fn add_toml(source: &str, launch: &Launch) -> Result<Option<String>> {
                     detected_library,
                     launch
                 ),
-            "A different '{SERVER}' already exists. Review that entry before installing."
+            DifferentServer
         );
         settings.insert("command", value(launch.executable.as_str()));
         settings.insert("args", value(args));
@@ -330,7 +418,7 @@ fn add_json(source: &str, launch: &Launch) -> Result<Option<String>> {
                     existing["env"][LIBRARY].as_str(),
                     launch
                 ),
-            "A different '{SERVER}' already exists. Review that entry before installing."
+            DifferentServer
         );
         existing["command"] = json!(launch.executable);
         existing["args"] = args;
@@ -411,6 +499,36 @@ mod tests {
             &launch
         )
         .is_err());
+    }
+
+    #[test]
+    fn presets_and_client_paths_never_replace_other_servers() {
+        let root = std::env::temp_dir().join(format!("amem-test-{}", ulid::Ulid::new()));
+        let launch = Launch {
+            executable: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+            args: vec!["mcp".into(), "--compact".into()],
+            library: Some(root.to_string_lossy().into_owned()),
+        };
+        assert_eq!(Agent::SUPPORTED.len(), 9);
+        assert_eq!(Agent::Workbuddy.destination(&root), root.join(".workbuddy/mcp.json"));
+        assert_eq!(Agent::Antigravity.destination(&root), root.join(".gemini/config/mcp_config.json"));
+        for agent in Agent::SUPPORTED {
+            let toml = matches!(agent, Agent::Codex);
+            let source = if toml { "[mcp_servers.amem-personal]\nurl='https://example.invalid'\n" }
+                else { r#"{"mcpServers":{"amem-personal":{"command":"other"}}}"# };
+            let path = root.join("client");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&path, source).unwrap();
+            let conflict = install_at(agent, &path, &launch, false).unwrap_err();
+            assert!(conflict.is::<DifferentServer>());
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            fs::write(&path, "").unwrap();
+            assert!(install_at(agent, &path, &launch, false).unwrap());
+            assert!(!install_at(agent, &path, &launch, false).unwrap());
+            assert!(fs::read_to_string(&path).unwrap().contains("--compact"));
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

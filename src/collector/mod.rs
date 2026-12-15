@@ -16,3 +16,4 @@ pub(crate) mod extractor;
 pub(crate) mod history;
 pub(crate) mod queue;
 pub mod watcher;
+mod workspace;

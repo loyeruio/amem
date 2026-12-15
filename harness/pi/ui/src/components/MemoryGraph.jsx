@@ -98,14 +98,16 @@ function projectedLabels(element) {
         point.project(graph.camera());
         const x = (point.x + 1) * width / 2;
         const y = (1 - point.y) * height / 2 - 11;
-        const half = Math.min(112, label.textContent.length * 6 + 9);
-        const box = { left: x - half, right: x + half, top: y - 25, bottom: y };
+        // Match the CSS cap and leave room for full-width characters and padding.
+        const half = Math.min(112, width * .32, label.textContent.length * 6 + 9);
+        const center = Math.max(half + 2, Math.min(width - half - 2, x));
+        const box = { left: center - half, right: center + half, top: y - 25, bottom: y };
         const overlaps = boxes.some((other) => box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top);
         const visible = point.z >= -1 && point.z <= 1 && x > 8 && x < width - 8 && y > 28 && y < height
           && (label.dataset.priority === "focused" || !overlaps);
         label.style.visibility = visible ? "visible" : "hidden";
         if (!visible) continue;
-        label.style.transform = `translate(${Math.round(Math.max(half, Math.min(width - half, x)))}px,${Math.round(y)}px) translate(-50%, -100%)`;
+        label.style.transform = `translate(${Math.round(center)}px,${Math.round(y)}px) translate(-50%, -100%)`;
         boxes.push(box);
       }
     },

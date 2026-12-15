@@ -258,7 +258,7 @@ pub(crate) fn user_keyword_text(text: &str) -> Option<String> {
     if text.trim_start().starts_with("<teammate-message") {
         return None;
     }
-    transcript_text(text).filter(|text| !is_noise(text))
+    transcript_text(&crate::quality::answer_text(text)).filter(|text| !is_noise(text))
 }
 
 pub(super) fn workbuddy_workspace(workspace: Option<&str>) -> Option<&str> {
@@ -517,6 +517,9 @@ pub fn parse_log_delta(
             let mut delta = parse_log(adapter_name, path, previous.unwrap_or(0), false)?;
             delta.reset |= byte_offset > 0 && previous.is_none();
             delta.new_offset += TRANSCRIPT_CURSOR;
+            if delta.workspace_path.is_none() && delta.new_offset != byte_offset {
+                delta.workspace_path = super::workspace::cursor(path);
+            }
             Ok(delta)
         }
         _ => parse_log(adapter_name, path, byte_offset, false),

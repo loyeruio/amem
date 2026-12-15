@@ -57,7 +57,7 @@ jobs:
               raise SystemExit(f"Expected tag v{version}")
       - run: rustup toolchain install stable --profile minimal
       - run: rustup target add ${{ matrix.target }} --toolchain stable
-      - run: npm ci
+      - run: npm ci --replace-registry-host=always --registry=https://registry.npmjs.org --no-audit --no-fund
         working-directory: harness/pi/ui
       - run: npm run build
         working-directory: harness/pi/ui
@@ -75,6 +75,7 @@ jobs:
           if [[ "$platform" == windows_* ]]; then binary="$binary.exe"; fi
           version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           test "$("$binary" --version)" = "amem $version"
+          python scripts/check-workspace.py "$binary"
           python scripts/package-personal.py "$target" "$platform"
       - uses: actions/upload-artifact@v4
         with:
@@ -146,11 +147,8 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
-          name: amem-windows_x86_64
-          path: release/
-      - uses: actions/download-artifact@v4
-        with:
-          name: amem-linux_x86_64
+          pattern: amem-*_?*
+          merge-multiple: true
           path: release/
       - name: Package the binaries for npm
         id: npm-package
@@ -169,7 +167,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -190,7 +188,7 @@ jobs:
         env:
           AMEM_NO_AUTO_OPEN: "1"
         run: |
-          import json, os, shutil, subprocess, tempfile, tomllib
+          import json, os, platform, shutil, subprocess, sys, tempfile, tomllib
           from pathlib import Path
           version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
           archive, = Path("dist-npm").glob("*.tgz")
@@ -219,6 +217,16 @@ jobs:
               missing = {"project_context", "project_review", "memory_read_wiki", "memory_evidence"} - tools
               if missing:
                   raise SystemExit(f"Missing MCP tools: {missing}")
+              # Stop the native service directly, including on Windows where
+              # terminating a command shim can leave its child listening.
+              modules = prefix / ("node_modules" if os.name == "nt" else "lib/node_modules")
+              native = {
+                  "win32": "amem.exe", "linux": "amem",
+                  "darwin": "amem-macos-arm64" if platform.machine() == "arm64" else "amem-macos-x64",
+              }[sys.platform]
+              binary = modules / "@loyeruio/amem/vendor" / native
+              subprocess.run([sys.executable, "scripts/check-workspace.py", str(binary), str(cli)],
+                             check=True, timeout=120)
               print(f"Amem {version}: offline install, CLI and MCP verified ({len(tools)} tools)")
 
   npm-release:

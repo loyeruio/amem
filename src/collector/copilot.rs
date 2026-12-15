@@ -7,7 +7,7 @@ use std::{fs, io::{self, BufRead, BufReader}, path::Path};
 const NATIVE_CURSOR: u64 = 1 << 52;
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 
-fn session_key(path: &Path) -> Option<&str> {
+pub(super) fn session_key(path: &Path) -> Option<&str> {
     if !matches!(path.parent()?.file_name()?.to_str()?, "chatSessions" | "emptyWindowChatSessions")
         || !matches!(path.extension()?.to_str()?, "json" | "jsonl")
     {
@@ -23,12 +23,9 @@ fn epoch(value: &Value) -> Option<i64> {
     })
 }
 
-fn workspace(path: &Path) -> Option<String> {
-    let entry = path.parent()?.parent()?.join("workspace.json");
-    let meta: Value = serde_json::from_slice(&fs::read(entry).ok()?).ok()?;
-    let url = reqwest::Url::parse(meta["folder"].as_str().or_else(|| meta["workspace"].as_str())?).ok()?;
-    let folder = url.to_file_path().ok()?;
-    Some(folder.to_string_lossy().into_owned())
+pub(super) fn workspace(path: &Path) -> Option<String> {
+    if path.parent()?.file_name()? != "chatSessions" { return None; }
+    super::workspace::editor_folder(&path.parent()?.parent()?.join("workspace.json"))
 }
 
 pub(crate) fn title(path: &Path) -> Option<String> {

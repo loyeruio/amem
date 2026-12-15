@@ -1,4 +1,3 @@
-use super::control::MachineSecret;
 use crate::config::{data_dir, db_path, expand_tilde, AppConfig};
 use crate::daemon::server::AppState;
 use crate::engine::graph::NeuronGraph;
@@ -20,6 +19,13 @@ use tracing::warn;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const BINDING: &str = "machine.key";
+
+#[derive(Serialize, Deserialize)]
+struct MachineSecret {
+    pub user_id: String,
+    pub machine_id: String,
+    pub machine_key: String,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct EdgeLink {
@@ -221,107 +227,23 @@ pub fn setup(link: &EdgeLink) -> Result<(Replication, Arc<AtomicBool>)> {
     Ok((replication, Arc::new(AtomicBool::new(enabled))))
 }
 
-
-async fn check_ota_update(http: &Client, link: &EdgeLink) {
-    let platform = format!("{}_{}", std::env::consts::OS, std::env::consts::ARCH);
-    let Ok(resp) = http
-        .get(format!("{}/v1/releases/latest", link.hub))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    else {
-        return;
-    };
-    let Ok(manifest) = resp.json::<serde_json::Value>().await else {
-        return;
-    };
-    let Some(remote_ver) = manifest.get("version").and_then(|v| v.as_str()) else {
-        return;
-    };
-    if remote_ver.trim().is_empty() || remote_ver == env!("CARGO_PKG_VERSION") {
-        return;
-    }
-    let Some(artifact) = manifest.get("artifacts").and_then(|a| a.get(&platform)) else {
-        return;
-    };
-    let (Some(file), Some(expected_sha)) = (
-        artifact.get("file").and_then(|v| v.as_str()),
-        artifact.get("sha256").and_then(|v| v.as_str()),
-    ) else {
-        return;
-    };
-    let Ok(exe_path) = std::env::current_exe() else {
-        return;
-    };
-    tracing::info!(from = env!("CARGO_PKG_VERSION"), to = remote_ver, "OTA update available; downloading...");
-    let Ok(dl) = http
-        .get(format!("{}/v1/releases/{file}", link.hub))
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-    else {
-        return;
-    };
-    let Ok(bytes) = dl.bytes().await else {
-        return;
-    };
-    let actual_sha = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        hex::encode(h.finalize())
-    };
-    if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-        warn!(expected = expected_sha, actual = %actual_sha, "OTA SHA-256 mismatch; aborting update");
-        return;
-    }
-    let new_path = exe_path.with_extension("new");
-    let old_path = exe_path.with_extension("old");
-    if fs::write(&new_path, &bytes).is_err() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755));
-    }
-    let _ = fs::remove_file(&old_path);
-    if fs::rename(&exe_path, &old_path).is_err() {
-        let _ = fs::remove_file(&new_path);
-        return;
-    }
-    if fs::rename(&new_path, &exe_path).is_err() {
-        let _ = fs::rename(&old_path, &exe_path);
-        return;
-    }
-    tracing::info!(version = remote_ver, "OTA binary swapped cleanly; restarting edge daemon...");
-    let _ = std::process::Command::new(&exe_path).args(["edge", "start"]).spawn();
-    std::process::exit(0);
-}
-
 pub async fn sync(
     link: EdgeLink,
     replication: Replication,
     allowed: Arc<AtomicBool>,
     state: AppState,
-    enable_ota: bool,
 ) {
     let http = match transport() {
         Ok(client) => client,
         Err(cause) => {
-            warn!(error = %cause, "Unable to initialize Edge sync");
+            warn!(error = %cause, "Unable to initialize device sync");
             return;
         }
     };
     let mut ticks = tokio::time::interval(SYNC_INTERVAL);
-    let mut ota_ticks: u64 = 0;
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        ota_ticks += 1;
-        if enable_ota && (ota_ticks == 6 || ota_ticks % 180 == 0) {
-            if let Some(_permit) = link.permit().await { check_ota_update(&http, &link).await; }
-        }
         if let Err(cause) = sync_once(&http, &link, &replication, &allowed, &state).await {
             if cause
                 .downcast_ref::<reqwest::Error>()
@@ -329,10 +251,10 @@ pub async fn sync(
                 == Some(StatusCode::UNAUTHORIZED)
             {
                 allowed.store(state.cfg.collector.enabled, Ordering::Relaxed);
-                warn!("Edge credentials revoked or rejected; local daemon remains available");
+                warn!("Device credentials revoked or rejected; local daemon remains available");
                 break;
             }
-            warn!(error = %cause, "Edge sync paused until the next retry");
+            warn!(error = %cause, "Device sync paused until the next retry");
         }
     }
 }

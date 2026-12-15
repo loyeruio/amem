@@ -5,7 +5,16 @@ const { spawn, spawnSync } = require("node:child_process");
 const { homedir } = require("node:os");
 const { join } = require("node:path");
 
-const executable = join(__dirname, "..", "vendor", process.platform === "win32" ? "amem.exe" : "amem");
+// npm's os/cpu allowlists cannot express a platform/architecture pair.
+const native = {
+  "win32-x64": "amem.exe", "linux-x64": "amem",
+  "darwin-arm64": "amem-macos-arm64", "darwin-x64": "amem-macos-x64",
+}[process.platform + "-" + process.arch];
+if (!native) {
+  console.error("Amem requires macOS (Apple Silicon or Intel), Windows x64 or Linux x64.");
+  process.exit(1);
+}
+const executable = join(__dirname, "..", "vendor", native);
 const env = { ...process.env, AMEM_NPM_LAUNCHER: "1" };
 const args = process.argv.slice(2);
 
@@ -17,7 +26,7 @@ function shouldOpenAfterInstall() {
   if (process.platform === "win32") {
     return env.SESSIONNAME?.toLowerCase() !== "services" && env.USERNAME?.toLowerCase() !== "system";
   }
-  return process.getuid?.() !== 0 && Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
+  return process.getuid?.() !== 0 && (process.platform === "darwin" || Boolean(env.DISPLAY || env.WAYLAND_DISPLAY));
 }
 
 if (args[0] === "--postinstall") {

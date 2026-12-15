@@ -16,29 +16,62 @@ const between = (random, low, high) => low + (high - low) * random();
 const TAU = Math.PI * 2;
 const cache = new WeakMap();
 
-function engrave(random) {
+// A continuous fret and ruyi clouds, or a rose window and fan-shaped tracery.
+// Engrave the margins more deeply than the text field on both sides of the card.
+function engrave(random, cloud) {
   const path = new Path2D();
-  const centerX = between(random, .24, .78);
-  const centerY = between(random, .3, .65);
-  const gear = 3 + Math.floor(random() * 6);
-  const lobes = 2 + Math.floor(random() * 5);
-  const phase = between(random, 0, TAU);
-  const tilt = between(random, -.9, .9);
-  const stretch = between(random, .68, 1.1);
-  const ripple = between(random, .12, .37);
-  for (let band = 0; band < 27; band += 1) {
-    const radius = 95 + band * 15.8;
-    for (let step = 0; step <= 216; step += 1) {
-      const angle = step * TAU / 216;
-      // Nested guilloché curves from two coupled rotating radii.
-      const r = radius * (1 + ripple * Math.cos(gear * angle + phase + band * .078));
-      const x = r * Math.cos(angle) + 33 * Math.cos(lobes * angle + band * .13);
-      const y = r * Math.sin(angle) * stretch + 28 * Math.sin(lobes * angle + band * .17);
-      const px = centerX * 720 + x * Math.cos(tilt) - y * Math.sin(tilt);
-      const py = centerY * 900 + x * Math.sin(tilt) + y * Math.cos(tilt);
-      if (step === 0) path.moveTo(px, py);
-      else path.lineTo(px, py);
+  const petals = 8 + 2 * Math.floor(random() * 4);
+  const repeat = cloud ? 2 : 3;
+  for (let corner = 0; corner < 2; corner++) {
+    const motif = new Path2D();
+    if (cloud) {
+      for (let k = 0; k < 8; k++) {
+        const x = k * 28 + 440;
+        motif.moveTo(x, 41);
+        for (const [dx, dy] of [[0,16],[21,16],[21,5],[7,5],[7,11],[15,11]])
+          motif.lineTo(x + dx, 41 + dy);
+        motif.moveTo(x + 21, 41);
+        motif.lineTo(x + 28, 41);
+      }
+      for (let i = 0; i < repeat; i++) {
+        const wisp = new Path2D();
+        for (let k = 0; k < 6; k++) {
+          const d = k * 4.4;
+          wisp.moveTo(-202 - d, 34 + d);
+          wisp.bezierCurveTo(-126, 42 + d, -120 - d, -10 - d, -64 - d, -9 - d);
+          wisp.bezierCurveTo(-52 - d, -88 - d, 41 + d, -88 - d, 51 + d, -16 - d);
+          wisp.bezierCurveTo(135 + d, -35 - d, 147 + d, 61 + d, 76, 46 + d);
+          wisp.bezierCurveTo(21, 36 + d, 15 - d, 73 + d, -49 - d, 81 + d);
+        }
+        for (const [cx, cy, r] of [[-7,-15,49],[85,14,28],[-77,15,23]]) {
+          for (let j = 0; j < 160; j++) {
+            const a = TAU * j / 58, radius = r * (1 - j / 160);
+            const x = cx + radius * Math.cos(a), y = cy + radius * .83 * Math.sin(a);
+            if (j === 0) wisp.moveTo(x,y); else wisp.lineTo(x,y);
+          }
+        }
+        motif.addPath(wisp, new DOMMatrix().translate(582 - i * 108, 155 + i * 78)
+          .scale(i ? .45 : .87));
+      }
+    } else {
+      for (let i = 0; i < petals; i++) {
+        const petal = new Path2D();
+        for (let k = 0; k < repeat; k++) {
+          const r = 121 - 8 * k, w = 134 / petals * (2.35 - k * .32);
+          petal.moveTo(0, -18);
+          petal.bezierCurveTo(w, -62, w, -98, 0, -r);
+          petal.bezierCurveTo(-w, -98, -w, -62, 0, -18);
+          petal.moveTo(0, -133 - k * 4);
+          petal.lineTo(0, -212 + k * 14);
+        }
+        motif.addPath(petal, new DOMMatrix().translate(589, 121).rotate(360 * i / petals));
+      }
+      for (const r of [10,14,20,126,131,136,157,160,190,194]) {
+        motif.moveTo(589 + r, 121);
+        motif.arc(589, 121, r, 0, TAU);
+      }
     }
+    path.addPath(motif, corner ? new DOMMatrix().translate(720,900).rotate(180) : new DOMMatrix());
   }
   return path;
 }
@@ -79,10 +112,11 @@ function engravingLayers(finish) {
   ctx.lineWidth = .64;
   ctx.strokeStyle = finish.dark ? "rgba(218,231,255,.10)" : "rgba(42,46,81,.065)";
   ctx.stroke(finish.grain);
-  ctx.lineWidth = .84;
-  ctx.strokeStyle = `hsl(${finish.secondary} 33% ${finish.dark ? 71 : 35}% / .24)`;
+  ctx.lineWidth = .68;
+  ctx.strokeStyle = `hsl(${finish.secondary} 33% ${finish.dark ? 71 : 35}% / .14)`;
   ctx.stroke(finish.underlay);
-  ctx.strokeStyle = `hsl(${finish.hue} 44% ${finish.dark ? 76 : 28}% / .34)`;
+  ctx.lineWidth = 1.15;
+  ctx.strokeStyle = `hsl(${finish.hue} 44% ${finish.dark ? 76 : 28}% / .48)`;
   ctx.stroke(finish.engraving);
   ctx.translate(0, 1.2);
   ctx.strokeStyle = finish.dark ? "rgba(3,5,10,.58)" : "rgba(255,255,255,.73)";
@@ -118,7 +152,7 @@ export function foilFromSeed(seed, agent = "") {
   const secondary = hue + between(random, 32, 226);
   const dark = random() < .31;
   const saturation = between(random, 28, 63);
-  const engraving = engrave(random);
+  const engraving = engrave(random, random() < .5);
   const underlay = weave(random);
   const grain = new Path2D();
   for (let row = 0; row < 150; row += 1) {

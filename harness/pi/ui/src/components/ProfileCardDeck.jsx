@@ -108,7 +108,7 @@ export default function ProfileCardDeck({ label, compact = false, wheel = false,
   function start(event) {
     ignoreClick.current = false;
     if (cards.length < 2 || !event.isPrimary || event.button !== 0 ||
-      event.target.closest("button, a, textarea, select, input, label, [data-deck-native-scroll], .persona-ai-details, .persona-evidence-quote")) return;
+      event.target.closest("button:not(.persona-ai-face), a, textarea, select, input, label, [data-deck-native-scroll], .persona-ai-details, .persona-evidence-quote")) return;
     gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, distance: 0, active: false };
   }
 

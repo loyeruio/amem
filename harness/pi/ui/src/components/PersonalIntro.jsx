@@ -41,5 +41,6 @@ export default function PersonalIntro({ onClose }) {
       <h1>Amem</h1>
       <p>{t("Memory across agents")}</p>
     </div>
+    {!still && <button type="button" className="intro-skip" onClick={onClose}>{t("跳过开场")}</button>}
   </section>;
 }

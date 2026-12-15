@@ -6,7 +6,7 @@
   color: var(--persona-ink);
 }
 .personal-observations > header, .observation-meta, .observation-status, .observation-angle,
-.personal-observations button {
+:where(.personal-observations, .observation-evidence) button:not(.observation-moment) {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -16,12 +16,12 @@
   flex-wrap: wrap;
 }
 .personal-observations h2 { margin: 0; font-size: 21px; letter-spacing: -.02em; }
-.personal-observations button {
+:where(.personal-observations, .observation-evidence) button:not(.observation-moment) {
   min-height: 30px; padding: 0; background: transparent; border: 0;
   font-size: 12px; font-weight: 600; color: var(--persona-accent); cursor: pointer;
 }
-.personal-observations button:disabled { cursor: default; opacity: .55; }
-.personal-observations button:enabled:hover { text-decoration: underline; text-underline-offset: 4px; }
+:where(.personal-observations, .observation-evidence) button:not(.observation-moment):disabled { cursor: default; opacity: .55; }
+:where(.personal-observations, .observation-evidence) button:not(.observation-moment):enabled:hover { text-decoration: underline; text-underline-offset: 4px; }
 .personal-observations > p, .observation-meta, .observation-status, .observation-evidence {
   color: var(--persona-muted);
   font-size: 12px;
@@ -37,16 +37,18 @@
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 12px;
   margin-block: 16px 12px;
-  align-items: start;
+  align-items: stretch;
 }
 .observation-moment {
+  width: 100%; padding: 0; cursor: pointer; color: inherit; text-align: start;
+  display: grid; align-items: start;
   min-width: 0;
   border: 1px solid var(--persona-line);
   border-radius: 15px;
   background: var(--persona-paper);
   container-type: inline-size;
 }
-.observation-moment > summary {
+.observation-face {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 16px;
   align-items: start;
@@ -55,12 +57,12 @@
   cursor: pointer;
   list-style: none;
 }
-.observation-moment > summary::-webkit-details-marker { display: none; }
 .observation-angle { color: var(--persona-accent); font-weight: 650; font-size: 13px; line-height: 25px; }
 .observation-impression { grid-column: 1 / -1; grid-row: 2; font-size: 14px; color: var(--body-ink); line-height: 1.75; overflow-wrap: anywhere; }
-.observation-moment > summary > svg { margin-top: 6px; color: var(--persona-muted); }
-.observation-moment > summary:hover .observation-impression { color: var(--persona-accent); }
-.observation-moment[open] > summary > svg { rotate: 180deg; }
+.observation-face > svg { margin-top: 6px; color: var(--persona-muted); }
+.observation-moment:hover .observation-impression { color: var(--persona-accent); }
+.observation-face > svg { rotate: -90deg; }
+.observation-moment:is(:hover,[aria-expanded=true]) { border-color: color-mix(in srgb, var(--persona-accent) 40%, transparent); }
 .observation-evidence {
   margin: 0 18px 18px; padding-left: 14px; border-left: 2px solid var(--persona-line);
   overflow-wrap: anywhere;
@@ -68,8 +70,9 @@
 .observation-evidence p { margin: 0; }
 .observation-evidence blockquote { color: var(--persona-ink); font-size: 14px; margin: 4px 0; white-space: pre-wrap; }
 @media (prefers-reduced-motion: no-preference) {
-  .observation-moment > summary > svg { transition: rotate .15s ease; }
-  .observation-moment[open] .observation-evidence { animation: observation-open .18s ease-out; }
+  .observation-face > svg { transition: rotate .15s ease; }
+  .observation-moment { transition: border-color .18s, box-shadow .18s; }
+  .observation-moment:hover { box-shadow: var(--persona-shadow); }
   @keyframes observation-open { from { opacity: 0; transform: translateY(-3px); } }
 }
 
@@ -127,3 +130,11 @@
   .observation-edit .observation-actions span { width: 100%; }
   .observation-evidence { padding-left: 9px; }
 }
+
+.share-no-type { position: relative; margin-inline-start: auto; color: var(--persona-muted); cursor: help; font-size: 12px; border-bottom: 1px dotted; }
+.share-no-type > span {
+  display: none; position: absolute; z-index: 4; right: -12px; top: calc(100% + 6px); width: min(250px, 68vw);
+  border-radius: 10px; background: var(--persona-paper); padding: 12px; box-shadow: var(--persona-shadow);
+  line-height: 1.65; color: var(--persona-ink); border: 1px solid var(--persona-line);
+}
+.share-no-type:is(:hover,:focus) > span { display: block; }

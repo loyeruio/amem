@@ -30,7 +30,8 @@ export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, o
   const guide = guides[language] ?? guides.en;
   const heading = useRef(null);
   const [topic, setTopic] = useState(guide.sections[0].id);
-  const [installCommand, setInstallCommand] = useState();
+  const [setup, setSetup] = useState();
+  const zh = language === "zh-CN";
 
   useEffect(() => { heading.current?.focus(); }, []);
   useEffect(() => {
@@ -40,15 +41,15 @@ export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, o
   useEffect(() => {
     if (topic !== "mcp") return;
     const controller = new AbortController();
-    setInstallCommand(undefined);
+    setSetup(undefined);
     daemonRequest("/v1/personal/settings", { signal: controller.signal })
-      .then((settings) => { if (!controller.signal.aborted) setInstallCommand(settings.mcp_install_command || null); })
-      .catch(() => { if (!controller.signal.aborted) setInstallCommand(null); });
+      .then((settings) => { if (!controller.signal.aborted) setSetup(settings); })
+      .catch(() => { if (!controller.signal.aborted) setSetup(null); });
     return () => controller.abort();
   }, [topic]);
   const actions = {
     sessions: onOpenSessions,
-    graph: () => onOpenGraph(),
+    graph: () => onOpenGraph({ sample: true }),
     profile: onOpenProfile,
     review: onOpenReview,
     models: () => onOpenSettings("models"),
@@ -72,6 +73,17 @@ export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, o
       </div>
       <p>{guide.description}</p>
     </header>
+    <nav className="first-path" aria-label={zh ? "三步体验" : "Three steps"}>
+      {guide.sections.slice(0, 3).map(({ id }, index) => {
+        const Icon = TOPIC_ICONS[id];
+        const titles = zh ? ["找到对话", "点亮星图", "拿到印象卡"] : ["Find a chat", "Light up the map", "Get a card"];
+        return <button key={id} type="button" onClick={() => setTopic(id)}
+          aria-current={topic === id ? "step" : undefined}>
+          <span><Icon size={16} aria-hidden="true" /></span>
+          <b>0{index + 1}</b>{titles[index]}
+        </button>;
+      })}
+    </nav>
     <ProfileCardDeck label={t("User guide")} wheel selectedId={topic} onSelect={setTopic}>
       {guide.sections.map(({ id, title, lead, entries, steps }, index) => {
         const Icon = TOPIC_ICONS[id];
@@ -92,13 +104,14 @@ export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, o
               <dd>{detail}</dd>
             </div>)}
           </dl>}
-          {id === "mcp" && <McpSetup installCommand={installCommand} />}
+          {id === "mcp" && <McpSetup setup={setup} installCommand={setup === undefined ? undefined : setup?.mcp_install_command || null} />}
           {steps && <ol>{steps.map((step) => <li key={step}>{step}</li>)}</ol>}
           <div className="guide-section-actions">
-            {shortcut && <button type="button" className="secondary-button" onClick={actions[shortcut]}>
-              {guide[shortcut]}<ArrowUpRight size={14} aria-hidden="true" />
+            {shortcut && <button type="button" className={index < 3 ? "primary-button" : "secondary-button"} onClick={actions[shortcut]}>
+              {id === "observatory" ? (zh ? "预览或试提炼" : "Preview or try") : guide[shortcut]}<ArrowUpRight size={14} aria-hidden="true" />
             </button>}
-            {id === "sessions" && <button type="button" className="text-button" onClick={() => setTopic("coverage")}>
+            {id === "profile" && <button type="button" className="text-button" onClick={() => setTopic("mcp")}>{guide.mcp.title}</button>}
+            {id === "sessions" && <button type="button" className="text-button" onClick={actions.sources}>
               {guide.missing}
             </button>}
           </div>

@@ -25,13 +25,13 @@ export const guides = {
       mode: "命令用途",
       preview: "预览命令",
       install: "安装命令",
-      previewHint: "先在终端运行预览命令，查看将修改的配置文件。确认后，切到「安装命令」复制并运行。",
+      previewHint: "预览不会写入。需要时在终端运行，检查配置文件和冲突。",
       installHint: "在终端运行后会写入所选 Agent 的 MCP 配置。保持 Amem 运行，重新打开 Agent。",
       shell: "Windows 请使用 PowerShell。",
       full: "查看完整命令（含本机路径）",
       unavailable: "暂时无法获取本机接入命令。请检查 Amem 是否正在运行，再重新打开此页。",
       verify: "在目标 Agent 中打开同一个项目，试试这样问",
-      request: "请用 Amem 查这个项目上一次讨论，最后定了什么？把当时的原话和出处给我。如果没找到原文，告诉我能查到哪一步。先别改文件。",
+      request: "先确认你有 Amem 的 session_peek 工具。没有就告诉我需要重连，别猜。有就列出最近一段会话，用 session_read 核对一句原话并注明出处。空库请直说。",
       copyRequest: "复制提问",
       copied: "已复制",
       manual: "复制失败，请展开完整命令或选中文字手动复制。",
@@ -45,6 +45,26 @@ export const guides = {
         steps: [
           "打开「会话」，搜项目名或标题。来源选 WorkBuddy，或者你当时用的工具。",
           "点开那段对话，找一句你记得的原话。能读到这一轮，就可以试下一步了。"
+        ]
+      },
+      {
+        id: "observatory",
+        menu: "点亮星图",
+        title: "先点亮一颗自己的星",
+        lead: "找到刚才那句有用的话，给它写条批注。比如「发布前要测一次断网重连」。保存后，星图里就有了第一条记忆。",
+        steps: [
+          "还没写过批注？空白星图里可以先转动示例、点开节点。示例和自己的记录分开。",
+          "想自动整理，先配好语言模型，再预览最近最多 3 段会话。确认发送范围和用量后再开始。"
+        ]
+      },
+      {
+        id: "profile",
+        menu: "第一张印象卡",
+        title: "一起做过事的 AI，怎么评价你？",
+        lead: "可以先看一张示例卡。要换成自己的，让聊过的 Agent 挑一件它记得的事，写一句署名短评。",
+        steps: [
+          "打开「AI 印象」复制提示词，发给接入 MCP 的 Agent。确认后保存，可附 MBTI 协作类型。Amem 无需另配模型。",
+          "想看多个 AI 的共同印象，再配置语言模型。你可以从六维观察回看原话，也可以把长期约定写进协作规范。"
         ]
       },
       {
@@ -73,28 +93,6 @@ export const guides = {
           "在一轮消息旁点加号，或双击消息。写下最后怎么定的、为什么。右侧「记忆批注」能跳回原文。",
           "内容跨了好几轮？让接入 MCP 的 Agent 用它自己的模型起草批注和会话 Wiki。看过草稿、确认后再保存。",
           "在「已收入 Wiki」里打开页面，可以改内容，也能沿着出处回到那段会话。"
-        ]
-      },
-      {
-        id: "observatory",
-        menu: "查记忆",
-        title: "只记得大概意思，怎么找？",
-        lead: "比如你只记得「上线后怎么确认恢复正常」，当时写的批注却叫「发布验收」。",
-        steps: [
-          "在「记忆观测台」先搜项目名，或试试「上线」「验收」这类关键词。配置向量模型后，还能按意思查已保存的记忆。",
-          "点结果看出处。星图里的点分别代表记忆、关键词和 Wiki。选底部的工具名，看看哪些记录来自它。",
-          "想单独记一件事，点「记一条」。要保留当时那句话，就回到会话写批注。"
-        ]
-      },
-      {
-        id: "profile",
-        menu: "AI 印象与规范",
-        title: "想让 AI 记住你的做事习惯？",
-        lead: "同一件事，你可能只在那一次有特殊要求。可以把当时的情况和希望长期遵守的约定分开。",
-        steps: [
-          "打开「AI 印象」。有语言模型时，先提炼六维观察，点开原话。某次要求只适用于那件事，就标「只限当时」。",
-          "重新提炼印象时可以参考这些观察。各 Agent 先写自己的短评，再综合成画像。点「分享」可以逐张预览和保存。",
-          "想长期沿用的约定，写进「协作规范」并启用。接入 MCP 的 Agent 可以读取，也可以复制成 AGENTS.md。"
         ]
       },
       {
@@ -172,13 +170,13 @@ export const guides = {
       mode: "Command type",
       preview: "Preview",
       install: "Install",
-      previewHint: "Run the preview in a terminal to see which files would change. Then select Install, copy that command and run it.",
+      previewHint: "Optional. Run this command in a terminal to inspect changes without writing.",
       installHint: "Running this command writes the selected MCP settings. Keep Amem running and restart your agent.",
       shell: "Use PowerShell on Windows.",
       full: "Show full command with local paths",
       unavailable: "The local command is unavailable. Check that Amem is running and reopen this page.",
       verify: "Open the same project in your agent and ask",
-      request: "Use Amem to look up the last discussion of this project. What did we finally decide? Cite the original message and source. If the transcript is missing, tell me what you could verify. Leave files unchanged.",
+      request: "Check for Amem session_peek. If unavailable, ask me to reconnect. Otherwise list a recent session and cite one original line via session_read. Report an empty library honestly.",
       copyRequest: "Copy question",
       copied: "Copied",
       manual: "Couldn’t copy. Expand the command or select the text to copy it manually.",
@@ -192,6 +190,26 @@ export const guides = {
         steps: [
           "Open Conversations and search by project or title. Choose the tool you used in the source filter.",
           "Open the conversation and look for a sentence you remember. If you can read that turn, try the next step."
+        ]
+      },
+      {
+        id: "observatory",
+        menu: "Light up the map",
+        title: "Make the first star yours",
+        lead: "Add a note to a useful message, such as “Test reconnecting before release”. Saving it gives you a memory on the map.",
+        steps: [
+          "Explore the example on an empty map. Rotate it and pick a star. Examples stay separate from your records.",
+          "For automatic notes, set up a language model. Preview up to three recent conversations and review the scope and usage before starting."
+        ]
+      },
+      {
+        id: "profile",
+        menu: "First card",
+        title: "How does your Agent see you?",
+        lead: "Preview a card, then ask an Agent to describe a moment from your work together.",
+        steps: [
+          "Copy the prompt from AI impressions to a connected Agent. Review the signed note and optional MBTI style. No Amem model is required.",
+          "For a combined portrait, configure a language model. Check the original quotes behind observations and keep ongoing agreements in your guidelines."
         ]
       },
       {
@@ -220,28 +238,6 @@ export const guides = {
           "Click the plus beside a message or double-click it. Note the decision and why it stuck. Use the notes panel to jump back.",
           "For longer threads, ask your connected agent to draft notes and a conversation Wiki with its own model. Review the draft before saving.",
           "Open the linked Wiki to edit the page or follow its citations back to the conversation."
-        ]
-      },
-      {
-        id: "observatory",
-        menu: "Find a memory",
-        title: "What if I forget the exact words?",
-        lead: "You remember checking whether a service recovered. The note might say “release checks”.",
-        steps: [
-          "Search Memory Observatory by project or a word like “release”. An optional embedding model can match saved memories by meaning.",
-          "Open a result to check its source. The map shows memories, keywords and Wiki pages. Select a tool in the legend to highlight its records.",
-          "Choose Add memory for a standalone note. Attach a note to the conversation to keep the original turn."
-        ]
-      },
-      {
-        id: "profile",
-        menu: "Impressions",
-        title: "How do I share my preferences?",
-        lead: "A one-off request can look like a lasting preference. You decide which habits should carry over.",
-        steps: [
-          "Open AI Impressions. With a language model, generate Six perspectives and check the sources. Mark one-off requests as situational.",
-          "Use those readings when refreshing impressions. Each agent writes its view before the combined portrait. Share lets you preview and save individual cards.",
-          "Enable lasting preferences in Collaboration guidelines. Agents can read them via MCP, or you can copy them into AGENTS.md."
         ]
       },
       {

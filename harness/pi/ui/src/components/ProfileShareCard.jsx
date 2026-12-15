@@ -68,6 +68,7 @@ export default function ProfileShareCard({ data, initialMode, initialReviewKey, 
     return mode === "impressions" && data.reviews.length ? data.reviews.map(card) : [card(null)];
   }, [data, images, language, mode, finish, t, includeType]);
   const active = artwork.find(({ key }) => key === reviewKey) ?? artwork[0];
+  const hasType = Boolean(data.reviews.find(review => review.agent === active.key)?.archetype);
   const pose = poses[active.key] ?? FRONT_POSE;
   const ready = Boolean(images && (mode === "guidelines" || active.data.review));
   const cards = supply?.cards ?? [];
@@ -213,18 +214,28 @@ export default function ProfileShareCard({ data, initialMode, initialReviewKey, 
       <Dialog.Portal>
         <Dialog.Overlay className="persona-share-backdrop" />
         <Dialog.Content className="persona-share-dialog"
+          onOpenAutoFocus={event => {
+            event.preventDefault();
+            event.target.querySelector(".persona-share-top .persona-icon-button")?.focus({ preventScroll: true });
+          }}
           onCloseAutoFocus={(event) => { event.preventDefault(); triggerRef.current?.focus({ preventScroll: true }); }}>
           <header className="persona-share-top">
             <div>
               <Dialog.Title>{t("Share cards")}</Dialog.Title>
               <Dialog.Description>{t("Portrait PNG · 4:5 · 1440 × 1800")}</Dialog.Description>
             </div>
-            {mode === "impressions" && data.reviews.some(review => review.archetype) &&
+            {mode === "impressions" && active.data.review && (hasType ?
               <button type="button" className="share-type-switch" role="switch" aria-checked={includeType}
                 aria-label={language === "zh-CN" ? "分享卡显示 MBTI" : "Show MBTI on share cards"}
                 disabled={busy} onClick={() => updateOption(setIncludeType, !includeType)}>
                 MBTI <span aria-hidden="true" />
-              </button>}
+              </button> :
+              <span className="share-no-type" role="status" tabIndex={0}>
+                {language === "zh-CN" ? "暂无 MBTI" : "No MBTI"}
+                <span>{language === "zh-CN"
+                  ? "这位 AI 没有留下可用的类型判断。重新提炼此卡时会再看会话依据，依据不足时仍会留空。"
+                  : "This AI has no usable type estimate. Refresh its card to check the evidence again. With too little evidence, the type stays blank."}</span>
+              </span>)}
             <Dialog.Close asChild>
               <button type="button" className="persona-icon-button" aria-label={t("Close")}><X size={19} /></button>
             </Dialog.Close>

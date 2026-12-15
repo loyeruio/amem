@@ -889,6 +889,11 @@ pub async fn duplex_recall(
     );
     memory_hits.splice(0..0, preferences);
     memory_hits.truncate(req.top_k);
+    if let Some(path) = req.workspace_path.as_deref().filter(|_| crate::storage::overview::asks_purpose(&req.query)) {
+        memory_hits.retain(|hit| hit.triggered_by.iter().any(|s|s == "user_preference")
+            || crate::storage::overview::purpose_fact(&req.query,path,&hit.compact_line));
+    }
+    store.exclude_changed_targets(&mut memory_hits)?;
     wiki_hits.truncate(req.wiki_top_k);
 
     let log_targets: Vec<(String, String)> = memory_hits

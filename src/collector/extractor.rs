@@ -240,7 +240,8 @@ fn validate(text: &str, sources: &[String], user_text: &[String]) -> Result<Vec<
 fn prefer_user_keywords(keywords: &mut Vec<String>, user_text: &[String]) {
     keywords.sort_by_cached_key(|word| {
         let normalized = word.to_lowercase();
-        !user_text.iter().any(|text| contains_keyword(text, &normalized))
+        (!crate::quality::is_topic_keyword(word),
+         !user_text.iter().any(|text| contains_keyword(text, &normalized)))
     });
     keywords.truncate(5);
 }

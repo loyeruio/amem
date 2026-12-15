@@ -41,9 +41,9 @@ const languageChoices = [
 ];
 
 const tabs = [
-  ["prompts", "Prompts", BookOpen],
-  ["models", "Models", Settings2],
   ["sources", "Agent sources", Network],
+  ["models", "Models", Settings2],
+  ["prompts", "Prompts", BookOpen],
   ["projects", "Projects & sync", Folder],
   ["storage", "Local storage", Layers2],
   ["history", "Historical annotations", History],
@@ -53,7 +53,48 @@ const originLabels = { personal: "Personal settings", hub: "Hub account", defaul
 const endpoint = value => value?.trim().replace(/\/+$/, "");
 const changed = model => endpoint(model.original ?? model.base_url) !== endpoint(model.base_url);
 
-export default function PersonalSettings({ onClose, onSaved, initialTab = "prompts", onRestoreFocus }) {
+const localLabels = {
+  siliconflow: "硅基流动 · 中国站", "siliconflow-intl": "硅基流动 · 国际站", qwen: "千问 · 北京",
+};
+
+function ProviderPicker({ group, presets, current, edit }) {
+  const { language } = useT();
+  if (!presets?.length) return null;
+  const zh = language === "zh-CN";
+  // Language affects display order only. It never selects a host on the user's behalf.
+  const preferred = zh ? ["deepseek", "qwen", "siliconflow"] : ["openai", "gemini", "mistral", "groq", "openrouter"];
+  const rank = item => {
+    const index = preferred.indexOf(item.id);
+    return index < 0 ? preferred.length : index;
+  };
+  const options = [...presets].sort((a, b) => rank(a) - rank(b)).map(item => ({
+    value: item.id,
+    label: (zh && localLabels[item.id]) || item.label,
+    meta: new URL(item.base_url).hostname,
+  }));
+  const selected = presets.find(item => item.base_url === endpoint(current.base_url) && item.model === current.model);
+  const placeholder = current.base_url || current.model
+    ? (zh ? "自定义配置" : "Custom settings")
+    : (zh ? "选择服务商" : "Choose provider");
+  const label = zh ? "服务商预设" : "Provider preset";
+  return <div className="provider-picker">
+    <OptionMenu label={label} value={selected?.id ?? ""} placeholder={placeholder}
+      menuClassName="dialog-option-list provider-options" options={options}
+      onChange={value => {
+        const preset = presets.find(item => item.id === value);
+        edit(group, "base_url", preset.base_url);
+        edit(group, "model", preset.model);
+        if (group === "embedding") {
+          edit(group, "request_dimensions", false);
+          edit(group, "dimensions", preset.dimensions);
+        }
+        edit(group, "enabled", true);
+      }} />
+    <span>{zh ? "选预设自动填写，也可在下方自定义。" : "Choose a preset or enter your own settings below."}</span>
+  </div>;
+}
+
+export default function PersonalSettings({ runningVersion, onClose, onSaved, initialTab = "sources", onRestoreFocus }) {
   const { t, language, setLanguage } = useT();
   const id = useId();
   const scroll = useRef(null);
@@ -156,8 +197,19 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
     setModelTests((current) => ({ ...current, [name]: null }));
     try {
       const result = await daemonRequest("/v1/personal/models/test", {
-        method: "POST", body: { kind: name, model: modelBody()[name] }, signal: controller.signal,
+        method: "POST", body: { kind: name, model: modelBody()[name], detect_dimensions: name === "embedding" && !settings.embedding.request_dimensions }, signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
+      if (name === "embedding" && !settings.embedding.request_dimensions &&
+          result.ok && Number.isSafeInteger(result.dimensions) &&
+          result.dimensions > 0 && result.dimensions <= settings.embedding.max_dimensions) {
+        editModel("embedding", "dimensions", result.dimensions);
+        setModelTests((current) => ({ ...current, embedding: {
+          ok: true, message: language === "zh-CN" ? "已识别并填入 " + result.dimensions + " 维，保存后生效。" :
+            "Detected " + result.dimensions + " dimensions. Save to apply.",
+        } }));
+        return;
+      }
       const message = result.ok
         ? (result.dimensions ? t("Model test passed · {0} dimensions", [result.dimensions]) : t("Model test passed."))
         : result.reason === "dimensions" && result.dimensions != null
@@ -217,7 +269,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
         <header className="personal-settings-heading">
           <div className="personal-settings-title">
             <Dialog.Title>{t("Personal settings")}</Dialog.Title>
-            <span className="settings-version" title={t("System version")}>v{__AMEM_VERSION__}</span>
+            <span className="settings-version" title={t("System version")}>v{settings?.version || runningVersion || __AMEM_VERSION__}</span>
           </div>
           <div className="personal-settings-controls">
             <OptionMenu label={t("Switch interface language")} value={language} options={languageChoices}
@@ -255,8 +307,11 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                 <legend>{t("Models")}</legend>
                 <p>{t("Browsing conversations, keyword search, and manual notes work without a model.")}</p>
                 <p>{t("A local model runs on your machine. Hosted models receive the text needed for a task and may bill you for usage.")}</p>
-                <p>{t("Leave the API key blank to keep the saved key.")}</p>
-                <p>{t("A test sends a short sample using the current fields. Use Save models to apply the configuration.")}</p>
+                <details className="model-test-hint">
+                  <summary>{language === "zh-CN" ? "测试和保存有什么区别？" : "Testing and saving"}</summary>
+                  <p>{t("A test sends a short sample using the current fields. Use Save models to apply the configuration.")}</p>
+                  <p>{t("Leave the API key blank to keep the saved key.")}</p>
+                </details>
                 <div className="model-local-preset">
                   <button type="button" className="secondary-button" disabled={checkingOllama} onClick={detectOllama}>
                     {t(checkingOllama ? "Checking Ollama…" : "Find local Ollama models")}
@@ -282,7 +337,8 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                       <button type="button" className="secondary-button" onClick={() => testModel(name)}
                         aria-label={t("Test {0}", [t(label)])}
                         disabled={!settings[name].base_url.trim() || !settings[name].model.trim()}>
-                        {t(testingModel === name ? "Testing model…" : "Test model")}
+                        {name === "embedding" && testingModel !== name && !settings.embedding.request_dimensions
+                          ? (language === "zh-CN" ? "测试并识别维度" : "Detect dimensions") : t(testingModel === name ? "Testing model…" : "Test model")}
                       </button>
                       <button type="button" role="switch" className="model-switch" aria-labelledby={"personal-model-" + name}
                         aria-checked={settings[name].enabled} onClick={() => editModel(name, "enabled", !settings[name].enabled)}>
@@ -290,6 +346,8 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                       </button>
                     </div>
                   </div>
+                  <ProviderPicker group={name} current={settings[name]} edit={editModel}
+                    presets={name === "llm" ? settings.providers : settings[name + "_providers"]} />
                   <label>{t("API base URL")}<input type="url" value={settings[name].base_url} onChange={(e) => editModel(name, "base_url", e.target.value)} /></label>
                   <label>{t("Model name")}<input value={settings[name].model} onChange={(e) => editModel(name, "model", e.target.value)} /></label>
                   <label>{t("API key")}<input type="password" autoComplete="off" value={settings[name].api_key ?? ""}
@@ -311,9 +369,9 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
                         items={[{ value: "native", label: t("Model default") }, { value: "explicit", label: t("Request this size") }]}
                         onChange={(mode) => editModel(name, "request_dimensions", mode === "explicit")} />
                     </div>
-                    <p>{t(settings.embedding.request_dimensions
-                      ? "Amem requests this size from the API and checks the returned vectors. The model must support custom dimensions."
-                      : "Enter the model’s native vector size. Amem checks this length locally and leaves the dimensions parameter out of the API request.")}</p>
+                    <p>{settings.embedding.request_dimensions
+                      ? t("Amem requests this size from the API and checks the returned vectors. The model must support custom dimensions.")
+                      : language === "zh-CN" ? "不确定维度？点「测试并识别维度」，成功后会自动填入。" : "Use Test and detect dimensions to fill in the native size."}</p>
                   </div>}
                   {modelTests[name] && <p className="personal-model-test-result" data-ok={modelTests[name].ok} role="status">
                     {modelTests[name].message}
@@ -335,7 +393,7 @@ export default function PersonalSettings({ onClose, onSaved, initialTab = "promp
             </fieldset>
           </div>
           <div role="tabpanel" id={id + "-panel-sources"} aria-labelledby={id + "sources"} hidden={tab !== "sources"}>
-            {tab === "sources" && <AgentSourceReport revision={sourceRevision}
+            {tab === "sources" && <AgentSourceReport revision={sourceRevision} setup={settings} showSetup={initialTab === "mcp"}
               installCommand={settings || error ? settings?.mcp_install_command || null : undefined} />}
             <details className="source-directory-editor"><summary>{t("Edit log paths")}</summary>
             {settings && (

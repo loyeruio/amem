@@ -2,6 +2,59 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+/// Project user text only. Never replace the source used for signatures.
+/// A continuation after compaction is a client instruction, not a new task.
+pub(crate) fn answer_text(mut text: &str) -> Cow<'_, str> {
+    const CONTINUE: &str = "Please continue with the conversation based on the summarized context above. Maintain the same level of detail and helpfulness as before the summarization.";
+    for _ in 0..8 {
+        let body = omit_context(text);
+        if let Some(rest) = body.strip_prefix("<conversation_history_summary>") {
+            text = rest.split_once("</conversation_history_summary>").map_or("", |(_, tail)| tail.trim());
+        } else if let Some(rest) = body.strip_prefix("<user_query>") {
+            let Some(inner) = rest.strip_suffix("</user_query>") else { break };
+            if inner.contains("</user_query>") && !inner.trim().starts_with("<user_query>") { break; }
+            text = inner.trim();
+        } else if let Some(rest) = body.strip_prefix(CONTINUE) {
+            text = rest.trim();
+        } else if body == text.trim() {
+            break;
+        } else {
+            text = body;
+        }
+    }
+    const OPEN: &str = "<send_user_message_question_reply>";
+    const CLOSE: &str = "</send_user_message_question_reply>";
+    let Some(rest) = text.trim().strip_prefix(OPEN) else {
+        return Cow::Borrowed(text);
+    };
+    // Indexed missions may end mid-JSON. Never turn a question or ID into a title.
+    let Some(body) = rest.strip_suffix(CLOSE).filter(|s| s.len() <= 128 * 1024) else {
+        return Cow::Borrowed("");
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(body) else {
+        return Cow::Borrowed("");
+    };
+    let answers = items.iter()
+        .filter_map(|v| v.get("answer")?.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Cow::Owned(redact(&answers).into_owned())
+}
+
+// An old index can end mid-envelope. Only strip an unmatched opening
+// marker in a title, never in an original transcript or code example.
+pub(crate) fn mission_text(text: &str) -> String {
+    let answer = answer_text(text);
+    if let Some(inner) = answer.trim_start().strip_prefix("<user_query>") {
+        if !inner.contains("</user_query>") {
+            return inner.trim().to_owned();
+        }
+    }
+    answer.into_owned()
+}
+
 pub(crate) fn is_discovery_keyword(keyword: &str) -> bool {
     const GENERIC: &[&str] = &[
         "script", "output", "error", "code", "issue", "agent", "console", "tool",
@@ -25,6 +78,24 @@ pub(crate) fn is_discovery_keyword(keyword: &str) -> bool {
         && !GENERIC.iter().any(|word| word.eq_ignore_ascii_case(keyword))
 }
 
+/// Technical keys remain searchable. Prefer an actual topic for discovery
+/// and for graph bridges, even when one log was pasted into a user message.
+pub(crate) fn is_topic_keyword(term: &str) -> bool {
+    static MECHANICAL: OnceLock<Regex> = OnceLock::new();
+    let pattern = MECHANICAL.get_or_init(|| Regex::new(concat!(
+        r"(?ix)^(?:https?(?:/\d(?:\.\d)?)?\s*\d{3}|[0-9a-f]{8,}|",
+        r"bearer|reasoning|bootstrap|session[-_.]?id|trace[-_.]?id|",
+        r"(?:get|post|put|delete|patch)|(?:jsonl?|xlsx?|xml|yaml|html|txt)|",
+        r"invocation|tool_call|stdout|stderr|exitcode|request[-_.]?id)$"
+    )).expect("keyword noise pattern"));
+    let term = term.trim();
+    is_discovery_keyword(term) && !pattern.is_match(term)
+        && !term.contains(['=', ':', '<', '>', '(', ')'])
+        && !term.starts_with('/') && !term.contains("://")
+        && !term.chars().any(char::is_control)
+        && redact(term) == term
+}
+
 /// Both inputs are case-folded. Latin words must stand on their own in the source.
 pub(crate) fn contains_keyword(text: &str, keyword: &str) -> bool {
     let is_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
@@ -36,21 +107,34 @@ pub(crate) fn contains_keyword(text: &str, keyword: &str) -> bool {
 }
 
 pub(crate) fn redact(text: &str) -> Cow<'_, str> {
+    // A Chinese sentence can touch an ASCII key directly. Unicode word
+    // boundaries do not separate them. Only the boundary uses ASCII rules.
     static SECRETS: OnceLock<Regex> = OnceLock::new();
-    SECRETS
+    let pattern = SECRETS
         .get_or_init(|| {
             Regex::new(concat!(
                 r#"(?im)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)"#,
-                r#"|\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{16,}\b"#,
-                r#"|\bBearer[ \t]+[A-Za-z0-9._~/+=-]{12,}"#,
-                r#"|\b(?:AKIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,24})\b"#,
-                r#"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#,
-                r#"|\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp)://[^:\s/]+:[^\s@]+@"#,
-                r#"|\b(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|authorization)['"]?[ \t]*[:=][ \t]*(?:Bearer[ \t]+[^\s,;}\]]+|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)"#,
+                r#"|(?:管理员|用户(?:名)?|账(?:号|户)|帐号|登录名|(?-u:\b)(?:admin|user(?:name)?|login|account))[\t ]*[:：=][\t ]*[a-z0-9_.@-]+[\t ]*/[\t ]*[^\\\s,，。:：;；、"'<>}\]]+"#,
+                r#"|(?P<field>"(?:(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|client[_-]?secret|(?:pg)?password|authorization)|密码|口令|密钥)"\s*:\s*)"(?:[^"\\]|\\.)*""#,
+                r#"|(?:密码|口令|密钥)[ \t]*(?:[:：=]|(?:是|为)[ \t]*[:：=]?)[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,，。;；"'\\}\]]+)"#,
+                r#"|(?-u:\b)(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{16,}(?-u:\b)"#,
+                r#"|(?-u:\b)Bearer[ \t]+[A-Za-z0-9._~/+=-]{12,}"#,
+                r#"|(?-u:\b)(?:AKIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,24})(?-u:\b)"#,
+                r#"|(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)"#,
+                r#"|(?:(?-u:\b)identified[ \t]+by[ \t]+|--(?:password|passwd|passphrase)[ \t]+|(?-u:\b)password[ \t]+is[ \t]+)(?:"(?:""|[^"\r\n])*"|'(?:''|[^'\r\n])*'|[^\s,;，。；}\]]+)"#,
+                r#"|(?-u:\b)(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp)://[^:\s/@]*:[^\s/@]+@"#,
+                r#"|(?-u:\b)(?:[a-z0-9]+[_-])*(?:api[_-]?key|access[_-]?token|client[_-]?secret|(?:pg)?password|authorization)['"]?[ \t]*[:=][ \t]*(?:Bearer[ \t]+[^\s,;}\]]+|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;，。；"'}\]]+)"#,
             ))
             .expect("valid credential patterns")
-        })
-        .replace_all(text, "[REDACTED]")
+        });
+    // Keep JSON property names and string delimiters intact in PI tool messages.
+    if !pattern.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    pattern.replace_all(text, |caps: &regex::Captures<'_>| match caps.name("field") {
+        Some(key) => format!(r#"{}"[REDACTED]""#, key.as_str()),
+        None => "[REDACTED]".to_owned(),
+    })
 }
 
 pub(crate) fn omit_context(mut text: &str) -> &str {
@@ -352,6 +436,26 @@ mod tests {
     }
 
     #[test]
+    fn credentials_in_tool_data_keep_the_structure_and_normal_paths() {
+        let payload = serde_json::json!({
+            "password": "with \" space",
+            "nested": [{"api_key":"fixture123", "口令":"临时凭证"}],
+            "message":"用户：demo/hidden，目录 src/views，密码：example",
+            "text": "password=sample",
+            "index": 4
+        });
+        let cleaned = redact(&payload.to_string()).into_owned();
+        let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(parsed["index"], 4);
+        assert_eq!(parsed["text"], "[REDACTED]");
+        assert_eq!(parsed["message"], "[REDACTED]，目录 src/views，[REDACTED]");
+        assert_eq!(parsed["nested"][0]["api_key"], "[REDACTED]");
+        assert_eq!(parsed["nested"][0]["口令"], "[REDACTED]");
+        assert_eq!(parsed["password"], "[REDACTED]");
+        assert_eq!(redact("查看 src/views 的登录页，密码输入框"),"查看 src/views 的登录页，密码输入框");
+    }
+
+    #[test]
     fn redacts_cloud_keys_jwt_and_db_urls() {
         let token = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"].join(".");
         let sample = format!("aws AKIAIOSFODNN7EXAMPLE aliyun LTAI5tAbCdEfGhIjKlMn db postgres://admin:s3cr3t@10.0.0.5:5432/prod jwt {token}");
@@ -360,5 +464,46 @@ mod tests {
         assert!(!cleaned.contains("LTAI5tAbCdEfGhIjKlMn"));
         assert!(!cleaned.contains("s3cr3t"));
         assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::{answer_text, is_topic_keyword};
+
+    #[test]
+    fn distinguish_topics_from_transport_keys() {
+        for term in ["Bearer","HTTP 200","reasoning","sessionId","trace_id","bootstrap"] {
+            assert!(!is_topic_keyword(term), "{term}");
+        }
+        for term in ["HTTP/2","记忆迁移","工作审阅","Codex","多跳召回"] {
+            assert!(is_topic_keyword(term), "{term}");
+        }
+    }
+
+    #[test]
+    fn projects_answers_without_prompts_ids_or_partial_json() {
+        let reply = r#"<send_user_message_question_reply>
+[{"questionItemId":"call_id","question":"wrong","answer":"删掉重复的"},{"answer":"保留原文"}]
+</send_user_message_question_reply>"#;
+        assert_eq!(answer_text(reply), "删掉重复的\n保留原文");
+        assert_eq!(answer_text(&reply[..50]), "");
+        assert_eq!(answer_text("示例 <send_user_message_question_reply>"), "示例 <send_user_message_question_reply>");
+        let secret = reply.replace("保留原文", "password=hidden");
+        assert!(!answer_text(&secret).contains("hidden"));
+    }
+}
+
+#[cfg(test)]
+mod request_projection {
+    use super::answer_text;
+    #[test]
+    fn retains_authored_text_and_literal_examples() {
+        let auto = "Please continue with the conversation based on the summarized context above. Maintain the same level of detail and helpfulness as before the summarization.";
+        assert_eq!(answer_text(auto), "");
+        assert_eq!(answer_text(&format!("<conversation_history_summary>old</conversation_history_summary>{auto}<system-reminder>ignore</system-reminder><user_query>Card 7B也完成了？</user_query>")), "Card 7B也完成了？");
+        let example = "<user_query>demo</user_query> is a tag";
+        assert_eq!(answer_text(example), example);
+        assert_eq!(answer_text("<user_query><send_user_message_question_reply>[{\"answer\":\"收到\"}]</send_user_message_question_reply></user_query>"), "收到");
     }
 }

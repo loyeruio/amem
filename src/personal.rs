@@ -90,18 +90,11 @@ impl Runtime {
     }
 }
 
-pub async fn start(config_path: Option<PathBuf>, port: Option<u16>, legacy_edge: bool) -> Result<()> {
+pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         loop {
             let path = config_path.clone().unwrap_or_else(config::config_path);
             let mut cfg = config::load_config_from(&path)?;
-            // The compatibility command retains its pairing, host and OTA policy.
-            if legacy_edge {
-                ensure!(cfg.daemon.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                    || cfg.daemon.host == "localhost", "Edge daemon must listen on loopback");
-                ensure!(config::data_dir().join("machine.key").is_file(),
-                    "No paired machine. Run amem up for local use, or amem machine enroll to pair.");
-            }
             // The personal HTTP policy is only available on loopback.
             cfg.daemon.host = "127.0.0.1".into();
             cfg.daemon.port = port.unwrap_or(cfg.daemon.port);
@@ -109,7 +102,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>, legacy_edge:
             let executor = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            let link = if legacy_edge || config::data_dir().join("machine.key").exists() {
+            let link = if config::data_dir().join("machine.key").exists() {
                 Some(edge::load()?)
             } else {
                 None
@@ -133,7 +126,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>, legacy_edge:
                 explicit_config_path: config_path.clone(),
             };
             let pending = runtime.pending.clone();
-            executor.block_on(server::run_local(cfg, link, Some(runtime), legacy_edge))?;
+            executor.block_on(server::run_local(cfg, link, Some(runtime)))?;
             drop(executor);
             let change = pending.lock().expect("restart state").take();
             match change {
@@ -351,8 +344,13 @@ fn failed() -> (StatusCode, &'static str) {
 }
 
 pub(crate) fn routes(runtime: Runtime) -> Router {
-    Router::new()
-        .route("/", get(|| async { static_file("index.html") }))
+    // Only known client pages get the shell. Missing APIs and assets must stay 404s.
+    let mut pages = Router::new().route("/", get(|| async { static_file("index.html") }));
+    for path in ["/chat", "/projects", "/profile", "/observatory"] {
+        let shell = get(|| async { static_file("index.html") });
+        pages = pages.route(path, shell.clone()).route(&format!("{path}/"), shell);
+    }
+    pages
         .route("/favicon.svg", get(|| async {
             (
                 [(header::CONTENT_TYPE, "image/svg+xml")],
@@ -365,9 +363,10 @@ pub(crate) fn routes(runtime: Runtime) -> Router {
         )
         .route(
             "/v1/mode",
-            get(|| async { Json(json!({"mode":"personal","account":null})) }),
+            get(|| async { Json(json!({"mode":"personal","account":null,"version":env!("AMEM_DISPLAY_VERSION")})) }),
         )
         .route("/v1/personal/settings", get(settings))
+        .route("/v1/personal/mcp-install", post(connect_mcp))
         .route("/v1/personal/projects", put(boundaries::save_projects))
         .route("/v1/personal/sync", get(boundaries::preview).put(boundaries::set_sync))
         .route("/v1/personal/storage-usage", get(storage_usage::read))
@@ -461,6 +460,23 @@ fn static_file(path: &str) -> Response {
         .into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientSelection {
+    client: String,
+    compact: bool,
+    destination: PathBuf,
+}
+
+async fn connect_mcp(State(runtime): State<Runtime>, Json(selection): Json<ClientSelection>) -> Api<Json<Value>> {
+    let _edit = runtime.begin_edit().await?;
+    let changed = crate::cli::mcp_install::connect_client(
+        &selection.client, selection.compact, &selection.destination,
+        runtime.explicit_config_path.as_deref(), runtime.cfg.daemon.port,
+    ).map_err(|_| (StatusCode::CONFLICT, "Client settings could not be merged. Check the path and existing entry."))?;
+    Ok(Json(json!({"changed":changed})))
+}
+
 async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
     let prompts = runtime.prompts.read();
     let context = runtime.personal_context.read().expect("personal context").clone();
@@ -483,8 +499,23 @@ async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
     (
         headers,
         Json(json!({
+            "version":env!("AMEM_DISPLAY_VERSION"),
             "data_dir":config::data_dir(), "hub":hub, "machine_id":machine, "sources":cfg.collector.sources,
             "projects":runtime.boundaries.projects, "mcp_install_command": install_command,
+            "providers": crate::cli::first_run::PROVIDERS,
+            "embedding_providers": [
+                {"id":"openai","label":"OpenAI","base_url":"https://api.openai.com/v1",
+                    "model":"text-embedding-3-small","dimensions":1536},
+                {"id":"siliconflow","label":"SiliconFlow · China","base_url":"https://api.siliconflow.cn/v1",
+                    "model":"Qwen/Qwen3-VL-Embedding-8B","dimensions":config::EMBEDDING_DIMENSIONS},
+            ],
+            "reranker_providers": [
+                {"id":"jina","label":"Jina AI","base_url":"https://api.jina.ai/v1","model":"jina-reranker-v2-base-multilingual"},
+                {"id":"siliconflow","label":"SiliconFlow · China","base_url":"https://api.siliconflow.cn/v1",
+                    "model":"Qwen/Qwen3-VL-Reranker-8B"},
+            ],
+            "mcp_clients": crate::cli::mcp_install::detected_clients(),
+            "mcp_config": crate::cli::mcp_install::snippet(runtime.explicit_config_path.as_deref(), Some(&config::data_dir()), Some(cfg.daemon.port), false).ok(),
             "prompts":prompts, "prompt_defaults":PromptInstructions::defaults(prompts.language), "prompt_limit":MAX_PROMPT_CHARS,
             "personal_context":context, "personal_context_limit":MAX_PERSONAL_CONTEXT_CHARS,
             "llm":model!(llm), "embedding":embedding, "reranker":model!(reranker)
@@ -893,7 +924,7 @@ pub(crate) async fn annotate_turn(
             return Err((StatusCode::CONFLICT, "Conversation changed. Reopen the source turn and try again."));
         }
         let note = crate::storage::sqlite::TurnAnnotation {
-            turn_index: turn.turn_index, text, evidence: turn.text.chars().take(900).collect(),
+            turn_index: turn.turn_index, text, evidence: crate::quality::redact(&turn.text).chars().take(900).collect(),
             signature: Some(request.source_signature.clone()), role: Some(turn.role.clone()),
         };
         store.save_turn_annotation(&owner, &note, &request.source_signature).map_err(|_| failed())?
@@ -949,7 +980,8 @@ fn codex_titles(cfg: &AppConfig) -> HashMap<String, String> {
 }
 
 fn native_title(text: &str) -> Option<String> {
-    let text = crate::quality::omit_context(text);
+    let projected = crate::quality::answer_text(text);
+    let text = projected.trim();
     if text.starts_with("<task-notification") {
         return None;
     }
@@ -983,6 +1015,16 @@ struct SessionTitles {
 }
 
 impl Runtime {
+    pub(crate) fn name_review_sessions(&self, state: &AppState, page: &mut [crate::storage::sqlite::project_review::Work]) {
+        let titles = self.session_titles();
+        for work in page {
+            let session = json!({"session_id":work.id,"agent_product":work.agent});
+            if let Some(title) = titles.title_for(&session).or_else(|| transcript_title(state, &session)) {
+                work.title = title;
+            }
+        }
+    }
+
     fn session_titles(&self) -> Arc<SessionTitles> {
         let mut cache = self.session_titles.lock().expect("session titles lock poisoned");
         if let Some((checked, titles)) = cache.as_ref() {
@@ -1094,6 +1136,7 @@ pub(crate) async fn overview(
                 if session["agent_product"] == "codex" {
                     if let Some(thread) = session["session_id"].as_str().and_then(codex_thread_id) {
                         session["native_thread_id"] = json!(thread);
+                        session["background"] = json!(state.store.roles.hidden(session["session_id"].as_str().unwrap_or_default()));
                     }
                 }
                 let title = titles.title_for(session)
@@ -1109,7 +1152,7 @@ pub(crate) async fn overview(
     .map_err(|_| failed())?
 }
 
-fn codex_thread_id(session: &str) -> Option<&str> {
+pub(crate) fn codex_thread_id(session: &str) -> Option<&str> {
     static ROLLOUT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = ROLLOUT.get_or_init(|| regex::Regex::new(concat!(
         r"(?i)^codex:(?:rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-)?",

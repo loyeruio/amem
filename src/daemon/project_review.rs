@@ -23,6 +23,8 @@ pub(super) struct Catalog {
     project: Option<String>,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    background: bool,
 }
 #[derive(Deserialize)]
 pub(super) struct Session {
@@ -33,6 +35,7 @@ pub(super) struct Session {
 
 pub(super) async fn overview(
     State(state): State<AppState>,
+    axum::Extension(runtime): axum::Extension<crate::personal::Runtime>,
     Query(input): Query<Catalog>,
 ) -> Response {
     if input.offset > 1_000_000
@@ -44,7 +47,7 @@ pub(super) async fn overview(
         return Err(INVALID);
     }
     tokio::task::spawn_blocking(move || {
-        let projects = state.store.review_projects().map_err(|_| FAILED)?;
+        let projects = state.store.review_catalog(input.background).map_err(|_| FAILED)?;
         let Some(id) = input.project else {
             return Ok(Json(json!({"projects":projects})));
         };
@@ -54,8 +57,9 @@ pub(super) async fn overview(
             .ok_or(UNAVAILABLE)?;
         let mut page = state
             .store
-            .review_page(&project, input.offset)
+            .review_page(&project, input.offset, input.background)
             .map_err(|_| FAILED)?;
+        runtime.name_review_sessions(&state, &mut page.sessions);
         for note in &mut page.notes {
             if open_question(&note.text) {
                 note.kind = "open".into()

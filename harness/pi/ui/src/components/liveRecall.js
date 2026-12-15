@@ -5,6 +5,30 @@ const LIVE_BRANCH_LIMIT = 8;
 
 export const recallEdgeKey = (source, target) => `${source}→${target}`;
 
+// The daemon sends only the links it actually verified. Replay them on the
+// existing expiry clock so a fast local query remains visible without polling.
+export function trackProjectActivation(runs, data, now, reduced, label) {
+  if (!data?.trace_id || !data.waves?.length) return runs;
+  const waves = data.waves.map(links => links.flatMap(({ from, via, to, strength, kind }) => via ? [
+    { source: "memory:" + from, target: "cue:" + via, propagated: strength / 1000 },
+    { source: "cue:" + via, target: "memory:" + to, propagated: strength / 1000 },
+  ] : kind ? [
+    { source: "memory:" + from, target: "memory:" + to, propagated: strength / 1000 },
+  ] : []));
+  const step = reduced ? waves.length : 1;
+  const next = new Map(runs);
+  const prior = [...runs.values()].filter(run => run.projectSteps);
+  // Limit simultaneous afterglows, leaving ordinary live recalls alone.
+  for (const run of prior.slice(0, Math.max(0, prior.length - 3))) next.delete(run.trace_id);
+  next.set(data.trace_id, {
+    trace_id: data.trace_id, source_agent: "MCP", query: label, color: palette[runs.size % palette.length],
+    stage: "wave", projectSteps: waves, step,
+    seeds: [...new Set(data.waves[0].map(edge => "memory:" + edge.from))].map(node_id => ({ node_id })),
+    expiresAt: now + (step === waves.length ? AFTERGLOW_MS : 440),
+  });
+  return next;
+}
+
 export function trackRecall(runs, event, now) {
   const progress = event.data;
   const id = progress.trace_id;
@@ -32,7 +56,12 @@ export function expireRecalls(runs, now) {
   const expired = [...runs.values()].filter((run) => run.expiresAt <= now);
   if (!expired.length) return runs;
   const next = new Map(runs);
-  for (const run of expired) next.delete(run.trace_id);
+  for (const run of expired) {
+    if (run.step < run.projectSteps?.length) {
+      const step = run.step + 1;
+      next.set(run.trace_id, { ...run, step, expiresAt: now + (step === run.projectSteps.length ? AFTERGLOW_MS : 440) });
+    } else next.delete(run.trace_id);
+  }
   return next;
 }
 
@@ -43,6 +72,7 @@ function includesLiteral(text, term) {
 }
 
 function recallFocus(run, hitsById) {
+  if (run.projectSteps) return { seeds: run.seeds, edges: run.projectSteps.slice(0, run.step).flat() };
   const keywordSeeds = run.seeds.filter(({ node_id }) => node_id.startsWith("cue:"));
   if (run.stage !== "finished" && run.stage !== "retained") {
     const seeds = [...keywordSeeds, ...run.seeds.filter(({ node_id }) => !node_id.startsWith("cue:"))].slice(0, LIVE_SEED_LIMIT);

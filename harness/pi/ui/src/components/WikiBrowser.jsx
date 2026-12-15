@@ -1,3 +1,4 @@
+import { previewText } from "./memoryText.js";
 import TopicReview from "./TopicReview.jsx";
 import Evidence, { Revisions } from "./Evidence.jsx";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -7,22 +8,24 @@ import { useT } from "../i18n/index.js";
 import { ConversationText } from "./ChatContent.jsx";
 import ContentActions from "./ContentActions.jsx";
 
-function useWikiRequest(path, revision, tokenRevision) {
+function useWikiRequest(path, revision, tokenRevision, delay = 0) {
   const [response, setResponse] = useState(null);
   useEffect(() => {
     if (!path) return;
     const controller = new AbortController();
-    daemonRequest(path, { signal: controller.signal }).then(
+    const request = () => daemonRequest(path, { signal: controller.signal }).then(
       (data) => { if (!controller.signal.aborted) setResponse({ path, data }); },
       () => { if (!controller.signal.aborted) setResponse({ path, failed: true }); },
     );
-    return () => controller.abort();
-  }, [path, revision, tokenRevision]);
+    const timer = delay ? setTimeout(request, delay) : undefined;
+    if (!delay) request();
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [path, revision, tokenRevision, delay]);
   return path && response?.path === path ? response : null;
 }
 
 export function useWikiLibrary(query, revision, tokenRevision) {
-  return useWikiRequest(query && "/v1/wiki-library?" + new URLSearchParams(query), revision, tokenRevision);
+  return useWikiRequest(query && "/v1/wiki-library?" + new URLSearchParams(query), revision, tokenRevision, 100);
 }
 
 export function useWikiDocument(slug, revision, tokenRevision) {
@@ -41,7 +44,7 @@ export function WikiNodePreview({ node, onClose, onOpenSource, onContentChange, 
       </div>
     </header>
     <h2>{page?.title || node.label}</h2>
-    {page?.preview && <p>{page.preview}</p>}
+    {page?.preview && <p>{previewText(page.preview)}</p>}
     <button type="button" className="recall-scene-link" onClick={() => onOpenSource({ wikiSlug: node.slug })}>
       {t("Open Wiki")}<ArrowUpRight size={14} />
     </button>
@@ -81,6 +84,8 @@ export function WikiDocument({ personal, slug, revision, tokenRevision, onOpenSo
     const source = sources.get(number);
     if (source) onOpenSource(source);
   };
+  const content = page.content.replace(/^\s*#(?!#)[ \t]+([^\r\n]+)(?:\r?\n|$)/, (heading, text) =>
+    previewText(text.replace(/[ \t]+#+\s*$/, "")) === previewText(page.title) ? "" : heading);
   return <div className="wiki-document-scroll" key={slug}>
     <article className="wiki-document">
       <header className="content-actions-heading">
@@ -89,7 +94,7 @@ export function WikiDocument({ personal, slug, revision, tokenRevision, onOpenSo
       </header>
       {personal && page.review && <TopicReview key={page.review.fingerprint || slug} slug={slug}
         review={page.review} onChange={onContentChange} onOpenSource={onOpenSource}/>}
-      <ConversationText text={page.content} wikiSources={sources} onWikiSource={open} />
+      <ConversationText text={content} wikiSources={sources} onWikiSource={open} />
       {page.sources.length > 0 && <section className="wiki-sources">
         <h2>{t("Wiki sources")}</h2>
         {page.sources.map((source) => <div key={source.number}><button type="button" className="wiki-source-row" onClick={() => open(source.number)}>

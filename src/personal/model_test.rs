@@ -20,6 +20,8 @@ enum ModelKind {
 pub(super) struct ModelTest {
     kind: ModelKind,
     model: Model,
+    #[serde(default)]
+    detect_dimensions: bool,
 }
 
 pub(super) async fn run(
@@ -73,6 +75,8 @@ pub(super) async fn run(
                 .await
                 .map(|_| None)
         }
+        ModelKind::Embedding if request.detect_dimensions && !config.embedding.request_dimensions =>
+            EmbeddingClient::new(config.embedding).probe_dimensions().await.map(Some),
         ModelKind::Embedding => EmbeddingClient::new(config.embedding)
             .embed_one("Amem model connection test")
             .await

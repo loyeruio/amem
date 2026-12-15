@@ -51,12 +51,20 @@ function Related({ items, title, follow }) {
     {items.map(item => <button className="evidence-related" key={item.memory_id} type="button"
       onClick={() => follow(item.memory_id)}>
       <small>{t(status[item.state] || item.state)}{item.at && " · " + format(item.at,language)}
-        {item.relation === "conflict" && " · " + t("Conflicting evidence")} <ArrowUpRight size={13}/></small>
+        {item.relation === "conflict" && item.state !== "conflict" && " · " + t("Conflicting evidence")} <ArrowUpRight size={13}/></small>
       <span>{plain(item.text)}</span>
       {item.reason && <small>{t("Reason for change")} · {item.reason}</small>}
     </button>)}
   </section>;
 }
+
+const resolutions = {
+  updated: "A later decision is in effect. Check the change below.",
+  inferred: "The link was inferred. Check the source before using it.",
+  partial: "Only part of the history is visible. Check the next record.",
+  historical: "No current replacement was verified.",
+  conflict: "The versions disagree. Check both sources before deciding.",
+};
 
 function Record({ record: r, follow, visit }) {
   const { t, language } = useT();
@@ -66,6 +74,7 @@ function Record({ record: r, follow, visit }) {
       <time>{format(r.valid_from,language)} → {r.valid_to ? format(r.valid_to,language) : t("No end date")}</time>
     </div>
     <p className="evidence-note">{plain(r.text)}</p>
+    {resolutions[r.resolution] && <p className="evidence-muted">{t(resolutions[r.resolution])}</p>}
     <Related items={r.next} title="Later decisions" follow={follow}/>
     <section>
       <h3>{t("Original source")}</h3>

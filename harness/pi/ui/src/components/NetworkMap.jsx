@@ -448,7 +448,8 @@ export default function NetworkMap({ data, highlight, lens = null, selected, onS
       onLostPointerCapture={(event) => finishPointer(event, true)} onPointerLeave={() => { if (!pointer.current) setHover(null); }}
       onDoubleClick={(event) => { if (!nearest(event)) resetLayout(); }} />
     {label && <div className="graph-tooltip" style={{
-      left: Math.max(8, Math.min(width - 180, label.x * view.zoom + view.x + 12)),
+      maxWidth: Math.min(200, width - 16),
+      left: Math.max(8, Math.min(width - 208, label.x * view.zoom + view.x + 12)),
       top: Math.max(8, Math.min(height - 42, label.y * view.zoom + view.y - 34)),
     }}>{label.starLabel}</div>}
     {zoomHost && createPortal(<div className="zoom-controls" aria-label={t("缩放图谱")}>

@@ -22,15 +22,18 @@ const failures = {
 
 function groupsFor(report) {
   const groups = new Map();
+  const current = new Set(report?.items || []);
   for (const entry of [...(report?.items || []), ...(report?.history || [])]) {
     if (!Object.hasOwn(angles, entry.dimension)) continue;
     if (!groups.has(entry.dimension)) groups.set(entry.dimension, []);
     groups.get(entry.dimension).push(entry);
   }
   for (const entries of groups.values()) {
-    entries.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0) || b.observed_at - a.observed_at);
+    // A fresh reading can be about an older conversation.
+    entries.sort((a, b) => Number(current.has(b)) - Number(current.has(a))
+      || (b.timestamp || 0) - (a.timestamp || 0) || b.observed_at - a.observed_at);
   }
-  return Array.from(groups.entries());
+  return Array.from(groups, ([key, entries]) => [key, entries, !current.has(entries[0])]);
 }
 
 export default function PersonalObservations({ report, progress, language, onReview, disabled, ring, onStop, onOpenSource, onSave, onReload }) {
@@ -53,6 +56,7 @@ export default function PersonalObservations({ report, progress, language, onRev
       {busy ? <div className="observation-status">
         {ring}
         <span role="status">{progress.stopping ? say("正在停止", "Stopping")
+          : progress.stage === "observations-review" ? say("正在对照你的原话", "Checking your words")
           : progress.stage === "observations-writing" ? say("正在整理观察", "Writing observations")
           : say("核对原话", "Checking sources") + " " + progress.completed + "/" + (progress.total - 1)}</span>
         <button type="button" onClick={onStop} disabled={progress.stopping} aria-label={say("停止", "Stop")}><Square size={14} /></button>
@@ -68,7 +72,7 @@ export default function PersonalObservations({ report, progress, language, onRev
         {progress?.outcome === "completed" && progress.usage && <details><summary>{say("本次用量", "Usage")}</summary><ModelUsage usage={progress.usage} /></details>}
       </div>
       <div className="observation-list">
-        {items.map(([dimension, entries]) => <ObservationTimeline key={dimension} entries={entries}
+        {items.map(([dimension, entries, historical]) => <ObservationTimeline key={dimension} entries={entries} historical={historical}
           angle={angles[dimension]} revision={report.revision} zh={zh} date={date} onOpenSource={onOpenSource}
           onSave={onSave} onReload={onReload} />)}
       </div>

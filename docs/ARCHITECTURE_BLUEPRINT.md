@@ -409,7 +409,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 | ----- | ----- | ----- | 
 | `POST /v1/recall` | 目标：粗排 + Reranker 精排，失败回退粗排；返回压缩碎片、Wiki 指针与同项目活跃会话 | 请求保持 `query`, `keywords[]`, `workspace_path`, `session_id`, `top_k`；响应保留既有五类字段与 `degraded_mode` |
 | `GET /v1/sessions` | 列出本机活跃/近期所有 Agent 会话身份与专项任务 | 可选 `?workspace_path=...&status=active` | 
-| `GET /v1/sessions/{id}` | 跨会话互访：查看指定会话的滚动压缩进展与产出记忆 | 返回 `mission`, `rolling_digest`, `recent_memories[]` | 
+| `GET /v1/sessions/{id}` | 查看指定会话的进展和产出记忆，传 `workspace_path` 或 `all_workspaces=true` 之一 | 返回 `mission`, `rolling_digest`, `recent_memories[]` |
 | `POST /v1/ingest/hook` | 接收 Shell / Agent 生命周期 Hook 异步推送的原始事件 | `agent_product`, `session_id`, `workspace_path`, `payload` | 
 | `POST /v1/remember` | 显式强写入（仅用于用户明确要求记住的规则/事实） | `content`, `keywords[]`, `scope`, `session_id` | 
 | `POST /v1/reinforce` | 赫布正/负反馈强化 | `target_type`, `target_id`, `signal` | 
@@ -449,7 +449,7 @@ amem mcp
 | ----- | ----- | ----- | ----- | 
 | `memory_recall` | 双工检索总体记忆与 Wiki 指针 | `query` | `keywords[]`, `workspace_path`, `session_id`, `top_k` | 
 | `memory_read_wiki` | 按章节深读新皮层 Wiki | `slug` | `section` | 
-| `session_peek` | 跨 Agent / 跨会话互访进展与记忆 | `session_id`（传 `"list"` 列出活跃会话） | `workspace_path` | 
+| `session_peek` | 跨 Agent 查看会话进展与记忆，列表位于 `sessions` 字段，两种回包均带 `trust` | `session_id`（传 `"list"` 列出活跃会话） | `workspace_path` |
 | `memory_remember` | 仅响应用户显式“记住这个”指令 | `content`, `keywords[]` | `scope`, `workspace_path`, `session_id` | 
 
 ## 6. 配置文件与精简 `SKILL.md`
@@ -594,6 +594,6 @@ AMEM 对话是内置助手的统一入口。用户可直接交代当前任务，
 | AMEM 对话理解工作 | sample-app 交接可引用各 Agent 的真实会话。跨项目概览按最近 24 小时的证据呈现各 Agent 的任务、进展和最近观测时间，并能回查原会话。本机实测覆盖 8 个 Agent 和 5 个项目 | 更长时间窗的工作历史、更多宿主的实时生命周期 |
 | 3D 观测 | 立体旋转、缩放和节点拖拽已接入。隔离测试验证 Codex 与 Pi 两次真实召回在响应返回前同时发布，同一传播边可共享且两方均返回符合条件的记忆 | 日用长期观察、更多宿主并发与大图资源验收 |
 | 质量防退化 | 常驻 Daemon 已启用 L0、L1、L2、解析漂移告警、图谱护栏和 Git 溯源。264 页历史 Wiki 完成提炼。生产配置通过了真实 Codex 接力和无关问题两条冒烟 | 老记忆向量覆盖、睡眠蒸馏长期观测和四类真实回归 |
-| Hub 和 Agent 运行时 | Hub 登录、配对、租户隔离和会话与记忆创建同步已通过双 Windows Edge 隔离测试。AMEM 对话可携带选中的记忆来源，在本机执行模式内使用 Pi | Wiki 修订冲突、向量与反馈同步、跨平台真机及公网部署。自主任务编排和恢复另验 |
+| Hub 和 Agent 运行时 | Hub 登录、配对、租户隔离和会话与记忆创建同步已通过两台 Windows 客户端的隔离测试。AMEM 对话可携带选中的记忆来源，在本机执行模式内使用 Pi | Wiki 修订冲突、向量与反馈同步、跨平台真机及公网部署。自主任务编排和恢复另验 |
 
 实现与验收记录见 [个人偏好跨宿主验证](../../openspec/changes/shared-personal-memory/verification.md)、[质量加固](../../openspec/changes/harden-local-memory-quality/verification.md)、[Codex 到 Pi 接力](../../openspec/changes/live-agent-session-handoff/verification.md)、[本机历史](../../openspec/changes/build-local-agent-history/verification.md)、[实时召回](../../openspec/changes/live-recall-observatory/verification/report.md) 和 [Hub 实验验证](../../openspec/changes/refresh-workbench-and-add-hub/verification/report.md)。

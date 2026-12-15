@@ -1,8 +1,12 @@
 //! Bounded candidates for the read-only project tools. The indexes locate
 //! candidates only. The caller rechecks note visibility and live dialogue.
+#[path = "project_hops.rs"]
+pub(crate) mod project_hops;
+pub(crate) const MAX_PROJECT_HOPS: usize = 8;
+
 use super::SqliteStore;
 use crate::config::workspace_hash;
-use crate::storage::project_identity::ProjectScope;
+use crate::storage::project_identity::{missing_directory_key, ProjectScope};
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashSet};
@@ -49,9 +53,43 @@ impl SqliteStore {
             .optional()?;
         Ok(row
             .filter(|(key, path, _)| {
-                scope.contains(Some(key)) && workspace_hash(Some(path)).as_deref() == Some(key)
+                (scope.contains(Some(key)) && workspace_hash(Some(path)).as_deref() == Some(key))
+                    || (scope.paths.contains(path) && missing_directory_key(path).as_ref() == Some(key))
             })
             .map(|(_, _, agent)| agent))
+    }
+
+    // unicode61 can miss a substring inside a long Han token. A second page
+    // either checks a literal or supplies bounded candidates for intent ranking.
+    // Never apply a text predicate before LIMIT or join a repository by name.
+    pub(crate) fn older_anchor_notes(
+        &self,
+        scope: &ProjectScope,
+        needle: &str,
+    ) -> Result<Vec<NoteHit>> {
+        let db = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = db.prepare_cached(
+            "SELECT id,compact_code,substr(compact_line,1,900),updated_at
+             FROM memories INDEXED BY idx_memories_status_scope_ws
+             WHERE status='active' AND scope='project' AND workspace_hash=?1
+             ORDER BY rowid DESC LIMIT 128 OFFSET 48",
+        )?;
+        let mut notes = Vec::new();
+        for key in &scope.hashes {
+            let mut rows = stmt.query([key])?;
+            while let Some(row) = rows.next()? {
+                let line: String = row.get(2)?;
+                if line.contains(needle) {
+                    notes.push(NoteHit {
+                        id: row.get(0)?,
+                        code: row.get(1)?,
+                        line,
+                        updated: row.get(3)?,
+                    });
+                }
+            }
+        }
+        Ok(notes)
     }
 
     pub(crate) fn project_candidates(
@@ -64,6 +102,23 @@ impl SqliteStore {
         let mut out = Candidates::default();
         let hashes = serde_json::to_string(&scope.hashes)?;
         let mut ids = HashSet::<String>::new();
+        // unicode61 cannot find a short term inside an unsegmented Chinese
+        // sentence. Use the unique normalized cue index as another seed.
+        // Bound the postings first, then recheck scope and text below.
+        let mut by_cue = db.prepare_cached(
+            "SELECT dst_id FROM synapses INDEXED BY idx_synapses_src
+             WHERE src_type='cue' AND src_id=(SELECT id FROM cues WHERE norm_term=?1)
+               AND dst_type='memory' AND edge_type='contains' LIMIT 33",
+        )?;
+        for key in note_words.iter().filter(|k| !k.starts_with('@')).take(20) {
+            let mut rows = by_cue.query([key.trim().to_lowercase()])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                if count == 32 { out.capped = true; break; }
+                ids.insert(row.get::<_, String>(0)?);
+                count += 1;
+            }
+        }
         let mut note_index = db.prepare_cached(
             "SELECT target_id,target_type FROM memories_fts WHERE memories_fts MATCH ?1
              ORDER BY rowid DESC LIMIT 41",
@@ -152,12 +207,15 @@ impl SqliteStore {
         // Trigram FTS cannot search two-character words. Never fall back to
         // scanning every transcript. Keep recent project sessions as a fallback.
         let mut matches = BTreeMap::<String, (usize, i64)>::new();
+        // Prefer several clues in one turn over coincidental matches
+        // scattered across a long transcript. Only keep bounded IDs.
+        let mut coherent = BTreeMap::<(String,i64),usize>::new();
         let mut turn_index = db.prepare_cached(
             "WITH hits AS MATERIALIZED (
-                SELECT session_id FROM session_turns_fts WHERE session_turns_fts MATCH ?1
+                SELECT session_id,turn_index FROM session_turns_fts WHERE session_turns_fts MATCH ?1
                 ORDER BY rowid DESC LIMIT 129)
-             SELECT hits.session_id,s.last_active_at,s.workspace_hash FROM hits
-             JOIN sessions s ON s.session_id=hits.session_id",
+             SELECT hits.session_id,s.last_active_at,s.workspace_hash,hits.turn_index FROM hits
+             JOIN sessions s ON s.session_id=hits.session_id WHERE s.agent_product!='codex' OR NOT amem_background(s.session_id)",
         )?;
         for word in words
             .iter()
@@ -165,6 +223,7 @@ impl SqliteStore {
             .take(36)
         {
             let mut rows = turn_index.query([phrase(word)])?;
+            let mut turns = HashSet::new();
             let mut seen = HashSet::new();
             let mut n = 0;
             while let Some(row) = rows.next()? {
@@ -177,6 +236,7 @@ impl SqliteStore {
                     continue;
                 }
                 let id: String = row.get(0)?;
+                turns.insert((id.clone(), row.get::<_, i64>(3)?));
                 if seen.insert(id.clone()) {
                     matches.entry(id).or_default().1 = row.get(1)?;
                 }
@@ -188,9 +248,20 @@ impl SqliteStore {
             } else {
                 1 + 32 / seen.len().max(1)
             };
+            for pair in turns {
+                *coherent.entry(pair).or_default() += weight;
+            }
             for id in seen {
                 matches.entry(id).or_default().0 += weight;
             }
+        }
+        let mut peak = BTreeMap::<String, usize>::new();
+        for ((id, _), score) in coherent {
+            let best = peak.entry(id).or_default();
+            *best = (*best).max(score);
+        }
+        for (id, value) in &mut matches {
+            value.0 += peak.get(id).copied().unwrap_or_default();
         }
         let mut ranked: Vec<_> = matches.into_iter().collect();
         ranked.sort_by_key(|(_, scores)| std::cmp::Reverse(*scores));
@@ -203,10 +274,10 @@ impl SqliteStore {
                 SELECT rowid FROM session_names_fts WHERE session_names_fts MATCH ?1
                 ORDER BY rowid DESC LIMIT 65)
              SELECT s.session_id,s.last_active_at,s.workspace_hash FROM names
-             JOIN sessions s ON s.rowid=names.rowid",
+             JOIN sessions s ON s.rowid=names.rowid WHERE s.agent_product!='codex' OR NOT amem_background(s.session_id)",
         )?;
         let mut tail=db.prepare_cached(
-            "SELECT session_id,last_active_at,workspace_hash FROM sessions ORDER BY rowid DESC LIMIT 65")?;
+            "SELECT session_id,last_active_at,workspace_hash FROM (SELECT session_id,last_active_at,workspace_hash,agent_product FROM sessions ORDER BY rowid DESC LIMIT 65) WHERE agent_product!='codex' OR NOT amem_background(session_id)")?;
         let mut recent = Vec::new();
         for path in &scope.paths {
             let path = path.replace('\\', "/");
@@ -234,5 +305,29 @@ impl SqliteStore {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod cue_tests {
+    use super::SqliteStore;
+    use std::path::Path;
+
+    #[test]
+    fn old_unsegmented_keyword_can_start_a_project_chain() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let scope = store.projects.scope(Some("app"));
+        let add = |root: &str, text: &str, keyword: &str| {
+            store.insert_memory_with_cues("PC5D",text,text,"project",Some(root),
+                "codex",None,"explicit",0.7,&[keyword.to_owned()]).unwrap().memory_id
+        };
+        let target = add("app","禁止只读账号修改设置","只读账号");
+        add("other","只读账号的其他信息","只读账号");
+        for n in 0..55 {
+            add("app",&format!("不相关的测试记录 {n}"),"干扰项");
+        }
+        let got=store.project_candidates(&scope,&[],&["只读账号".into()]).unwrap();
+        assert!(got.notes.iter().any(|note| note.id==target));
+        assert!(!got.notes.iter().any(|note| note.line.contains("其他信息")));
     }
 }

@@ -67,3 +67,56 @@ export function selectGraphDetail(graph, highlight, selectedId, limit, rankedNod
 export function rankGraphNodes(nodes) {
   return nodes.toSorted(rankNode);
 }
+
+// The drawing budget is independent from what makes a useful starting point
+// for a person. Never filter an explicit search by the discovery heuristics.
+export function browseGraphNodes(ranked, query, all = false) {
+  const term = query.trim().toLowerCase();
+  const hits = [], topics = [], notes = [], pages = [];
+  for (const node of ranked) {
+    if (term || all) {
+      if (!term || node.label.toLowerCase().includes(term) || node.id.toLowerCase().includes(term)) hits.push(node);
+      if (hits.length === 50) break;
+    } else if (node.node_type === "cue") {
+      if (node.user_mentions > 0 && node.browse_keyword !== false && topics.length < 10) topics.push(node);
+    } else if (node.node_type === "memory" && notes.length < 16 && (!node.status || node.status === "active")) {
+      notes.push(node);
+    } else if (node.node_type === "wiki" && pages.length < 8) {
+      pages.push(node);
+    }
+    if (topics.length === 10 && notes.length === 16 && pages.length === 8) break;
+  }
+  return term || all ? hits : [...topics, ...notes, ...pages];
+}
+
+// Reuse the current graph only. Keep at most six neighbours per visible topic
+// and avoid allocating a second full graph just to show a handful of captions.
+export function topicMemories(topics, links, ranked) {
+  const pairs = new Map(topics.filter(n => n.node_type === "cue").map(n => [n.id, new Set()]));
+  const result = new Map();
+  if (!pairs.size) return result;
+  const notes = new Map();
+  for (const {source, target} of links) {
+    const topic = pairs.has(source) ? source : target;
+    const candidates = pairs.get(topic);
+    if (!candidates || candidates.size >= 6) continue;
+    const other = topic === source ? target : source;
+    candidates.add(other);
+    notes.set(other, null);
+  }
+  for (const node of ranked) {
+    if (notes.has(node.id) && node.node_type === "memory" && (!node.status || node.status === "active")) {
+      notes.set(node.id, node.label);
+    }
+  }
+  const used = new Set();
+  for (const [topic, neighbors] of pairs) {
+    const labels = [...neighbors].map(id => notes.get(id)).filter(Boolean);
+    const label = labels.find(text => !used.has(text)) ?? labels[0];
+    if (label) {
+      result.set(topic, label);
+      used.add(label);
+    }
+  }
+  return result;
+}

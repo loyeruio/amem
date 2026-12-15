@@ -1,6 +1,6 @@
 use super::{server::AppState, transcript::{load_visible, local_source}};
 use crate::collector::adapters::user_keyword_text;
-use crate::quality::{contains_keyword, is_discovery_keyword};
+use crate::quality::{contains_keyword, is_topic_keyword};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -50,7 +50,7 @@ impl KeywordOrigins {
 fn count_user_mentions(state: &AppState) -> Result<Counts> {
     let mut sessions = BTreeMap::<String, Vec<(String, String)>>::new();
     for (session, cue, term) in state.store.keyword_source_sessions(SESSION_LIMIT)? {
-        if is_discovery_keyword(&term) {
+        if is_topic_keyword(&term) {
             sessions.entry(session).or_default().push((cue, term.to_lowercase()));
         }
     }
@@ -64,7 +64,16 @@ fn count_user_mentions(state: &AppState) -> Result<Counts> {
         let Ok(turns) = load_visible(&adapter, &path, &session) else { continue };
         for turn in turns.into_iter().filter(|turn| turn.role == "user") {
             let Some(text) = user_keyword_text(&turn.text) else { continue };
-            let text = text.to_lowercase();
+            let mut fence = false;
+            let text = text.lines().filter(|line| {
+                let line = line.trim();
+                if line.starts_with("```") || line.starts_with("~~~") {
+                    fence = !fence;
+                    return false;
+                }
+                !fence && line.len() <= 1400 && !line.starts_with(['[', '{', '<'])
+                    && !line.contains("HTTP/") && !line.contains("://") && !line.contains(" = ")
+            }).collect::<Vec<_>>().join("\n").to_lowercase();
             keywords.retain(|(cue, keyword)| {
                 if contains_keyword(&text, keyword) {
                     *counts.entry(cue.clone()).or_default() += 1;

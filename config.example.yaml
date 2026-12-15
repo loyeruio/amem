@@ -18,7 +18,7 @@ collector:
   #   model: "your-local-model"
   #   timeout_ms: 120000
   # 使用公司 HTTPS 接口提炼时，设置独立的 extraction_llm 和公司 CA 文件。
-  # remote_extraction_ca_file: "D:/amem/model-ca.crt"
+  # remote_extraction_ca_file: "D:/certs/model-ca.crt"
   sources:
     - adapter: "codex"
       path: "~/.codex/sessions"

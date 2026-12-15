@@ -16,8 +16,9 @@ pub async fn cmd_status(cfg: &AppConfig, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&h)?);
     } else {
         println!(
-            "amem daemon: {} | memories={} | wiki_pages={} | cues={} (pending_embed={}) | synapses={} | active_sessions={}",
+            "amem daemon: {} | version={} | memories={} | wiki_pages={} | cues={} (pending_embed={}) | synapses={} | active_sessions={}",
             h.status,
+            h.version.as_deref().unwrap_or("unknown"),
             h.memories_active,
             h.wiki_pages,
             h.cues_total,
@@ -227,7 +228,7 @@ pub async fn cmd_session_ls(cfg: &AppConfig, all: bool, json: bool) -> Result<()
 
 pub async fn cmd_session_peek(cfg: &AppConfig, session_id: String, json: bool) -> Result<()> {
     let client = DaemonClient::from_config(cfg)?;
-    let detail = client.peek_session(&session_id).await?;
+    let detail = client.peek_session(&session_id, None).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&detail)?);
     } else {
@@ -366,7 +367,7 @@ pub async fn cmd_doctor(cfg: &AppConfig, json: bool) -> Result<()> {
             h.memories_active, h.wiki_pages, h.cues_total, h.sessions_active
         ),
         None => println!(
-            "  [WARN] Daemon: not reachable at http://{}:{} (run `amem daemon start` or `amem edge start`)",
+            "  [WARN] Daemon: not reachable at http://{}:{} (run `amem up`)",
             cfg.daemon.host, cfg.daemon.port
         ),
     }

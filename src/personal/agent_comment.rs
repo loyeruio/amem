@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct AgentComment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbti_code: Option<String>,
     pub comment: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -22,6 +24,11 @@ pub(super) async fn submit(
 ) -> Result<Json<Value>, (StatusCode, &'static str)> {
     if !request.confirm {
         return Err((StatusCode::PRECONDITION_REQUIRED, "Confirm with the user before saving a comment"));
+    }
+    let mbti_code = request.mbti_code.map(|code| code.trim().to_ascii_uppercase());
+    if mbti_code.as_ref().is_some_and(|code|
+        !matches!(code.as_bytes(), [b'E' | b'I', b'N' | b'S', b'T' | b'F', b'P' | b'J'])) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid collaboration archetype"));
     }
     let session_id = request.session_id.as_deref().map(str::trim);
     let owner = match session_id {
@@ -48,10 +55,11 @@ pub(super) async fn submit(
     let _job = jobs.0.lock().map_err(|_| unavailable())?;
     let mut store = load_insights_store();
     let already_saved = store.agent_comments.get(&agent).filter(|saved|
-        saved.comment == comment && saved.session_id.as_deref() == session_id && saved.turn_index == request.turn_index);
+        saved.comment == comment && saved.mbti_code == mbti_code && saved.session_id.as_deref() == session_id && saved.turn_index == request.turn_index);
     let changed = already_saved.is_none();
     let note = already_saved.cloned().unwrap_or_else(|| AgentComment {
         comment,
+        mbti_code,
         session_id: session_id.map(str::to_owned),
         turn_index: request.turn_index,
         submitted_at: now_ts(),

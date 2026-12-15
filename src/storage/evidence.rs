@@ -207,11 +207,24 @@ fn fetch(db: &Connection, id: &str) -> Result<Option<Row>> {
         }).optional()?)
 }
 
+#[path = "later_change.rs"]
+mod later_change;
+
 #[path = "project_transitions.rs"]
 mod transitions;
 pub(crate) use transitions::{incoming_conflict, project_changes, project_record};
 
 impl Row {
+    fn explicit_raw(&self, db:&Connection) -> Result<Option<String>> {
+        if self.mode!="explicit" || self.note.is_some() { return Ok(None); }
+        Ok(db.query_row("SELECT raw_content FROM memories WHERE id=?1",[&self.id], |r|r.get(0))?)
+    }
+
+    fn revision(&self, raw: Option<&str>) -> String {
+        memory_hash(&self.line,self.note.as_ref().map(|n|n.text.as_str())
+            .or(super::memory_body::MemoryBody::encoded(raw)))
+    }
+
     fn visible(&self, scope: &ProjectScope, session: Option<&str>) -> bool {
         match self.scope.as_str() {
             "project" => scope.contains(self.hash.as_deref()),
@@ -242,6 +255,22 @@ impl Row {
     }
 }
 
+// A linked note can itself have been replaced or disputed. Resolve its
+// status independently, without following or exposing an out-of-scope ID.
+fn linked_summary(db: &Connection, row: &Row, now: i64) -> Result<Value> {
+    let mut item = row.summary(now);
+    let outgoing: Option<String> = db.query_row(
+        "SELECT relation FROM memory_replacements WHERE old_memory_id=?1",
+        [&row.id], |r| r.get(0),
+    ).optional()?;
+    if outgoing.as_deref() == Some("conflict") || incoming_conflict(db, &row.id)? {
+        item["state"] = json!("conflict");
+    } else if outgoing.is_some() {
+        item["state"] = json!("superseded");
+    }
+    Ok(item)
+}
+
 impl SqliteStore {
     pub(crate) fn evidence(
         &self,
@@ -255,7 +284,16 @@ impl SqliteStore {
         };
         let now = now_ts();
         let mut data = item.summary(now);
-        let revision = memory_hash(&item.line, item.note.as_ref().map(|n| n.text.as_str()));
+        let raw = item.explicit_raw(&db)?;
+        if item.mode=="explicit" && item.note.is_none() {
+            if let Some(body) = super::memory_body::MemoryBody::read(&item.line,raw.as_deref()) {
+                data["full_content"] = json!(body.full_content);
+                data["context"] = json!(body.context);
+                data["gotcha"] = json!(body.gotcha);
+                data["incomplete_fields"] = json!(body.incomplete_fields);
+            }
+        }
+        let revision = item.revision(raw.as_deref());
         let mut history = self.revisions("memory", id, &revision)?;
         if viewer.is_some() {
             // Widening a note's scope must never publish its private history.
@@ -312,13 +350,14 @@ impl SqliteStore {
             let Some(row) = fetch(&db, &target)?.filter(&visible) else {
                 break;
             };
-            let mut link = row.summary(now);
+            let mut link = linked_summary(&db, &row, now)?;
             link["relation"] = json!(relation);
             link["reason"] = json!(excerpt(&reason, 400));
             link["at"] = json!(at);
             next.push(link);
             seen.push(target);
         }
+        let incomplete = next.last().is_some_and(|last| last["state"] == "superseded");
         if let Some(first) = next.first() {
             data["state"] = json!(if first["relation"] == "conflict" {
                 "conflict"
@@ -327,10 +366,15 @@ impl SqliteStore {
             });
         } else if let Some(parent) = &item.parent {
             if let Some(row) = fetch(&db, parent)?.filter(&visible) {
-                let mut link = row.summary(now);
+                let mut link = linked_summary(&db, &row, now)?;
                 link["relation"] = json!("compacted");
                 next.push(link);
             }
+        }
+        for step in &mut next {
+            step["requires_review"] = json!(step["state"] != "current"
+                || step["relation"] != "update" || step["inferred"] == true
+                || data["inferred"] == true);
         }
         data["next"] = json!(next);
         // Bound the walk per target, independently of the age of the change.
@@ -344,18 +388,31 @@ impl SqliteStore {
             scanned += 1;
             let old: String = r.get(0)?;
             if let Some(row) = fetch(&db, &old)?.filter(&visible) {
-                let mut link = row.summary(now);
+                let mut link = linked_summary(&db, &row, now)?;
                 link["at"] = json!(r.get::<_, i64>(3)?);
                 link["relation"] = json!(r.get::<_, String>(1)?);
                 link["reason"] = json!(excerpt(&r.get::<_, String>(2)?, 400));
                 previous.push(link);
             }
         }
-        let partial = scanned > RELATIONS || next.len() == RELATIONS;
-        if data["state"] == "current" && incoming_conflict(&db, id)? {
+        let partial = scanned > RELATIONS || incomplete || next.len() == RELATIONS;
+        if incoming_conflict(&db, id)? {
             data["state"] = json!("conflict");
         }
         previous.truncate(RELATIONS);
+        // Do not promote a guess, a conflict, or an incomplete history into a decision.
+        if let Some(links) = data["next"].as_array().filter(|v| !v.is_empty()) {
+            let disputed = data["state"] == "conflict" || links.iter().any(|link|
+                link["relation"] == "conflict" || link["state"] == "conflict");
+            let inferred = data["inferred"] == true || links.iter().any(|link| link["inferred"] == true);
+            let resolution = if disputed { "conflict" }
+                else if partial { "partial" }
+                else if links.iter().any(|link| link["relation"] != "update")
+                    || links.last().is_none_or(|link| link["state"] != "current") { "historical" }
+                else if inferred { "inferred" }
+                else { "updated" };
+            data["resolution"] = json!(resolution);
+        }
         data["previous"] = json!(previous);
         data["partial"] = json!(partial);
         let mut pages=db.prepare("SELECT id,slug,title,scope,workspace_hash FROM wiki_pages
@@ -373,6 +430,15 @@ impl SqliteStore {
             }
         }
         data["wikis"] = json!(wikis);
+        // A later transcript is a reason to recheck, not a signed revision.
+        if data["state"] == "current" {
+            if let Some(reference) = later_change::check(&db, &item)? {
+                data["state"] = json!("needs_review");
+                data["requires_review"] = json!(true);
+                data["review_reason"] = json!("later_change");
+                data["later_evidence"] = reference;
+            }
+        }
         Ok(Some(Evidence {
             session: item.session,
             note: item.note,
@@ -543,11 +609,23 @@ mod tests {
         assert_eq!(get(&first)["next"][0]["memory_id"], second);
         assert_eq!(get(&second)["previous"][0]["reason"], "port taken");
         assert_eq!(get(&second)["state"], "current");
+        assert_eq!(get(&first)["resolution"], "inferred");
+        let third = store.write_passive_memory(
+            &fact("[PC5D] F:port 8234"), None,
+            SemanticAction::Replace { prior: &second, relation: "conflict", evidence: "disputed" },
+        ).unwrap().memory_id;
+        let chain = get(&first);
+        assert_eq!(chain["next"][0]["state"], "conflict");
+        assert_eq!(chain["next"][1]["state"], "conflict");
+        assert_eq!(chain["resolution"], "conflict");
+        assert_eq!(get(&third)["state"], "conflict");
         store
             .update_memory(&second, None, Some("session"), None, None)
             .unwrap();
         assert!(get(&first)["next"].as_array().unwrap().is_empty());
         assert!(!get(&first).to_string().contains("8123"));
+        assert!(!get(&first).to_string().contains("8234"));
+        assert!(get(&first)["resolution"].is_null());
     }
 
     #[test]

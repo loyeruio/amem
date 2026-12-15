@@ -84,6 +84,39 @@ fn push(turns: &mut Vec<TranscriptTurn>, role: &str, text: &str, timestamp: Opti
     turns.push(TranscriptTurn { turn_index: turns.len() + 1, role: role.into(), text, timestamp });
 }
 
+pub(super) fn workspace(path: &Path) -> Option<String> {
+    let mut root = None;
+    for row in messages(&path.with_file_name(API_FILE)).ok()? {
+        if row["role"] != "user" {
+            continue;
+        }
+        for block in row["content"].as_array().into_iter().flatten() {
+            let Some(text) = block["text"].as_str().map(str::trim) else {
+                continue;
+            };
+            if !text.starts_with("<environment_details>\n")
+                && !text.starts_with("<environment_details>\r\n")
+            {
+                continue;
+            }
+            if !text.ends_with("</environment_details>") {
+                continue;
+            }
+            for path in text.lines().filter_map(|l| {
+                l.strip_prefix("# Current Working Directory (")?
+                    .strip_suffix(") Files")
+            }) {
+                let path = super::workspace::local_path(path)?;
+                if root.as_ref().is_some_and(|old| old != &path) {
+                    return None;
+                }
+                root = Some(path);
+            }
+        }
+    }
+    root
+}
+
 fn load(path: &Path) -> io::Result<Vec<TranscriptTurn>> {
     if path.file_name().is_some_and(|name| name == UI_FILE) {
         match messages(path) {
@@ -117,7 +150,7 @@ pub(super) fn parse(path: &Path, previous: u64) -> io::Result<ParsedLogDelta> {
     Ok(ParsedLogDelta {
         session_id: session_id(path)?,
         agent_product: ADAPTER.into(),
-        workspace_path: None,
+        workspace_path: (revision != previous).then(|| workspace(path)).flatten(),
         mission: turns.first().map(|turn| turn.text.clone()),
         progress: turns.iter().rev().find(|turn| turn.role == "assistant").map(|turn| turn.text.clone()),
         status: (!turns.is_empty()).then_some("idle"),

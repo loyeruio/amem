@@ -14,12 +14,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use ulid::Ulid;
 
+#[path = "session_roles.rs"]
+mod session_roles;
 #[path = "bounded.rs"]
 pub(crate) mod bounded;
 #[path = "memory_quality.rs"]
 mod memory_quality;
 #[path = "personal_preferences.rs"]
 mod personal_preferences;
+#[path = "session_notes.rs"]
+mod session_notes;
 #[path = "turn_annotation.rs"]
 mod turn_annotation;
 #[path = "project_context.rs"]
@@ -28,6 +32,8 @@ pub(crate) mod project_context;
 pub(crate) mod project_review;
 #[path = "evidence.rs"]
 pub(crate) mod evidence;
+#[path = "memory_body.rs"]
+pub(crate) mod memory_body;
 #[path = "content_editing.rs"]
 mod content_editing;
 #[path = "wiki_browse.rs"]
@@ -97,18 +103,16 @@ pub struct GraphSnapshot {
     pub synapses: Vec<StoredSynapseRow>,
 }
 
-fn load_cues(conn: &Connection, index: &EmbeddingIndex, only_embedded: bool) -> Result<Vec<StoredCueRow>> {
+fn load_cues(conn: &Connection, index: &EmbeddingIndex) -> Result<Vec<StoredCueRow>> {
     let mut stmt = conn.prepare(
-        "SELECT id, term, norm_term, vector, degree FROM (
-             SELECT id, term, norm_term,
-                    CASE WHEN embedding_dim=?1 AND embedding_model=?2 AND length(embedding)=?3
-                         THEN embedding END AS vector, degree
-             FROM cues
-         ) WHERE NOT ?4 OR vector IS NOT NULL",
+        "SELECT id, term, norm_term,
+                CASE WHEN embedding_dim=?1 AND embedding_model=?2 AND length(embedding)=?3
+                     THEN embedding END AS vector, degree
+         FROM cues",
     )?;
     let rows = stmt.query_map(params![
         index.dimensions as i64, index.key,
-        (index.dimensions * std::mem::size_of::<f32>()) as i64, only_embedded
+        (index.dimensions * std::mem::size_of::<f32>()) as i64
     ], |row| {
         let blob: Option<Vec<u8>> = row.get(3)?;
         let embedding = blob.and_then(|bytes| {
@@ -166,6 +170,7 @@ pub struct InsertMemoryOutcome {
 
 #[derive(Clone)]
 pub struct SqliteStore {
+    pub(crate) roles: session_roles::Roles,
     pub(crate) evidence_dir: Option<std::path::PathBuf>,
     pub(crate) projects: Arc<super::project_identity::ProjectIndex>,
     pub(super) conn: Arc<Mutex<Connection>>,
@@ -227,12 +232,6 @@ impl SqliteStore {
         super::history::link_wiki(&mut self.conn.lock().expect("sqlite lock poisoned"), wiki, ids, draft)
     }
 
-    /// Coordinate a write on a separate SQLite connection to the same database.
-    pub(crate) fn serialize_external_write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _connection = self.conn.lock().expect("sqlite lock poisoned");
-        write()
-    }
-
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -270,6 +269,7 @@ impl SqliteStore {
         migration.execute("UPDATE memories SET valid_from = created_at WHERE valid_from IS NULL", [])?;
         migration.commit()?;
         Ok(Self {
+            roles: session_roles::Roles::install(&conn)?,
             conn: Arc::new(Mutex::new(conn)),
             semantic_writes: Arc::new(tokio::sync::Mutex::new(())),
             projects: Default::default(),
@@ -375,18 +375,18 @@ impl SqliteStore {
         let mut stmt = conn.prepare(&format!(
             "SELECT session_id, agent_product, workspace_path, mission, rolling_digest, status, last_active_at
              FROM sessions s
-             WHERE {} AND (?1 IS NULL OR workspace_hash IN (SELECT value FROM json_each(?1)))
+             WHERE {} AND {} AND (?1 IS NULL OR workspace_hash IN (SELECT value FROM json_each(?1)))
                AND (?2 IS NULL OR session_id != ?2)
              ORDER BY last_active_at DESC
              LIMIT ?3",
-            super::chain::HAS_NATIVE_SESSION,
+            super::chain::PRIMARY_SESSION, super::chain::HAS_NATIVE_SESSION,
         ))?;
         let rows = stmt.query_map(params![ws_hash, exclude_session, limit as i64], |r| {
             Ok(SessionSummary {
                 session_id: r.get(0)?,
                 agent_product: r.get(1)?,
                 workspace_path: r.get(2)?,
-                mission: r.get(3)?,
+                mission: crate::quality::mission_text(&r.get::<_,String>(3)?),
                 rolling_digest: r.get(4)?,
                 status: r.get(5)?,
                 last_active_at: r.get(6)?,
@@ -410,7 +410,7 @@ impl SqliteStore {
                         session_id: r.get(0)?,
                         agent_product: r.get(1)?,
                         workspace_path: r.get(2)?,
-                        mission: r.get(3)?,
+                        mission: crate::quality::mission_text(&r.get::<_,String>(3)?),
                         rolling_digest: r.get(4)?,
                         status: r.get(5)?,
                         last_active_at: r.get(6)?,
@@ -464,10 +464,19 @@ impl SqliteStore {
         super::chain::overview(&conn, agent, term, offset)
     }
 
+    #[cfg(test)]
     pub(crate) fn search_session_catalog(&self, agent: Option<&str>, term: &str, offset: usize,
-        names_only: bool, native_titles: &[String]) -> Result<super::chain::ChainOverview> {
+        names_only: bool, native_titles: &[String], background: bool) -> Result<super::chain::ChainOverview> {
+        self.filtered_catalog(agent,term,offset,names_only,native_titles,background,&Default::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn filtered_catalog(&self, agent: Option<&str>, term: &str, offset: usize,
+        names_only: bool, native_titles: &[String], background: bool, filter:&super::chain::SessionFilter)
+        -> Result<super::chain::ChainOverview> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
-        super::chain::search_overview(&conn, agent, term, offset, names_only, native_titles)
+        let scope = filter.resolve(&conn,&self.projects)?;
+        super::chain::search_overview(&conn, agent, term, offset, names_only, native_titles, background,scope.as_deref())
     }
 
     pub(crate) fn cached_extraction(&self, key: &str) -> Result<Option<String>> {
@@ -680,6 +689,10 @@ impl SqliteStore {
     }
 
     pub(crate) fn annotation_sessions(&self, id: Option<&str>) -> Result<Vec<SessionSummary>> {
+        self.recent_annotation_sessions(id, -1)
+    }
+
+    pub(crate) fn recent_annotation_sessions(&self, id: Option<&str>, limit: i64) -> Result<Vec<SessionSummary>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn.prepare(&format!(
             "SELECT s.session_id,s.agent_product,s.workspace_path,s.mission,s.rolling_digest,s.status,s.last_active_at
@@ -689,14 +702,14 @@ impl SqliteStore {
                  UNION SELECT session_id FROM opencode_sources WHERE active=1
                  UNION SELECT session_id FROM external_session_sources WHERE active=1
              ) available ON available.session_id=s.session_id
-             WHERE {} AND (?1 IS NULL OR s.session_id=?1)
-             ORDER BY s.last_active_at DESC,s.session_id",
+             WHERE {} AND ((?1 IS NULL AND {}) OR s.session_id=?1)
+             ORDER BY s.last_active_at DESC,s.session_id LIMIT ?2",
             super::chain::CURSOR_TRANSCRIPT_SOURCE,
-            super::chain::HAS_NATIVE_SESSION,
+            super::chain::HAS_NATIVE_SESSION, super::chain::PRIMARY_SESSION,
         ))?;
-        let rows = stmt.query_map([id], |row| Ok(SessionSummary {
+        let rows = stmt.query_map(params![id, limit], |row| Ok(SessionSummary {
             session_id: row.get(0)?, agent_product: row.get(1)?, workspace_path: row.get(2)?,
-            mission: row.get(3)?, rolling_digest: row.get(4)?, status: row.get(5)?, last_active_at: row.get(6)?,
+            mission: crate::quality::mission_text(&row.get::<_,String>(3)?), rolling_digest: row.get(4)?, status: row.get(5)?, last_active_at: row.get(6)?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -821,10 +834,17 @@ impl SqliteStore {
         } = *input;
         let now = now_ts();
         let ws_hash = workspace_hash(workspace_path);
-        let legacy_hash = sha256_hex(compact_line);
+        // Preserve old dedup keys for lossless previews. A shortened preview
+        // cannot establish that two explicit conclusions are identical.
+        let signature = if compact_line.contains('…') && memory_body::MemoryBody::encoded(Some(raw_content)).is_some() {
+            format!("{compact_line}\n{raw_content}")
+        } else {
+            compact_line.to_owned()
+        };
+        let legacy_hash = sha256_hex(&signature);
         let isolated_session = source_session_id.filter(|_| matches!(scope, "session" | "ephemeral"));
         let original_hash = isolated_session.map_or_else(|| legacy_hash.clone(), |session| {
-            sha256_hex(&format!("{compact_line}\nsource-session:{session}"))
+            sha256_hex(&format!("{signature}\nsource-session:{session}"))
         });
         let reuse_expired_signature = if revision_of.is_some() {
             conn.query_row(
@@ -1162,7 +1182,7 @@ impl SqliteStore {
     pub(crate) fn load_graph_snapshot(&self, index: &EmbeddingIndex) -> Result<GraphSnapshot> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         if bounded::oversized(&conn)? { return Ok(bounded::empty()); }
-        let cues = load_cues(&conn, index, false)?;
+        let cues = load_cues(&conn, index)?;
         let valid_vector_cues: HashSet<_> = cues.iter()
             .filter(|cue| cue.embedding.is_some()).map(|cue| cue.id.as_str()).collect();
 
@@ -1234,12 +1254,6 @@ impl SqliteStore {
             wikis,
             synapses,
         })
-    }
-
-    pub(crate) fn load_embedding_cues(&self, index: &EmbeddingIndex) -> Result<Vec<StoredCueRow>> {
-        let conn = self.conn.lock().expect("sqlite lock poisoned");
-        if bounded::oversized(&conn)? { return Ok(Vec::new()); }
-        load_cues(&conn, index, true)
     }
 
     pub(crate) fn load_cue_synapses(&self) -> Result<Vec<StoredSynapseRow>> {
@@ -1419,8 +1433,13 @@ impl SqliteStore {
             let raw: Option<String> = conn.query_row("SELECT raw_content FROM memories WHERE id=?1",[id],|r|r.get(0))?;
             let note = raw.as_deref().and_then(TurnAnnotation::from_raw);
             let text = note.as_ref().map(|n|n.text.as_str());
+            let before = text.or(memory_body::MemoryBody::encoded(raw.as_deref()));
+            if before.is_some() && text.is_none() {
+                // A legacy preview-only edit replaces the entire visible text.
+                conn.execute("UPDATE memories SET raw_content=NULL WHERE id=?1",[id])?;
+            }
             conn.execute("DELETE FROM memory_embeddings WHERE memory_id=?1",[id])?;
-            self.record_change("memory",id,Some((&old_scope,workspace.as_deref())),(&evidence::memory_hash(&old_line,text),&old_line),
+            self.record_change("memory",id,Some((&old_scope,workspace.as_deref())),(&evidence::memory_hash(&old_line,before),&old_line),
                 (&evidence::memory_hash(&new_line,text),&new_line),None,None)?;
         }
         conn.commit()?;
@@ -1543,8 +1562,9 @@ impl SqliteStore {
         let compact_cutoff = now - 14 * 86400;
         conn.execute(
             "UPDATE memories SET raw_content = NULL
-             WHERE status = 'compacted' AND updated_at < ?1 AND raw_content IS NOT NULL",
-            params![compact_cutoff],
+             WHERE status = 'compacted' AND updated_at < ?1 AND raw_content IS NOT NULL
+               AND instr(raw_content,?2) != 1",
+            params![compact_cutoff,memory_body::PREFIX],
         )?;
 
         Ok(pruned)
@@ -2054,6 +2074,7 @@ impl SqliteStore {
         })?.collect::<rusqlite::Result<_>>()?;
         Ok(HealthResponse {
             status: "ok".to_string(),
+            version: Some(env!("AMEM_DISPLAY_VERSION").to_owned()),
             memories_active: memories_active as usize,
             wiki_pages: wiki_pages as usize,
             cues_total: cues_total as usize,

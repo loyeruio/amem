@@ -479,9 +479,14 @@ pub(crate) fn overview(
     term: &str,
     offset: usize,
 ) -> Result<ChainOverview> {
-    search_overview(db, agent, term, offset, false, &[])
+    search_overview(db, agent, term, offset, false, &[], false, None)
 }
 
+#[path="session_filter.rs"]
+mod session_filter;
+pub(crate) use session_filter::SessionFilter;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_overview(
     db: &Connection,
     agent: Option<&str>,
@@ -489,13 +494,18 @@ pub(crate) fn search_overview(
     offset: usize,
     names_only: bool,
     native_titles: &[String],
+    background: bool,
+    filter: Option<&str>,
 ) -> Result<ChainOverview> {
+    let coverage = session_filter::predicate(1,filter.is_some());
+    let scoped = session_filter::predicate(11,filter.is_some());
+    let visible = if background { "1" } else { PRIMARY_SESSION };
     let mut agents = db.prepare(&format!(
-        "SELECT agent_product,COUNT(*),MAX(last_active_at) FROM sessions s WHERE {HAS_NATIVE_SESSION}
+        "SELECT agent_product,COUNT(*),MAX(last_active_at) FROM sessions s WHERE {visible} AND {HAS_NATIVE_SESSION} AND {coverage}
          GROUP BY agent_product ORDER BY MAX(last_active_at) DESC",
     ))?;
     let agents = agents
-        .query_map([], |r| {
+        .query_map([filter], |r| {
             Ok(AgentCoverage {
                 agent: r.get(0)?,
                 session_count: r.get(1)?,
@@ -506,7 +516,7 @@ pub(crate) fn search_overview(
 
     let columns = session_columns(db)?;
     let query = format!("SELECT {columns} FROM sessions s
-         WHERE {HAS_NATIVE_SESSION} AND (?1 IS NULL OR s.agent_product=?1)
+         WHERE {visible} AND {HAS_NATIVE_SESSION} AND {scoped} AND (?1 IS NULL OR s.agent_product=?1)
            AND (CASE WHEN ?2='' THEN 1 WHEN ?7 THEN
                  CASE WHEN ?9 IS NULL THEN s.rowid IN (
                     SELECT rowid FROM session_names_fts WHERE instr(lower(entry),lower(?10))>0
@@ -531,7 +541,7 @@ pub(crate) fn search_overview(
     let name_phrase = super::transcript_search::search_phrase(&name_term);
     let native_titles = serde_json::to_string(native_titles)?;
     let mut sessions = statement
-        .query_map(params![agent, term, LIMIT + 1, offset, phrase, short_query, names_only, native_titles, name_phrase, name_term], indexed_session)?
+        .query_map(params![agent, term, LIMIT + 1, offset, phrase, short_query, names_only, native_titles, name_phrase, name_term, filter], indexed_session)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next_offset = (sessions.len() > LIMIT).then_some(offset + LIMIT);
     sessions.truncate(LIMIT);
@@ -545,6 +555,8 @@ pub(crate) fn search_overview(
 pub(super) const CURSOR_TRANSCRIPT_SOURCE: &str = "(i.session_id LIKE 'cursor:%'
     AND replace(i.source_path, char(92), '/') LIKE
         '%/agent-transcripts/' || substr(i.session_id, 8) || '/' || substr(i.session_id, 8) || '.jsonl')";
+
+pub(super) const PRIMARY_SESSION: &str = "(s.agent_product!='codex' OR NOT amem_background(s.session_id))";
 
 pub(super) const HAS_NATIVE_SESSION: &str = "(s.agent_product NOT IN ('openclaw','hermes','zcode','mimo-code','minimax-code','qclaw','qwen-work') OR EXISTS (
        SELECT 1 FROM external_session_sources e WHERE e.session_id=s.session_id AND e.active=1
@@ -678,7 +690,7 @@ fn indexed_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedSession> 
             session_id: row.get(0)?,
             agent_product: row.get(1)?,
             workspace_path: row.get(2)?,
-            mission: row.get(3)?,
+            mission: crate::quality::mission_text(&row.get::<_, String>(3)?),
             rolling_digest: row.get(4)?,
             status: row.get(5)?,
             last_active_at: row.get(6)?,

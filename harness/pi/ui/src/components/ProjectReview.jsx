@@ -2,10 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
 import { ArrowUpRight, BookOpen, ChevronDown, Folder, History, NotePencil, Search } from "../icons.js";
+import { GitBranchIcon } from "@phosphor-icons/react/dist/csr/GitBranch";
+import { ArrowsClockwiseIcon } from "@phosphor-icons/react/dist/csr/ArrowsClockwise";
+import { ResizeHandle, useResizableWidth } from "./WorkspacePanel.jsx";
 import HarnessIcon from "./HarnessIcon";
 import { harnessBrand } from "./harnessBrands.js";
 import Evidence from "./Evidence";
-import { describeMemory } from "./memoryText.js";
+import HelpTip from "./HelpTip.jsx";
+import { describeMemory, previewText } from "./memoryText.js";
 import "./projectReview.css";
 
 const endpoint = "/v1/personal/project-review";
@@ -66,7 +70,9 @@ function ObservedWork({ task, onTurn, source }) {
   </section>;
   return <article className="pr-task">
     <header><div className="pr-row"><strong>{t("Your request")}</strong><Stamp at={task.at}/>{jump(task.turn)}</div>
-      <h2>{task.request}</h2>
+      <h2 className={task.request.length > 120 ? "pr-long-request" : undefined}>
+        {task.request.replace(/(?:^|\s)#\s+\*\*([^*]+)\*\*$/u, " $1").trim()}
+      </h2>
     </header>
     {quotes(task.choices, "Choices in the reply")}
     {!task.choices.length && task.result && quotes([task.result], "Agent reply")}
@@ -169,7 +175,7 @@ function Topics({ page, onOpenSource }) {
           <Stamp at={topic.at}/>
         </div>
         {topic.slug.includes("/concepts/import-") && <small>{t("Imported reference")}</small>}
-        {topic.summary && topic.summary !== topic.title && <p>{topic.summary}</p>}
+        {topic.summary && topic.summary !== topic.title && <p>{previewText(topic.summary)}</p>}
         {sources.length ? <details>
           <summary>
             <ChevronDown size={14}/>{t("Linked records")} · {sources.length}
@@ -233,14 +239,21 @@ function Notes({ page, onOpenSource, offset, onChoose }) {
     {!!progress.length && <details className="pr-progress" open={!page.notes.length}>
       <summary>{t("Session updates")} · {progress.length} <ChevronDown size={14}/></summary>
       {progress.map(s => <button key={s.id} onClick={() => onChoose(s.id)}>
-        <div className="pr-row"><HarnessIcon agent={s.agent} size={18}/><b>{s.title || harnessBrand(s.agent).label}</b><Stamp at={s.at}/></div>
-        <p>{s.progress}</p>
+        <div className="pr-row"><HarnessIcon agent={s.agent} size={18}/><b>{previewText(s.title) || harnessBrand(s.agent).label}</b><Stamp at={s.at}/></div>
+        <p>{previewText(s.progress)}</p>
       </button>)}
     </details>}
-    <p className="pr-tip">{t(offset ? "Effective notes for sessions on this page." :
-      "Recent project notes and effective notes for sessions on this page.")} {page.partial && t("Only a selection is shown.")}</p>
-    <div className="pr-filters">{["", ...Object.keys(kinds)].map(k =>
-      <button key={k} aria-pressed={k === kind} onClick={() => setKind(k)}>{t(kinds[k] || "All")}</button>)}</div>
+    <div className="pr-note-toolbar">
+      <div className="pr-filters">{["", ...Object.keys(kinds)].map(k =>
+        <button key={k} aria-pressed={k === kind} onClick={() => setKind(k)}>{t(kinds[k] || "All")}</button>)}</div>
+      <div className="pr-note-scope">
+        {page.partial && <small>{t("Only a selection is shown.")}</small>}
+        <HelpTip label={t("Which notes are shown?")}>
+          {t(offset ? "Only current notes linked to this page’s conversations are shown." :
+            "The first page combines recent project notes with current notes linked to the conversations listed here.")}
+        </HelpTip>
+      </div>
+    </div>
     {notes.map(note => <section key={note.id} className="pr-note">
       <div className="pr-row"><strong>{t(kinds[note.kind])}</strong>{origins[note.origin] && <small>{t(origins[note.origin])}</small>}<Stamp at={note.at}/>
         <Evidence memoryId={note.id} onOpenSource={r => onOpenSource({ sessionId: r.session_id, turnIndex: r.turn_index })}/></div>
@@ -255,6 +268,16 @@ function Notes({ page, onOpenSource, offset, onChoose }) {
 
 export default function ProjectReview({ active, onOpenSource }) {
   const { t } = useT();
+  const layout = useRef(null);
+  const pane = useResizableWidth("amem-project-list-w", 284, 232, 520);
+  const [space, setSpace] = useState(0);
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setSpace(Math.floor(entry.contentRect.width)));
+    observer.observe(layout.current);
+    return () => observer.disconnect();
+  }, []);
+  const maxWidth = Math.max(pane.minWidth, Math.min(pane.maxWidth, space - 488));
+  const width = Math.min(pane.width, maxWidth);
   const [rev, setRev] = useState(0);
   const [id, setId] = useState("");
   const [offset, setOffset] = useState(0);
@@ -263,10 +286,11 @@ export default function ProjectReview({ active, onOpenSource }) {
   const [cursors, setCursors] = useState([]);
   const [notes, setNotes] = useState(null);
   const feed = useRef(null);
-  const catalog = useRead(endpoint, active, rev);
+  const [background, setBackground] = useState(false);
+  const catalog = useRead(endpoint + "?background=" + background, active, rev);
   const projects = catalog.data?.projects || [];
   const project = projects.find(p => p.id === id) || projects[0];
-  const list = useRead(project && endpoint + "?" + new URLSearchParams({ project: project.id, offset }), active, rev);
+  const list = useRead(project && endpoint + "?" + new URLSearchParams({ project: project.id, offset, background }), active, rev);
   const page = list.data?.page;
   const sessions = page?.sessions || [];
   const work = sessions.find(s => s.id === session) || sessions[0];
@@ -289,9 +313,12 @@ export default function ProjectReview({ active, onOpenSource }) {
   const failed = catalog.failed || list.failed || (!notes && review.failed);
   const refresh = () => { pageAt(0); setRev(n => n + 1); };
   const notice = <p className="pr-tip" role={failed ? "alert" : "status"}>{failed ? t("Review unavailable. Refresh to check the current project scope.") : t("Loading…")}</p>;
-  return <div className="project-review">
+  return <div className="project-review" ref={layout} style={{ "--project-list-width": width + "px" }}>
     <aside>
-      <div className="pr-row"><h1>{t("Project memory")}</h1><button className="icon-button" aria-label={t("Refresh")} title={t("Refresh")} onClick={refresh}><History size={17}/></button></div>
+      <div className="pr-row"><h1>{t("Project memory")}</h1>
+        <button className="icon-button indexed-filter" aria-label={t("Include background and earlier segments")} title={t("Include background and earlier segments")}
+          aria-pressed={background} onClick={() => { setBackground(value => !value); pageAt(0); }}><GitBranchIcon size={17}/></button>
+        <button className="icon-button" aria-label={t("Refresh")} title={t("Refresh")} onClick={refresh}><ArrowsClockwiseIcon size={17}/></button></div>
       {project && <Picker label={t("Choose project")} title={<><Folder size={18}/><b>{project.name}</b></>}>
         {(q, close) => projects.filter(p => [p.name, ...p.paths].join(" ").toLowerCase().includes(q)).map(p => <button key={p.id}
           aria-current={project.id === p.id} onClick={() => {close(); setId(p.id); pageAt(0);}}>
@@ -299,13 +326,16 @@ export default function ProjectReview({ active, onOpenSource }) {
       </Picker>}
       {project && <div className="pr-path" title={project.paths.join("\n")}>{project.paths.join(" · ")}</div>}
       <div key={project?.id + ":" + offset} className="pr-list">{sessions.map(s => <button key={s.id} aria-current={s.id === work?.id && !notes} onClick={() => chooseWork(s.id)}>
-        <b title={s.title}>{s.title || t("Untitled session")}</b>
-        <div className="pr-row"><HarnessIcon agent={s.agent} size={17}/>{harnessBrand(s.agent).label}<Stamp at={s.at}/></div>
+        <b title={s.title}>{s.title || (work?.id === s.id && !cursors.length && tasks[0]?.request) || t("Untitled session")}</b>
+        <div className="pr-row"><HarnessIcon agent={s.agent} size={17}/>{harnessBrand(s.agent).label}{s.background && " · " + t("Background")}<Stamp at={s.at}/></div>
       </button>)}</div>
       {project && <div className="pr-pages"><button disabled={!offset} onClick={() => pageAt(Math.max(0, offset - 24))}>{t("Previous")}</button>
         <span>{offset + Number(!!sessions.length)}–{offset + sessions.length} / {project.count}</span>
         <button disabled={!page?.more} onClick={() => pageAt(list.data.next_offset)}>{t("Next")}</button></div>}
     </aside>
+    <ResizeHandle side="left" width={width} minWidth={pane.minWidth} maxWidth={maxWidth}
+      onChange={value => pane.setWidth(Math.min(value, maxWidth))} onReset={pane.reset}
+      onResizingChange={pane.setResizing} />
     <main>
       <div className="pr-tabs">
         <button aria-pressed={!notes} onClick={() => setNotes(null)}><History size={17}/>{t("Work review")}</button>

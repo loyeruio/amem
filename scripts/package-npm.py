@@ -25,6 +25,8 @@ def package(artifacts: Path, output: Path) -> Path:
     }
     for filename, destination in {
         "amem-linux_x86_64": "vendor/amem",
+        "amem-macos_aarch64": "vendor/amem-macos-arm64",
+        "amem-macos_x86_64": "vendor/amem-macos-x64",
         "amem-windows_x86_64.exe": "vendor/amem.exe",
     }.items():
         binary = artifacts / filename
@@ -51,7 +53,7 @@ def package(artifacts: Path, output: Path) -> Path:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Package both binaries for npm registry delivery.")
+    parser = argparse.ArgumentParser(description="Package all four binaries for npm registry delivery.")
     parser.add_argument("artifacts", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()

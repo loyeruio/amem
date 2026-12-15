@@ -100,7 +100,7 @@ pub(super) fn parse(path: &Path, cursor: u64) -> io::Result<ParsedLogDelta> {
     })
 }
 
-fn workspace(path: &Path) -> Option<String> {
+pub(super) fn workspace(path: &Path) -> Option<String> {
     let project = path.parent()?.parent()?.file_name()?.to_str()?;
     let slug = project.split("--p2-").next()?;
     let name = if path.ancestors().any(|part| part.file_name().is_some_and(|name| name == ".trae")) {
@@ -108,14 +108,5 @@ fn workspace(path: &Path) -> Option<String> {
     } else {
         "Trae CN"
     };
-    let app = directories::BaseDirs::new()?.config_dir().join(name).join("User/workspaceStorage");
-    let mut matches = fs::read_dir(app).ok()?.flatten().filter_map(|entry| {
-        let meta: Value = serde_json::from_slice(&fs::read(entry.path().join("workspace.json")).ok()?).ok()?;
-        let path = reqwest::Url::parse(meta["folder"].as_str()?).ok()?.to_file_path().ok()?;
-        let path = path.to_string_lossy();
-        let candidate = format!("-{}", path.replace(':', "").replace(['/', '\\'], "-"));
-        candidate.eq_ignore_ascii_case(slug).then(|| path.into_owned())
-    });
-    let exact = matches.next()?;
-    matches.all(|other| other.eq_ignore_ascii_case(&exact)).then_some(exact)
+    super::workspace::editor_project(name, slug.strip_prefix('-').unwrap_or(slug))
 }

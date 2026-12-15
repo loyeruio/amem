@@ -8,7 +8,7 @@ import PromptComposer from "./PromptComposer.jsx";
 const newConversation = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
   (value) => value.toString(16).padStart(2, "0")).join("");
 
-export default function AssistantChat({ active, hub, scope, onClearScope, onOpenGraph, onOpenSource }) {
+export default function AssistantChat({ active, scope, onClearScope, onOpenGraph, onOpenSource }) {
   const { t } = useT();
   const [messages, setMessages] = useState([]);
   const [conversationId, setConversationId] = useState(newConversation);
@@ -96,9 +96,9 @@ export default function AssistantChat({ active, hub, scope, onClearScope, onOpen
         {messages.map((message, index) => <div key={index}>
           <ChatMessage role={message.role} text={message.text} sources={message.sources}
             onCite={(reference) => setCited(message.sources.find((source) => source.reference === reference))} />
-          {(message.trace_id || (!hub && message.sources?.length > 0 && !message.execution)) && <div className="ask-actions">
+          {(message.trace_id || (message.sources?.length > 0 && !message.execution)) && <div className="ask-actions">
             {message.trace_id && <button type="button" className="text-button" onClick={() => onOpenGraph({ traceId: message.trace_id })}><Network size={14} />{t("Show recall path")}</button>}
-            {!hub && message.sources?.length > 0 && !message.execution && <button type="button" className="text-button" disabled={busy} onClick={() => { setTask(message); input.current?.focus(); }}><Terminal size={14} />{t("Continue as a local task")}</button>}
+            {message.sources?.length > 0 && !message.execution && <button type="button" className="text-button" disabled={busy} onClick={() => { setTask(message); input.current?.focus(); }}><Terminal size={14} />{t("Continue as a local task")}</button>}
           </div>}
         </div>)}
         {busy && <ChatMessage role="assistant" text={draft} streaming pendingLabel={t("Working…")} />}

@@ -33,6 +33,13 @@ pub struct ChainQuery {
     pub(crate) offset: usize,
     #[serde(default)]
     pub(crate) names_only: bool,
+    #[serde(default)]
+    pub(crate) background: bool,
+    pub(crate) workspace_path: Option<String>,
+    pub(crate) workspace_prefix: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) since: Option<i64>,
+    pub(crate) until: Option<i64>,
 }
 
 pub async fn overview(
@@ -49,10 +56,16 @@ pub(crate) fn search_overview(state: &AppState, query: &ChainQuery, native_title
     if term.len() > 512 || query.offset > 1_000_000 {
         return Err(invalid());
     }
-    state
-        .store
-        .search_session_catalog(query.agent.as_deref(), term, query.offset, query.names_only, native_titles)
-        .map_err(internal)
+    let filter = crate::storage::chain::SessionFilter {
+        workspace_path:query.workspace_path.clone(), workspace_prefix:query.workspace_prefix.clone(),
+        project:query.project.clone(), since:query.since, until:query.until,
+    };
+    filter.validate().map_err(|_|invalid())?;
+    state.store.filtered_catalog(query.agent.as_deref(), term, query.offset, query.names_only,
+        native_titles, query.background, &filter)
+        .map_err(|err| if err.to_string().starts_with("Ambiguous project") {
+            (StatusCode::BAD_REQUEST,"Ambiguous project name. Use workspace_path")
+        } else { internal(err) })
 }
 
 pub async fn session(

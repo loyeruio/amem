@@ -4,6 +4,7 @@ use crate::protocol::types::SessionSummary;
 use anyhow::Result;
 use rusqlite::{params, TransactionBehavior};
 
+use super::project_identity::missing_directory_key;
 use super::sqlite::SqliteStore;
 
 pub(super) fn search_phrase(text: &str) -> Option<String> {
@@ -13,6 +14,26 @@ pub(super) fn search_phrase(text: &str) -> Option<String> {
 }
 
 impl SqliteStore {
+    // The session_names_update trigger refreshes project search. No source
+    // timestamps, chat bodies, existing assignments or memory scopes change.
+    pub(crate) fn fill_session_workspace(
+        &self,
+        id: &str,
+        agent: &str,
+        source: &std::path::Path,
+        path: &str,
+    ) -> Result<usize> {
+        let Some(hash) = workspace_hash(Some(path)) else {
+            return Ok(0);
+        };
+        let db = self.conn.lock().expect("sqlite lock poisoned");
+        Ok(db.execute("UPDATE sessions SET workspace_path=?1, workspace_hash=?2
+            WHERE session_id=?3 AND agent_product=?4 AND workspace_path IS NULL AND workspace_hash IS NULL
+            AND (trim(mission)!='' OR EXISTS(SELECT 1 FROM transcript_search_rows r WHERE r.session_id=?3))
+            AND EXISTS (SELECT 1 FROM ingest_cursors i WHERE i.session_id=?3 AND i.source_path=?5 AND i.parse_ok_count>0)",
+            params![path, hash, id, agent, source.to_string_lossy()])?)
+    }
+
     /// Existing cues can be checked against native user turns without rewriting the library.
     pub(crate) fn keyword_source_sessions(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
@@ -159,43 +180,137 @@ impl SqliteStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn raw_session_matches(&self, query: &str, workspace: Option<&str>, session: Option<&str>) -> Result<Vec<SessionSummary>> {
+        let plan = super::overview::PassageQuery::new(query);
+        Ok(self.source_passages(query, &plan, workspace, session)?.into_iter().map(|(row, _)| row).collect())
+    }
+
+    pub(crate) fn source_passages(
+        &self, query: &str, plan: &super::overview::PassageQuery,
+        workspace: Option<&str>, session: Option<&str>,
+    ) -> Result<Vec<(SessionSummary, Option<usize>)>> {
         let term = query.trim();
         if term.is_empty() { return Ok(Vec::new()); }
-        let phrase = search_phrase(term);
-        let predicate = if phrase.is_some() {
-            "session_turns_fts MATCH ?1"
-        } else {
-            "instr(lower(session_turns_fts.body), lower(?1)) > 0"
-        };
-        let rank = if phrase.is_some() { "rank," } else { "" };
+        if session.is_none() && super::overview::asks_purpose(term) {
+            if let Some(path) = workspace {
+                return Ok(self.project_overview(term, path)?.into_iter().map(|row| (row, None)).collect());
+            }
+        }
         let scope = workspace_hash(workspace);
+        let scoped = scope.is_some() || session.is_some();
+        let identifier = plan.identifier.as_deref().filter(|_| crate::engine::lexical::has_han(term));
+        let probes = plan.probes().filter(|_| scoped && identifier.is_none());
+        let archived_key = workspace.and_then(missing_directory_key);
+        let alternatives = if !scoped && plan.probes().is_some() {
+            plan.search_alternatives()
+        } else { Vec::new() };
+        let phrase = search_phrase(identifier.unwrap_or(term));
+        if !scoped && alternatives.is_empty() && phrase.is_none() { return Ok(Vec::new()); }
+        let global_candidates;
+        // Trigram FTS cannot seek a one- or two-character literal. Resolve
+        // permitted rowids first, instead of reading every project's text.
+        let predicate = if probes.is_some() {
+            // Keep older literal hits eligible even outside the recent short-word window.
+            "session_turns_fts.rowid IN (
+              SELECT rowid FROM (
+                SELECT f.rowid FROM session_turns_fts f JOIN sessions a ON a.session_id=f.session_id
+                WHERE ?5 IS NOT NULL AND f.body MATCH COALESCE(?5,'amem_no_search_term')
+                    AND (?2 IS NULL OR a.workspace_hash IN (?2, ?6)) AND (?3 IS NULL OR a.session_id=?3)
+                ORDER BY f.rowid DESC LIMIT 96)
+              UNION ALL SELECT rowid FROM (
+                SELECT r.rowid FROM (
+                  SELECT session_id FROM sessions WHERE (?2 IS NULL OR workspace_hash IN (?2, ?6))
+                      AND (?3 IS NULL OR session_id=?3) ORDER BY last_active_at DESC LIMIT 128
+                ) a CROSS JOIN transcript_search_rows r ON r.session_id=a.session_id
+                LIMIT 8192))
+             AND (instr(session_turns_fts.body, ?1)>0 OR instr(session_turns_fts.body, ?4)>0)"
+        } else if !alternatives.is_empty() {
+            // A frequent subject cannot exhaust another fragment's budget.
+            let queries = (0..alternatives.len()).map(|i| format!(
+                "SELECT rowid FROM (SELECT rowid FROM session_turns_fts WHERE body MATCH ?{} ORDER BY rowid DESC LIMIT 32)", i + 8
+            )).collect::<Vec<_>>().join(" UNION ALL ");
+            global_candidates = format!("session_turns_fts.rowid IN ({queries})");
+            &global_candidates
+        } else if phrase.is_some() {
+            "session_turns_fts MATCH ?1"
+        } else if scope.is_some() {
+            "session_turns_fts.rowid IN (
+                SELECT r.rowid FROM sessions a
+                JOIN transcript_search_rows r ON r.session_id=a.session_id
+                WHERE a.workspace_hash IN (?2, ?6))
+             AND instr(lower(session_turns_fts.body), lower(?1)) > 0"
+        } else {
+            "session_turns_fts.rowid IN (SELECT rowid FROM transcript_search_rows WHERE session_id=?3)
+             AND instr(lower(session_turns_fts.body), lower(?1)) > 0"
+        };
+        let rank = if probes.is_some() {
+            "(instr(session_turns_fts.body, ?1)>0 AND instr(session_turns_fts.body, ?4)>0) DESC,"
+        } else if alternatives.is_empty() && phrase.is_some() { "rank," } else { "" };
+        let position = if probes.is_some() {
+            "COALESCE(NULLIF(instr(session_turns_fts.body, ?4),0), instr(session_turns_fts.body, ?1))"
+        } else { "instr(lower(session_turns_fts.body), lower(?4))" };
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut statement = conn.prepare(&format!(
             "SELECT s.session_id, s.agent_product, s.workspace_path, s.mission, s.status, s.last_active_at,
-                substr(session_turns_fts.body, MAX(1, instr(lower(session_turns_fts.body), lower(?4)) - 100), 360)
+                substr(session_turns_fts.body, MAX(1, {position} - 100), 360), session_turns_fts.turn_index
              FROM session_turns_fts JOIN sessions s ON s.session_id=session_turns_fts.session_id
-             WHERE {predicate} AND (?2 IS NULL OR s.workspace_hash=?2)
-                 AND (?3 IS NULL OR s.session_id=?3) AND {}
-             ORDER BY {rank} s.last_active_at DESC, session_turns_fts.turn_index LIMIT 200",
-            super::chain::HAS_NATIVE_SESSION,
+             WHERE {predicate} AND (?2 IS NULL OR s.workspace_hash=?2 OR (s.workspace_hash=?6 AND s.workspace_path=?7))
+                 AND ((?3 IS NULL AND {}) OR s.session_id=?3) AND {}
+             ORDER BY {rank} s.last_active_at DESC, session_turns_fts.turn_index DESC LIMIT 384",
+            super::chain::PRIMARY_SESSION, super::chain::HAS_NATIVE_SESSION,
         ))?;
         let anchor = term.split_whitespace().max_by_key(|token| token.chars().count()).unwrap_or(term);
-        let rows = statement.query_map(params![phrase.as_deref().unwrap_or(term), scope, session, anchor], |row| {
-            Ok(SessionSummary {
+        let anchor = if !alternatives.is_empty() { plan.probes().map(|(a, _)| a).unwrap_or(anchor) } else { anchor };
+        let (needle,anchor) = probes.unwrap_or((phrase.as_deref().unwrap_or(term), identifier.unwrap_or(anchor)));
+        let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![
+            &needle, &scope, &session, &anchor, &phrase, &archived_key, &workspace,
+        ];
+        for fragment in &alternatives { bindings.push(fragment); }
+        let rows = statement.query_map(bindings.as_slice(), |row| {
+            Ok((row.get::<_,i64>(7)?, SessionSummary {
                 session_id: row.get(0)?, agent_product: row.get(1)?, workspace_path: row.get(2)?,
-                mission: row.get(3)?, status: row.get(4)?, last_active_at: row.get(5)?,
+                mission: crate::quality::mission_text(&row.get::<_,String>(3)?), status: row.get(4)?, last_active_at: row.get(5)?,
                 rolling_digest: row.get(6)?,
-            })
+            }))
         })?;
+        // For an exact resource name, a reported change is stronger evidence
+        // than a plan from the same conversation. Rank before deduplication.
+        let mut passages = Vec::new();
+        let check_coverage = probes.is_some() || identifier.is_some() || !alternatives.is_empty();
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        drop(conn);
+        for (turn, mut row) in rows {
+            let score = plan.score(&row.rolling_digest);
+            if score == 0 && (check_coverage || !super::overview::useful(&row.rolling_digest, term)) { continue; }
+            let reported = scope.is_some() && Self::reported_change(identifier.unwrap_or(term), &row.rolling_digest);
+            if row.mission.trim() == row.rolling_digest.trim() || plan.score(&row.mission) == 0 {
+                row.mission.clear();
+            }
+            row.rolling_digest = format!("[turn {turn}] {}",row.rolling_digest);
+            passages.push(((reported, score), row, turn));
+        }
+        passages.sort_by_key(|(key, ..)| std::cmp::Reverse(*key));
         let mut matches = Vec::new();
+        let mut clients = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
-        for row in rows {
-            let row = row?;
-            if seen.insert(row.session_id.clone()) { matches.push(row); }
+        let best = passages.first().map(|(rank, ..)| *rank);
+        for (rank, mut row, turn) in passages {
+            if check_coverage && Some(rank) != best {
+                // A second client may mention the same subject without the question's wording.
+                if scoped || identifier.is_some() || best.is_some_and(|(_, n)| rank.1 < n.saturating_sub(1)) { break; }
+            }
+            if seen.insert(row.session_id.clone()) {
+                row.rolling_digest = crate::quality::redact(&row.rolling_digest).into_owned();
+                let repeated = !scoped && !clients.insert(row.agent_product.clone());
+                matches.push((rank, repeated, row, usize::try_from(turn).ok()));
+            }
             if matches.len() == 12 { break; }
         }
-        Ok(matches)
+        // Show another client's evidence first when global scores tie.
+        matches.sort_by_key(|(key, repeated, ..)| (std::cmp::Reverse(*key), *repeated));
+        Ok(matches.into_iter().map(|(_, _, row, turn)| (row, turn)).collect())
     }
 }
 
@@ -203,6 +318,58 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn spoken_recall_keeps_older_literal_hits_and_rejects_report_echoes() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        for (id, path, text) in [
+            ("history","D:/One","失焦回弹交互已经实现。"),
+            ("unrelated","D:/Other","失焦回弹交互不能跨项目。"),
+            ("mix","D:/One","已完成星图的拖拽回弹与彗尾动效。"),
+            ("echo","D:/One","memory_recall(上次星图拖拽动效改了什么) 没命中"),
+            ("weak","D:/One","这个星图是用来演示的。看了什么动效？"),
+            ("completed","D:/One","old-prod 已移除。"),
+            ("other","D:/One","old-prod-2 已移除。"),
+        ] {
+            store.upsert_session(id,"qoder",Some(path),Some("Unrelated title"),None,"idle").unwrap();
+            store.index_transcript(id,"test.jsonl","r1",&[TranscriptTurn {
+                turn_index: 9,role:"assistant".into(),timestamp:None,text:text.into(),
+            }]).unwrap();
+        }
+        store.conn.lock().unwrap().execute_batch(
+            "UPDATE sessions SET last_active_at=1 WHERE session_id='history';
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<130)
+             INSERT INTO sessions(session_id, agent_product, workspace_hash,workspace_path,started_at,last_active_at)
+             SELECT 'empty'||i,'qoder',workspace_hash,workspace_path,2,2 FROM sessions CROSS JOIN n WHERE session_id='history';").unwrap();
+        for (query, id) in [("失焦回弹交互","history"),("上次星图拖拽动效改了什么","mix"),("old-prod 路径 移除","completed")] {
+            let hits = store.raw_session_matches(query,Some("D:/One"),None).unwrap();
+            assert_eq!(hits.len(),1,"{query}: {hits:?}");
+            assert_eq!(hits[0].session_id,id);
+            assert!(hits[0].rolling_digest.starts_with("[turn 9]"));
+            assert!(hits[0].mission.is_empty());
+        }
+    }
+
+    #[test]
+    fn global_phrases_have_independent_candidate_budgets() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        for (id, path) in [("report", "D:/a"), ("other", "D:/b")] {
+            store.upsert_session(id,"qoder",Some(path),None,None,"idle").unwrap();
+        }
+        let turn = |index, text: &str| TranscriptTurn {
+            turn_index: index, role:"assistant".into(), timestamp:None, text:text.to_owned()
+        };
+        store.index_transcript("report","a.jsonl","1",&[turn(1,"访客账号冻结后，操作记录依然保留。")]).unwrap();
+        let noise: Vec<_> = (1..501).map(|i| turn(i,"访客账号需要修改头像。")).collect();
+        store.index_transcript("other","b.jsonl","1",&noise).unwrap();
+        let q = "访客账号冻结后操作记录还在吗";
+        let found = store.raw_session_matches(q, None, None).unwrap();
+        assert_eq!(found.len(),1);
+        assert_eq!(found[0].session_id,"report");
+        assert!(store.raw_session_matches(q, Some("D:/b"), None).unwrap()
+            .iter().all(|s| s.session_id == "other"));
+        assert!(store.raw_session_matches("账号", None, None).unwrap().is_empty());
+    }
 
     #[test]
     fn raw_turns_are_searchable_with_no_memory_and_respect_project_scope() {
@@ -218,6 +385,13 @@ mod tests {
             }];
             store.index_transcript(id, "test.jsonl", "first", &turns).unwrap();
         }
+        let short = store.raw_session_matches("回滚", Some("D:/One"), None).unwrap();
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].session_id, "claude-code:one");
+        let exact = store.raw_session_matches("回滚", None, Some("qoder:other")).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].session_id, "qoder:other");
+        assert!(store.raw_session_matches("回滚", Some("D:/One"), Some("qoder:other")).unwrap().is_empty());
         let result = store.raw_session_matches("回滚条件", Some("D:/One"), None).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].session_id, "claude-code:one");
@@ -243,13 +417,13 @@ mod tests {
             turn_index: 1, role: "user".into(), timestamp: None, text: "a separate transcript needle".into(),
         }]).unwrap();
         for term in ["审计", "C:/PROJECTS/审计工具", "Initial review"] {
-            assert_eq!(store.search_session_catalog(None, term, 0, true, &[]).unwrap().sessions.len(), 1);
+            assert_eq!(store.search_session_catalog(None, term, 0, true, &[], false).unwrap().sessions.len(), 1);
         }
-        assert!(store.search_session_catalog(None, "transcript needle", 0, true, &[]).unwrap().sessions.is_empty());
-        assert_eq!(store.search_session_catalog(None, "transcript needle", 0, false, &[]).unwrap().sessions.len(), 1);
-        assert_eq!(store.search_session_catalog(None, "renamed by client", 0, true, &["example".into()]).unwrap().sessions.len(), 1);
+        assert!(store.search_session_catalog(None, "transcript needle", 0, true, &[], false).unwrap().sessions.is_empty());
+        assert_eq!(store.search_session_catalog(None, "transcript needle", 0, false, &[], false).unwrap().sessions.len(), 1);
+        assert_eq!(store.search_session_catalog(None, "renamed by client", 0, true, &["example".into()], false).unwrap().sessions.len(), 1);
         store.upsert_session(id, "codex", None, Some("New heading"), None, "idle").unwrap();
-        assert!(store.search_session_catalog(None, "Initial review", 0, true, &[]).unwrap().sessions.is_empty());
-        assert_eq!(store.search_session_catalog(None, "New heading", 0, true, &[]).unwrap().sessions.len(), 1);
+        assert!(store.search_session_catalog(None, "Initial review", 0, true, &[], false).unwrap().sessions.is_empty());
+        assert_eq!(store.search_session_catalog(None, "New heading", 0, true, &[], false).unwrap().sessions.len(), 1);
     }
 }

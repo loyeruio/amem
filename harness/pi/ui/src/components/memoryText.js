@@ -12,12 +12,34 @@ const attachedContext = /^(?:<(environment_context|app-context|permissions instr
 // Older WorkBuddy indexes may still contain the protocol envelope. Keep the
 // source turn untouched because its original bytes are hashed for annotations.
 export function displayUserQuery(agent, text, role = "user") {
-  if (role !== "user" || agent?.toLowerCase() !== "workbuddy" || typeof text !== "string") return text;
-  const wrapped = text.trim();
-  if (!wrapped.startsWith("<user_query>") || !wrapped.endsWith("</user_query>")) return text;
-  const body = wrapped.slice("<user_query>".length, -"</user_query>".length);
-  if (!body.trim() || /<\/?user_query>/u.test(body)) return text;
-  return body;
+  if (role !== "user" || typeof text !== "string") return text;
+  const continuation = "Please continue with the conversation based on the summarized context above. Maintain the same level of detail and helpfulness as before the summarization.";
+  const start = "<send_user_message_question_reply>";
+  const end = "</send_user_message_question_reply>";
+  for (let i = 0; i < 8; ++i) {
+    const value = text.trim();
+    if (value.startsWith(continuation)) {
+      text = value.slice(continuation.length).trim();
+    } else if (value.startsWith("<user_query>") && value.endsWith("</user_query>")) {
+      const body = value.slice("<user_query>".length, -"</user_query>".length);
+      if (body.includes("</user_query>") && !body.trim().startsWith("<user_query>")) return text;
+      text = body.trim();
+    } else if (value.startsWith(start)) {
+      if (!value.endsWith(end) || value.length > 131072) return "";
+      try {
+        return JSON.parse(value.slice(start.length, -end.length))
+          .map(item => typeof item?.answer === "string" ? item.answer.trim() : "").filter(Boolean).join("\n");
+      } catch { return ""; }
+    } else {
+      const prefix = value.match(/^<(system-reminder|environment_context|conversation_history_summary|manually_attached_skills)(?:\s[^>]*)?>/u);
+      if (!prefix) break;
+      const close = "</" + prefix[1] + ">";
+      const at = value.indexOf(close);
+      if (at < 0) return "";
+      text = value.slice(at + close.length).trim();
+    }
+  }
+  return text;
 }
 
 export function cleanText(value) {
@@ -103,6 +125,60 @@ export function describeMemory(value = "") {
     wiki: parts.get("W"),
     original,
   };
+}
+
+// Excerpts may start or end halfway through a Markdown span. Keep code identifiers
+// and path separators intact, without invoking a full renderer for every list row.
+function previewRows(value) {
+  // Some clients fold both Markdown hard breaks and table rows into a single line.
+  const text = value.replace(/\|(?:\\n)+\|/g, "|\n|").replace(/(^|[\s|])\\+(?:[ \t]+\\+)*(?=\s|$|\|)/gu, "$1 ")
+    .replace(/\\\r?\n/g, "\n");
+  if (!text.includes("|") || !/(?:^|\|)\s*:?-{2,}:?\s*\|/mu.test(text)) return text;
+
+  const lines = text.replace(/\|[ \t]+\|/g, "|\n|").split(/\r?\n/);
+  const cells = line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(s => s.trim().replace(/\\\|/g, "|"));
+  const result = [];
+  for (let i = 0; i < lines.length; i++) {
+    const columns = cells(lines[i]);
+    if (columns.length < 2 || !columns.every(cell => /^:?-{2,}:?$/.test(cell))) {
+      result.push(lines[i]);
+      continue;
+    }
+    const headers = cells(result.at(-1) ?? "");
+    // A one-line excerpt may run directly from prose into the first cell.
+    const hasHeader = headers.length === columns.length || headers.length === columns.length + 1;
+    if (hasHeader) {
+      result.pop();
+      if (headers.length > columns.length) result.push(headers.shift());
+    }
+    const rows = [];
+    let tail = "";
+    while (i + 1 < lines.length) {
+      const row = cells(lines[i + 1]);
+      tail = row.length === columns.length + 1 ? row.pop() : "";
+      if (row.length !== columns.length) break;
+      rows.push(row.map((value, j) => j && hasHeader && headers[j] && value
+        ? headers[j] + " " + value : value).filter(Boolean).join(" · "));
+      i++;
+      if (tail) break;
+    }
+    if (rows.length) result.push(rows.join(" / "));
+    else if (hasHeader) result.push(headers.join(" · "));
+    if (tail) result.push(tail);
+  }
+  return result.join(" ");
+}
+
+export function previewText(value) {
+  return previewRows(value ?? "")
+    .replace(/^\s*\\-[ \t]+/u, "")
+    .replace(/\s\\-(?=[ \t])/gu, " ·")
+    .replace(/\\([#*`])/g, "$1")
+    .replace(/(?:^|\s)#{1,6}(?=\s)/g, " ")
+    .replace(/!?\[([^\]\n]+)\]\([^\n)]*\)/g, "$1")
+    .replace(/(?:\*\*|`+)/g, "")
+    .replace(/(^|\s)(__|\*)([^\n]+?)\2(?=\s|[.,!?，。！？]|$)/g, "$1$3")
+    .replace(/\s+/g, " ").trim();
 }
 
 export function memoryLabel(value) {

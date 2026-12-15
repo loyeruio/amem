@@ -2,6 +2,7 @@ import { currentLanguage, tr, useT } from "../i18n/index.js";
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Activity, Box, Crosshair, Layers2, Network, Search, Settings2, Sparkles, X } from "../icons.js";
 import { daemonRequest, streamDaemonEvents } from "../api.js";
+import FirstMap, { exampleMap } from "./FirstMap.jsx";
 import NodeInspector from "./NodeInspector.jsx";
 import { ContentNotice } from "./ContentActions.jsx";
 import RecallScenes, { StarContext } from "./RecallScenes.jsx";
@@ -11,9 +12,10 @@ import "./profileStudio.css";
 import "./memoryObservatory.css";
 import OptionMenu from "./OptionMenu.jsx";
 import SegmentedControl from "./SegmentedControl.jsx";
-import { activeHighlight, completeGraph, expireRecalls, trackRecall } from "./liveRecall.js";
-import { memoryLabel } from "./memoryText.js";
-import { rankGraphNodes, selectGraphDetail } from "./graphDetail.js";
+import { activeHighlight, completeGraph, expireRecalls, trackRecall, trackProjectActivation } from "./liveRecall.js";
+import { memoryLabel, previewText } from "./memoryText.js";
+import ProjectReplay from "./ProjectReplay.jsx";
+import { browseGraphNodes, rankGraphNodes, selectGraphDetail, topicMemories } from "./graphDetail.js";
 import ModelTaskReview, { ModelUsage } from "./ModelTaskReview.jsx";
 
 const localWikiEndpoint = "/v1/personal/wiki-organization";
@@ -21,7 +23,6 @@ const localWikiEndpoint = "/v1/personal/wiki-organization";
 const MemoryGraph = lazy(() => import("./MemoryGraph.jsx"));
 const NetworkMap = lazy(() => import("./NetworkMap.jsx"));
 const internalOrigins = new Set(["mcp", "observatory", "observatory-ui", "pi-observatory"]);
-const machinePalette = ["#65d9af", "#c4a8ff", "#85c9ff", "#e9aebf", "#f4d784", "#7de1e7"];
 const labels = { get cue() { return tr("关键词"); }, get memory() { return tr("记忆"); }, wiki: "Wiki" };
 const scopeOptions = [{ value: "all", get label() { return tr("所有层"); } }, { value: "hippocampus", get label() { return tr("海马体"); } }, { value: "neocortex", get label() { return tr("Wiki 皮层"); } }];
 const limitOptions = [{ value: "800", get label() { return tr("流畅 800"); } }, { value: "400", get label() { return tr("精简 400"); } }, { value: "1200", get label() { return tr("详细 1200"); } }, { value: "0", get label() { return tr("全量（较慢）"); } }];
@@ -54,7 +55,7 @@ const wikiOutcomeLabels = {
   get write_error() { return tr("写入失败"); },
 };
 
-export default function MemoryObservatory({ tokenRevision, onOpenSettings, active, hub, personal, focus, onOpenSource }) {
+export default function MemoryObservatory({ tokenRevision, onOpenSettings, active, personal, focus, onOpenSource }) {
   useT();
   const [preview, setPreview] = useState({ nodes: [], links: [] });
   const [fullSnapshot, setFullSnapshot] = useState(null);
@@ -66,11 +67,9 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const previewSequence = useRef(0);
   const [scope, setScope] = useState("all");
   const [nodeLimit, setNodeLimit] = useState("800");
-  const [machines, setMachines] = useState([]);
-  const [machineFilter, setMachineFilter] = useState("");
-  const [colorByMachine, setColorByMachine] = useState(false);
   const [traces, setTraces] = useState([]);
   const [events, setEvents] = useState([]);
+  const [projectTrace, setProjectTrace] = useState(null);
   const [traceSelection, setTraceSelection] = useState(null);
   const [latestLiveTrace, setLatestLiveTrace] = useState(null);
   const [clearedTraceId, setClearedTraceId] = useState(null);
@@ -83,33 +82,21 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const [running, setRunning] = useState(false);
   const [consolidating, setConsolidating] = useState(false);
   const organizationTip = useId();
-  const [consolidationJob, setConsolidationJob] = useState(null);
   const [localWiki, setLocalWiki] = useState(null);
   const [reviewWiki, setReviewWiki] = useState(false);
   const [reviewWikiError, setReviewWikiError] = useState("");
   const reviewWikiTrigger = useRef(null);
   const [localWikiRevision, setLocalWikiRevision] = useState(0);
-  const [jobRevision, setJobRevision] = useState(0);
-  const consolidationSubmitRevision = useRef(0);
-  const lastRefreshedJob = useRef(null);
-  const jobActive = consolidationJob?.phase === "waiting" || consolidationJob?.phase === "running";
-  const jobLabel = {
-    waiting: tr("整理已排队"),
-    running: tr("后台正在整理"),
-    succeeded: tr("最近一次整理已完成"),
-    failed: tr("后台整理未完成"),
-  }[consolidationJob?.phase];
   const localWikiJob = localWiki?.job;
-  const wikiProgress = localWikiJob?.wiki_progress ?? consolidationJob?.wiki_progress;
-  const organizing = consolidating || jobActive || Boolean(localWikiJob?.running);
+  const wikiProgress = localWikiJob?.wiki_progress;
+  const organizing = consolidating || Boolean(localWikiJob?.running);
   const organizedPercent = wikiProgress?.total > 0
     ? Math.min(100, Math.round(100 * wikiProgress.processed / wikiProgress.total)) : null;
   const organizationStatus = localWikiJob?.running ? tr("整理中…")
     : localWikiJob?.outcome === "budget_paused" ? tr("Input token budget reached.")
     : localWikiJob?.outcome === "failed" ? tr("整理记忆失败")
     : localWikiJob?.outcome === "completed" ? tr("Wiki 本轮写入 {0} 页。", [localWikiJob.completed])
-    : jobLabel || (organizing ? tr("整理中…") : null);
-  const legacyWikiCount = consolidationJob?.result?.distilled_wikis;
+    : organizing ? tr("整理中…") : null;
   const wikiReasons = Object.entries(wikiProgress?.reasons ?? {}).filter(([, count]) => count > 0);
   const [composerOpen, setComposerOpen] = useState(false);
   const [newContent, setNewContent] = useState("");
@@ -132,15 +119,14 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const eventCounter = useRef(0);
   const bounded = Boolean(preview.bounded);
   const nodeQuery = panel === "nodes" ? search.trim() : "";
-  const wantsFull = nodeLimit === "0" || nodeLimit === "1200" || Boolean(machineFilter) || scope !== "all" || Boolean(nodeQuery);
+  const wantsFull = nodeLimit === "0" || nodeLimit === "1200" || scope !== "all" || Boolean(nodeQuery);
   // Small libraries still filter a single cached graph. Large ones ask the store
   // for matching nodes, including those outside the initial preview.
   const pageParams = new URLSearchParams({ scope: bounded ? scope : "all", limit: bounded ? (nodeLimit === "0" ? "1200" : nodeLimit) : "0" });
-  if (bounded && machineFilter) pageParams.set("machine", machineFilter);
   if (bounded && nodeQuery) pageParams.set("q", nodeQuery);
   if (bounded && !nodeQuery && focus?.nodeId) pageParams.set("focus", focus.nodeId);
   const pageKey = pageParams.toString();
-  const fullCacheKey = [hub, tokenRevision, fullEpoch, pageKey].join(":");
+  const fullCacheKey = [tokenRevision, fullEpoch, pageKey].join(":");
   const full = fullSnapshot?.key === fullCacheKey ? fullSnapshot.graph : null;
   const snapshot = wantsFull && full ? full : preview;
 
@@ -156,8 +142,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   const pendingCount = [...liveRuns.values()].filter((run) => run.stage !== "finished").length;
   const displayPaths = [...highlight.paths.values()];
   const sharedPaths = displayPaths.filter((path) => path.pulseColors.size > 1).length;
-    const machineColors = useMemo(() => new Map(machines.map((machine, index) => [machine.machine_id, machinePalette[index % machinePalette.length]])), [machines]);
-  const machineNames = useMemo(() => new Map(machines.map((machine) => [machine.machine_id, machine.name])), [machines]);
 
   const loadGraphs = useCallback((signal) => {
     const params = new URLSearchParams({ scope: "all", limit: "800" });
@@ -217,23 +201,21 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     setLoading(true);
     setError("");
     try {
-      const [, history, currentMachines] = await Promise.all([
+      const [, history] = await Promise.all([
         loadGraphs(signal),
         daemonRequest("/v1/recall/traces", { signal }),
-        hub ? daemonRequest("/v1/machines", { signal }) : [],
       ]);
       setTraces((current) => {
         const merged = new Map(current.map((trace) => [trace.trace_id, trace]));
         for (const trace of history) merged.set(trace.trace_id, trace);
         return [...merged.values()].toSorted((a, b) => b.trace_id.localeCompare(a.trace_id)).slice(0, 50);
       });
-      setMachines(currentMachines);
     } catch (cause) {
       if (!signal?.aborted) setError(cause.message);
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [loadGraphs, hub]);
+  }, [loadGraphs]);
 
   useEffect(() => {
     if (!active) return;
@@ -246,7 +228,10 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     if (!focus || !active) return;
     setFocusNotice("");
     setScope("all");
-    setMachineFilter("");
+    if (focus.sample) {
+      setDrawerOpen(false);
+      setSampleFocus(focus);
+    }
     if (focus.nodeId) {
       setSelectedNode(focus.nodeId);
       setPanel("context");
@@ -299,6 +284,11 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
             const id = ++eventCounter.current;
             const now = performance.now();
             setEvents((current) => [{ ...event, local_id: id }, ...current].slice(0, 40));
+            if (event.kind === "project_activation" && event.data?.waves?.some(wave => wave.length)) {
+              setProjectTrace(event.data);
+              const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+              setLiveRuns(current => trackProjectActivation(current, event.data, now, reduced, tr("项目记忆关联")));
+            }
             if (event.kind === "recall_progress" || event.kind === "recall_trace") {
               setLiveRuns((current) => trackRecall(current, event, now));
             }
@@ -315,6 +305,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
               }
             } else if (["memory_ingested", "memory_updated", "memory_deleted", "wiki_distilled", "wiki_updated", "wiki_deleted", "session_updated", "consolidation", "reinforce", "wiki", "sync"].includes(event.kind)) {
               clearTimeout(refresh);
+              if (event.kind === "memory_deleted") setProjectTrace(null);
               if (["memory_deleted", "wiki_deleted", "wiki_updated"].includes(event.kind)) invalidateQueued = true;
               else fullDirty.current = true;
               refresh = setTimeout(() => {
@@ -351,22 +342,13 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   }, [liveRuns]);
 
   const graphData = useMemo(() => {
-    if (scope === "all" && !machineFilter) return snapshot;
-    const layerNodes = snapshot.nodes.filter((node) => scope === "all" || node.layer === scope);
-    const sourceNodes = new Set(layerNodes.filter((node) => node.origin_machine_id === machineFilter).map((node) => node.id));
-    const nearby = new Set(sourceNodes);
-    if (machineFilter) {
-      for (const { source, target } of snapshot.links) {
-        if (sourceNodes.has(source)) nearby.add(target);
-        if (sourceNodes.has(target)) nearby.add(source);
-      }
-    }
-    const nodes = machineFilter ? layerNodes.filter((node) => nearby.has(node.id) && (!node.origin_machine_id || sourceNodes.has(node.id))) : layerNodes;
+    if (scope === "all") return snapshot;
+    const nodes = snapshot.nodes.filter((node) => node.layer === scope);
     const ids = new Set(nodes.map((node) => node.id));
     return { nodes, links: snapshot.links.filter(({ source, target }) => ids.has(source) && ids.has(target)) };
-  }, [snapshot, scope, machineFilter]);
+  }, [snapshot, scope]);
   const fullGraphWithFocus = useMemo(() => {
-    if (machineFilter || focusedDetails?.id !== selectedNode || !focusedDetails) return graphData;
+    if (focusedDetails?.id !== selectedNode || !focusedDetails) return graphData;
     const ids = new Set(graphData.nodes.map((node) => node.id));
     const extra = focusedDetails.graph.nodes.filter((node) => !ids.has(node.id) && (scope === "all" || node.layer === scope));
     if (!extra.length) return graphData;
@@ -375,24 +357,25 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     for (const n of extra) ids.add(n.id);
     const links = [...graphData.links, ...focusedDetails.graph.links.filter(({ source, target }) => ids.has(source) && ids.has(target) && (newIds.has(source) || newIds.has(target)))];
     return { nodes, links };
-  }, [graphData, focusedDetails, selectedNode, scope, machineFilter]);
-  const displayedGraph = useMemo(() => completeGraph(fullGraphWithFocus, highlight, scope, machineFilter), [fullGraphWithFocus, highlight, scope, machineFilter]);
+  }, [graphData, focusedDetails, selectedNode, scope]);
+  const displayedGraph = useMemo(() => completeGraph(fullGraphWithFocus, highlight, scope), [fullGraphWithFocus, highlight, scope]);
   const needsRanking = panel === "nodes" || (nodeLimit !== "0" && displayedGraph.nodes.length > Number(nodeLimit));
   const rankedNodes = useMemo(() => needsRanking ? rankGraphNodes(fullGraphWithFocus.nodes) : null,
     [fullGraphWithFocus.nodes, needsRanking]);
   const renderGraph = useMemo(() => selectGraphDetail(displayedGraph, highlight, selectedNode, Number(nodeLimit), rankedNodes),
     [displayedGraph, highlight, selectedNode, nodeLimit, rankedNodes]);
-  const visibleNodes = useMemo(() => {
-    if (panel !== "nodes" || !rankedNodes) return [];
-    const term = search.trim().toLowerCase();
-    const results = [];
-    for (const node of rankedNodes) {
-      if (!term && node.browse_keyword === false) continue;
-      if (!term || `${node.label} ${node.id}`.toLowerCase().includes(term)) results.push(node);
-      if (results.length === 50) break;
-    }
-    return results;
-  }, [panel, rankedNodes, search]);
+  const [browseAll, setBrowseAll] = useState(false);
+  const visibleNodes = useMemo(() => panel === "nodes" && rankedNodes
+    ? browseGraphNodes(rankedNodes, search, browseAll) : [], [panel, rankedNodes, search, browseAll]);
+  const examples = useMemo(() => nodeQuery || browseAll || !visibleNodes.length ? null
+    : topicMemories(visibleNodes, fullGraphWithFocus.links, rankedNodes),
+    [nodeQuery, browseAll, visibleNodes, fullGraphWithFocus.links, rankedNodes]);
+  const zhTopics = currentLanguage() === "zh-CN";
+  const groups = {
+    cue: zhTopics ? "你最近提过的话题和相关记忆" : "Topics you mentioned and related notes",
+    memory: zhTopics ? "已保存的记忆" : "Saved memories",
+    wiki: zhTopics ? "专题 Wiki" : "Wiki topics",
+  };
   const harnesses = useMemo(() => {
     const styles = new Map();
     const seen = new Set();
@@ -410,12 +393,23 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     const { kind, value } = activeLegend;
     const ids = new Set();
     for (const node of renderGraph.nodes) {
-      const origin = kind === "type" ? node.node_type : kind === "machine" ? node.origin_machine_id : harnessStyle(node.source_agent)?.id;
+      const origin = kind === "type" ? node.node_type : harnessStyle(node.source_agent)?.id;
       if (origin === value) ids.add(node.id);
     }
     return { ids };
   }, [activeLegend, renderGraph.nodes]);
   const inspectedNode = displayedGraph.nodes.find((node) => node.id === selectedNode);
+  const [sampleFocus, setSampleFocus] = useState(null);
+  const closeSample = useCallback(() => setSampleFocus(null), []);
+  const sampleOpen = personal && active && !composerOpen && focus?.sample && sampleFocus === focus && !error && !loading && !drawerOpen;
+  const [showExample, setShowExample] = useState(true);
+  const [exampleNode, setExampleNode] = useState(null);
+  const firstMap = personal && active && !composerOpen && !error && !loading && !preview.nodes.length &&
+    !displayedGraph.nodes.length && scope === "all" && !nodeQuery && !focus?.nodeId && !drawerOpen;
+  const language = currentLanguage();
+  const example = useMemo(() => firstMap && showExample ? exampleMap(language === "zh-CN") : null,
+    [firstMap, showExample, language]);
+  const canvasData = example || renderGraph;
   const showingContext = panel === "context";
   const showingDetails = panel !== "scenes" && !showingContext;
   const closeDrawer = useCallback((restoreFocus = false) => {
@@ -426,9 +420,8 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
 
   useEffect(() => {
     if (!active) setLegendPreview(null);
-    if (legend?.kind === "machine" && !colorByMachine) setLegend(null);
     if (legend?.kind === "harness" && !loading && !loadingFull && !harnesses.some(({ id }) => id === legend.value)) setLegend(null);
-  }, [active, colorByMachine, harnesses, legend, loading, loadingFull]);
+  }, [active, harnesses, legend, loading, loadingFull]);
 
   useEffect(() => {
     if (!active || (!drawerOpen && !legend)) return;
@@ -501,40 +494,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   };
 
   useEffect(() => {
-    if (!hub || !active) return;
-    let retry;
-    let waiting = false;
-    const startedAt = consolidationSubmitRevision.current;
-    const controller = new AbortController();
-    const poll = async () => {
-      if (controller.signal.aborted || startedAt !== consolidationSubmitRevision.current) return;
-      if (document.hidden) { retry = setTimeout(poll, 3000); return; }
-      try {
-        const job = await daemonRequest("/v1/consolidation/jobs", {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
-        });
-        if (controller.signal.aborted || startedAt !== consolidationSubmitRevision.current) return;
-        if (waiting && !job) {
-          setError(tr("服务器上的整理任务记录已不可用。请刷新确认，不要重复提交。"));
-        }
-        setConsolidationJob(job);
-        const nextWaiting = job?.phase === "waiting" || job?.phase === "running";
-        if (job?.phase === "succeeded" && job.id !== lastRefreshedJob.current) {
-          lastRefreshedJob.current = job.id;
-          refreshAfterMutation().catch(() => {});
-        }
-        waiting = nextWaiting;
-        if (nextWaiting) retry = setTimeout(poll, 3000);
-      } catch (cause) {
-        if (controller.signal.aborted) return;
-        if (waiting) retry = setTimeout(poll, 5000);
-      }
-    };
-    poll();
-    return () => { controller.abort(); clearTimeout(retry); };
-  }, [hub, active, tokenRevision, jobRevision, refreshAfterMutation]);
-
-  useEffect(() => {
     if (!active || !personal) return;
     const controller = new AbortController();
     let timer;
@@ -564,23 +523,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
     setError("");
     setReviewWikiError("");
     try {
-      if (hub) {
-        consolidationSubmitRevision.current += 1;
-        try {
-          const job = await daemonRequest("/v1/consolidation/jobs", {
-            method: "POST", body: { compact: true, distill: true },
-            signal: AbortSignal.timeout(8000),
-          });
-          setConsolidationJob(job);
-        } catch (cause) {
-          setError(cause?.name === "TimeoutError"
-            ? tr("提交结果未知，正在重新查询任务状态，请勿重复提交。")
-            : (cause?.message ?? tr("后台整理任务提交失败")));
-        } finally {
-          setJobRevision((revision) => revision + 1);
-        }
-        return;
-      }
       if (personal) {
         await daemonRequest(localWikiEndpoint, { method: "POST",
           body: { confirm_all: true, max_input_tokens_budget: budget } });
@@ -641,32 +583,35 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
   };
 
   const recallHits = retainedTrace ? retainedTrace.memory_hits.length + retainedTrace.wiki_hits.length : 0;
-  const status = pendingCount ? tr("{0} 个召回进行中", [pendingCount]) : retainedTrace
+  const activation = [...liveRuns.values()].reverse().find(run => run.projectSteps);
+  const status = activation ? tr("项目记忆 · 第 {0} / {1} 跳", [activation.step, activation.projectSteps.length]) : pendingCount ? tr("{0} 个召回进行中", [pendingCount]) : retainedTrace
     ? tr("已召回 · {0} 项", [recallHits])
     : streamStatus === "live" ? tr("等待 Agent 触发召回") : tr("等待实时连接");
-  const statusDetail = retainedTrace ? tr("召回 · {0}", [retainedTrace.query]) : status;
+  const statusDetail = !activation && retainedTrace ? tr("召回 · {0}", [retainedTrace.query]) : status;
   const drawerTitle = showingContext ? tr("节点详情") : panel === "scenes" ? tr("Search results") : tr(telemetryTabs.find((item) => item.value === panel)?.label);
   const showActivity = () => {
     setSelectedNode(null);
     const trace = retainedTrace ?? latestTrace;
-    if (trace) selectTrace(trace);
+    if (trace && !activation) selectTrace(trace);
     else { setPanel("traces"); setDrawerOpen(true); }
   };
   const resetView = () => setResetKey((value) => value + 1);
 
   return (
     <section className="observatory observatory-immersive" aria-label={tr("记忆观测台")}>
-      <div className="graph-stage obs-sky" data-dimension={dimension} data-legend={activeLegend?.key}>
+      <div className="graph-stage obs-sky" data-drawer={drawerOpen} data-dimension={dimension} data-legend={activeLegend?.key}>
         {!bounded && nodeLimit === "0" && loadingFull && <div className="obs-graph-progress" role="status">
           <span className="obs-loading-spinner" aria-hidden="true" />
           <span>{tr("正在读取全量图谱…")}</span>
         </div>}
         {active && <Suspense fallback={<div className="graph-loading">{tr(dimension === "2d" ? "Loading 2D view…" : "正在载入三维视图…")}</div>}>
           {dimension === "2d"
-            ? <NetworkMap data={renderGraph} highlight={highlight} lens={lens} selected={inspectedNode} onSelect={chooseNode} resetKey={resetKey} layoutRef={starLayout} zoomHost={zoomHost} colorByMachine={colorByMachine} machineColors={machineColors} />
-            : <MemoryGraph active={active} data={renderGraph} highlight={highlight} lens={lens} selectedNode={inspectedNode} onNodeSelect={chooseNode} resetKey={resetKey} layoutRef={starLayout} colorByMachine={colorByMachine} machineColors={machineColors} onUse2D={() => setDimension("2d")} />}
+            ? <NetworkMap data={canvasData} highlight={highlight} lens={lens} selected={example ? exampleNode : inspectedNode} onSelect={example ? setExampleNode : chooseNode} resetKey={resetKey} layoutRef={starLayout} zoomHost={zoomHost} />
+            : <MemoryGraph active={active} data={canvasData} highlight={highlight} lens={lens} selectedNode={example ? exampleNode : inspectedNode} onNodeSelect={example ? setExampleNode : chooseNode} resetKey={resetKey} layoutRef={starLayout} onUse2D={() => setDimension("2d")} />}
         </Suspense>}
-        {loading && !displayedGraph.nodes.length ? <div className="graph-loading">{tr("正在读取记忆图谱…")}</div> : !displayedGraph.nodes.length && <div className="empty-graph">
+        {firstMap || sampleOpen ? <FirstMap onSettings={onOpenSettings} onWrite={() => setComposerOpen(true)} onClose={firstMap ? null : closeSample} revision={tokenRevision} refresh={loadInitial}
+          show={firstMap && showExample} selected={exampleNode} onToggle={() => { setShowExample(value => !value); setExampleNode(null); }} />
+          : loading && !displayedGraph.nodes.length ? <div className="graph-loading">{tr("正在读取记忆图谱…")}</div> : !displayedGraph.nodes.length && <div className="empty-graph">
           <Network size={28} /><strong>{error ? tr("暂时无法读取图谱") : tr("这里还没有节点")}</strong><span>{error ? tr("检查连接后重试。") : tr("写入记忆或切换筛选范围后查看。")}</span>
         </div>}
       </div>
@@ -680,7 +625,7 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         startError={reviewWikiError} busy={consolidating} onStart={consolidate} onCancel={() => setReviewWiki(false)} />}
       <div className="obs-overlay">
         <header className="obs-header">
-          <div className="obs-controls obs-glass" data-hub={hub}>
+          <div className="obs-controls obs-glass">
             <form className="obs-search" onSubmit={runRecall}>
               <div className="obs-search-field"><Search size={16} aria-hidden="true" />
                 <input type="search" id="recall-query" ref={searchInput} aria-label={tr("搜索记忆、项目或 Wiki…")}
@@ -696,12 +641,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
               <OptionMenu menuClassName="obs-menu" label={tr("节点规模")} value={bounded && nodeLimit === "0" ? "1200" : nodeLimit} options={bounded ? limitOptions.slice(0, 3) : limitOptions} onChange={(value) => {
                 setNodeLimit(value); if (showingContext) closeDrawer(); else setSelectedNode(null); resetView();
               }} />
-              {hub && <>
-                <OptionMenu menuClassName="obs-menu" label={tr("来源机器")} value={machineFilter} options={[{ value: "", label: tr("所有机器") }, ...machines.map((machine) => ({ value: machine.machine_id, label: machine.name }))]} onChange={(value) => {
-                  setMachineFilter(value); if (showingContext) closeDrawer(); else setSelectedNode(null); resetView();
-                }} />
-                <label className="check-label"><input type="checkbox" checked={colorByMachine} onChange={(event) => setColorByMachine(event.target.checked)} />{tr("按机器着色")}</label>
-              </>}
               {dimension === "2d" && <div className="obs-zoom-host" ref={setZoomHost} />}
               <button type="button" className="icon-button obs-reset" title={tr("重置视图")} aria-label={tr("重置视图")} onClick={resetView}><Crosshair size={16} /></button>
             </div>
@@ -733,7 +672,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
                   "Wiki 主题 {0} / {1} · 写入 {2} 页 · 跳过 {3} · 失败 {4}",
                   [wikiProgress.processed, wikiProgress.total, wikiProgress.written, wikiProgress.skipped, wikiProgress.failed],
                 )}</div> : organizing ? <div>{tr("正在准备 Wiki 主题…")}</div>
-                  : typeof legacyWikiCount === "number" ? <div>{tr("Wiki 本轮写入 {0} 页。", [legacyWikiCount])}</div>
                   : null}
                 {wikiReasons.length > 0 && <div>{wikiReasons.map(([code, count]) =>
                   `${wikiOutcomeLabels[code] ?? tr("其他原因")} ${count}`).join(" · ")}</div>}
@@ -777,19 +715,49 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
                 onOpenSource={onOpenSource} onContentChange={onContentChange} /> : <p className="panel-empty" role="status">{tr("Looking for the original context…")}</p>)}
               {panel === "nodes" && inspectedNode && !inspectedNode.live_only && <NodeInspector key={inspectedNode.id} node={inspectedNode}
                 onClose={() => setSelectedNode(null)} onMutated={refreshAfterMutation} onContentChange={onContentChange}
-                onOpenSource={onOpenSource} machineName={machineNames.get(inspectedNode.origin_machine_id)} />}
+                onOpenSource={onOpenSource} />}
               {panel === "nodes" && <>
                 {bounded && <small role="status">{tr("当前只显示部分节点，输入关键词可查找图中未显示的节点。")}</small>}
                 <label className="session-search"><Search size={16} /><input aria-label={tr("查找图谱节点")} placeholder={tr("查找节点")} value={search} onChange={(event) => setSearch(event.target.value)} /></label>
-                  <div className="node-list">{visibleNodes.map((node) => <button aria-current={inspectedNode?.id === node.id ? "true" : undefined} key={node.id} onClick={() => chooseNode(node)}><i className={`legend-dot ${node.node_type}`} /><span>{node.node_type === "memory" ? memoryLabel(node.label) : node.label}</span><small>{labels[node.node_type]}</small></button>)}</div>
+                {!nodeQuery && <div className="node-browse-mode">
+                  <button type="button" aria-pressed={!browseAll} onClick={() => setBrowseAll(false)}>{zhTopics ? "从这里看起" : "Highlights"}</button>
+                  <button type="button" aria-pressed={browseAll} onClick={() => setBrowseAll(true)}>{zhTopics ? "全部类型" : "All types"}</button>
+                </div>}
+                <div className="node-list">{visibleNodes.map((node, index) => {
+                  const preview = node.node_type === "memory" ? memoryLabel(node.label) : node.label;
+                  const grouped = !nodeQuery && !browseAll;
+                  const example = examples?.has(node.id) ? memoryLabel(examples.get(node.id)) : "";
+                  return <div key={node.id}>
+                    {grouped && node.node_type !== visibleNodes[index - 1]?.node_type && <h4>{groups[node.node_type]}</h4>}
+                    <button aria-current={inspectedNode?.id === node.id ? "true" : undefined} title={example ? preview + " · " + example : preview} onClick={() => chooseNode(node)}>
+                      <i className={`legend-dot ${node.node_type}`} /><span>{preview}
+                        {example && <small className="topic-note">{example}</small>}</span>
+                      <small>{grouped && node.user_mentions > 0
+                        ? zhTopics ? `${node.user_mentions} 段会话` : `${node.user_mentions} sessions`
+                        : labels[node.node_type]}</small>
+                    </button>
+                  </div>;
+                })}</div>
+                {!nodeQuery && !browseAll && !visibleNodes.length && <button className="text-button" onClick={() => setBrowseAll(true)}>
+                  {zhTopics ? "当前图中还没有可核对的话题或记忆，查看全部类型" : "No confirmed topics or memories in this view. Browse all types"}
+                </button>}
                   {wantsFull && !full && loadingFull && <div className="panel-empty">{tr("正在查找节点…")}</div>}
-                  {!visibleNodes.length && (!wantsFull || full || !loadingFull) && <div className="panel-empty">{tr("没有匹配的节点。")}</div>}</>}
+                  {(nodeQuery || browseAll) && !visibleNodes.length && (!wantsFull || full || !loadingFull) && <div className="panel-empty">{tr("没有匹配的节点。")}</div>}</>}
                 {panel === "traces" && <div className="trace-view">
+                  {projectTrace && <ProjectReplay key={projectTrace.trace_id} trace={projectTrace}
+                    graph={displayedGraph} activeStep={liveRuns.get(projectTrace.trace_id)?.step}
+                    onNode={chooseNode} onPlay={limit => {
+                      setTraceSelection(null);
+                      const now = performance.now();
+                      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+                      const data = limit ? { ...projectTrace, waves: projectTrace.waves.slice(0, limit) } : projectTrace;
+                      setLiveRuns(current => trackProjectActivation(current, data, now, Boolean(limit) || reduced, tr("项目记忆关联")));
+                    }} />}
                   {!!liveRuns.size && <div className="live-runs" aria-label={tr("实时召回")}>
                     {[...liveRuns.values()].reverse().slice(0, 8).map((run) => <div className="live-run" key={run.trace_id}>
                       <i className="legend-dot" style={{ background: run.color }} />
                       <div><strong>{run.source_agent}</strong><small title={run.query}>{run.query}</small></div>
-                      <span>{run.stage === "finished" ? tr("已返回 · {0} 个命中", [run.memory_hits.length + run.wiki_hits.length]) : stages[run.stage]}</span>
+                      <span>{run.projectSteps ? tr("项目记忆 · 第 {0} / {1} 跳", [run.step, run.projectSteps.length]) : run.stage === "finished" ? tr("已返回 · {0} 个命中", [run.memory_hits.length + run.wiki_hits.length]) : stages[run.stage]}</span>
                     </div>)}
                   </div>}
                   {retainedTrace && <div className="trace-detail"><div className="sidebar-title"><h2>{retainedTrace.query}</h2></div>
@@ -798,13 +766,13 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
                       const id = hit.memory_id ? `memory:${hit.memory_id}` : `wiki:${hit.wiki_id}`;
                       const node = displayedGraph.nodes.find((item) => item.id === id);
                       const change = retainedTrace.rerank.find((entry) => entry.node_id === id || entry.node_id === (hit.memory_id ?? hit.wiki_id));
-                      const title = hit.memory_id ? memoryLabel(hit.compact_line) : hit.title ?? hit.compact_summary;
+                      const title = previewText(hit.memory_id ? memoryLabel(hit.compact_line) : hit.title ?? hit.compact_summary);
                       return <div className="trace-hit" key={id}>{node ? <button onClick={() => chooseNode(node)}>{title}</button> : <span>{title}<small>{tr("当前图谱范围外")}</small></span>}{change && <small>{tr("排名 {0} → {1}", [change.before_rank, change.after_rank])}</small>}</div>;
                     })}
                   </div>}
                   {!!traces.length && <h2 className="recall-history-label">{tr("历史召回")}</h2>}
                   {traces.map((trace) => <button className="trace-item" aria-current={trace.trace_id === retainedTrace?.trace_id ? "true" : undefined} key={trace.trace_id} onClick={() => selectTrace(trace)}><strong>{trace.query}</strong><small>{trace.source_agent} · {timeLabel(trace.created_at)} · {tr("{0} 个命中", [trace.memory_hits.length + trace.wiki_hits.length])}</small></button>)}
-                  {!traces.length && !liveRuns.size && <div className="panel-empty"><Activity size={19} />{tr("Agent 触发召回时会自动出现在这里。")}</div>}
+                  {!projectTrace && !traces.length && !liveRuns.size && <div className="panel-empty"><Activity size={19} />{tr("Agent 触发召回时会自动出现在这里。")}</div>}
                 </div>}
                 {panel === "events" && <div className="event-stream">{events.map((event) => <div className="event-row" key={event.local_id}><strong>{event.kind}</strong><time>{timeLabel(event.created_at)}</time><code>{JSON.stringify(event.data).slice(0, 180)}</code></div>)}{!events.length && <p className="panel-empty">{tr("等待实时事件。")}</p>}</div>}
             </div>}
@@ -813,8 +781,6 @@ export default function MemoryObservatory({ tokenRevision, onOpenSettings, activ
         <ObservatoryDock status={status} statusDetail={statusDetail} live={streamStatus === "live"} active={pendingCount > 0 || Boolean(retainedTrace)}
           onOpenActivity={showActivity} legend={legend} onPin={setLegend} onPreview={setLegendPreview} harnesses={harnesses}
           activeLegend={activeLegend} visibleCount={lens?.ids.size}
-          machines={colorByMachine ? machines.map((machine) => ({ key: "machine:" + machine.machine_id, kind: "machine",
-            value: machine.machine_id, label: machine.name, color: machineColors.get(machine.machine_id) })) : []}
           hint={tr(dimension === "3d" ? "拖动节点牵引 · 空白环绕 · 滚轮缩放 · 双击复位" : "拖动节点移动 · 空白平移 · 滚轮缩放 · 双击复位")}
           onClear={selectedTrace ? () => setTraceSelection(null) : retainedTrace ? clearHighlight : null}
           clearLabel={tr(selectedTrace ? "返回实时" : "清除高亮")} />

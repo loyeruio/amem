@@ -73,6 +73,7 @@ pub(crate) async fn open(config_path: Option<PathBuf>, port: Option<u16>) -> Res
 #[derive(Deserialize)]
 struct WorkspaceMode {
     mode: String,
+    version: Option<String>,
 }
 
 async fn workspace_ready(client: &Client, origin: &str) -> bool {
@@ -99,11 +100,23 @@ async fn workspace_ready(client: &Client, origin: &str) -> bool {
     else {
         return false;
     };
-    response.status().is_success()
-        && response
-            .json::<WorkspaceMode>()
-            .await
-            .is_ok_and(|workspace| workspace.mode == "personal")
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(workspace) = response.json::<WorkspaceMode>().await else {
+        return false;
+    };
+    if workspace.mode != "personal" {
+        return false;
+    }
+    let installed = env!("AMEM_DISPLAY_VERSION");
+    if workspace.version.as_deref() != Some(installed) {
+        eprintln!(
+            "Amem CLI {installed} is opening an existing workspace at {origin} with a different or unknown version. \
+             To use the installed version, finish active work, stop that service and run amem open again."
+        );
+    }
+    true
 }
 
 fn start_daemon(config_path: Option<&Path>, port: u16) -> Result<Child> {

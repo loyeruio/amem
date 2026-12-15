@@ -31,8 +31,8 @@ export default function ContentActions({ personal, kind, id, title, onChange }) 
     try {
       const item = await daemonRequest(path);
       const parsed = wiki ? null : describeMemory(item.line);
-      setDraft(wiki ? item : { note: item.note_text != null, text: item.note_text ?? parsed.fact,
-        context: parsed.context ?? "", gotcha: parsed.gotcha ?? "", revision: item.revision });
+      setDraft(wiki ? item : { note: item.note_text != null, full: item.full_content != null, text: item.note_text ?? item.full_content ?? parsed.fact,
+        context: item.context ?? parsed.context ?? "", gotcha: item.gotcha ?? parsed.gotcha ?? "", revision: item.revision });
     } catch {
       setError(t("Could not load this item. Close and reopen its actions to retry."));
     } finally { setBusy(false); }
@@ -82,10 +82,10 @@ export default function ContentActions({ personal, kind, id, title, onChange }) 
           <form onSubmit={submit}>
             {action === "delete" ? <p>{t(wiki ? "The page will leave the Wiki and recall. Its source notes are kept." : "This memory will leave recall and the graph. The original conversation is kept.")}</p>
               : draft ? wiki ? <label>{t("Wiki Markdown")}<textarea rows={14} spellCheck={false} value={draft.content} onChange={change("content")} /></label>
-              : <><label>{t("Memory text")}<textarea rows={draft.note ? 6 : 4} maxLength={draft.note ? 4000 : 180} value={draft.text} onChange={change("text")} /></label>
+              : <><label>{t("Memory text")}<textarea rows={draft.note ? 6 : 4} maxLength={draft.note || draft.full ? 4000 : 180} value={draft.text} onChange={change("text")} /></label>
                 {!draft.note && <div className="content-memory-fields">
-                  <label>{t("When it applies")}<input maxLength={90} value={draft.context} onChange={change("context")} /></label>
-                  <label>{t("What to watch for")}<input maxLength={120} value={draft.gotcha} onChange={change("gotcha")} /></label>
+                  <label>{t("When it applies")}<input maxLength={draft.full ? 400 : 90} value={draft.context} onChange={change("context")} /></label>
+                  <label>{t("What to watch for")}<input maxLength={draft.full ? 400 : 120} value={draft.gotcha} onChange={change("gotcha")} /></label>
                 </div>}
                 {personal && <><label>{t("Reason for change")}<input maxLength={400} placeholder={t("What changed? Optional")} value={draft.reason ?? ""} onChange={change("reason")} /></label>
                   <label>{t("Verification evidence")}<input maxLength={400} placeholder={t("Leave empty if unverified")} value={draft.verification ?? ""} onChange={change("verification")} /></label></>}

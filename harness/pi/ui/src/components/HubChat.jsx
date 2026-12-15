@@ -20,6 +20,7 @@ import HarnessRotaryTuner from "./HarnessRotaryTuner.jsx";
 import "./workbench.css";
 import "./transcriptLayout.css";
 import SegmentedControl from "./SegmentedControl.jsx";
+import { GitBranchIcon } from "@phosphor-icons/react/dist/csr/GitBranch";
 import WorkspacePanel, { SidebarToggle, useResizableWidth, useWorkspaceSidebar, WorkspaceScrim } from "./WorkspacePanel.jsx";
 
 const emptyIndex = { agents: [], sessions: [], next_offset: null };
@@ -253,7 +254,7 @@ function fitSidePanels(availableWidth, left, right, leftOpen, rightOpen) {
   };
 }
 
-export default function HubChat({ active, hub, personal, tokenRevision, onOpenGraph, onOpenSettings, onAskAboutSession, sourceFocus }) {
+export default function HubChat({ active, personal, tokenRevision, onOpenGraph, onOpenSettings, onAskAboutSession, sourceFocus }) {
   const { t, language, setLanguage } = useT();
   const sidebar = useWorkspaceSidebar();
   const savedLeft = useResizableWidth("amem-left-pane-w", defaultListWidth, 190, 400);
@@ -280,6 +281,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const [harness, setHarness] = useState("");
   const [query, setQuery] = useState("");
   const [searchTranscript, setSearchTranscript] = useState(false);
+  const [background, setBackground] = useState(false);
   const [indexedOnly, setIndexedOnly] = useState(false);
   const [overview, setOverview] = useState(emptyIndex);
   const [appliedHarness, setAppliedHarness] = useState(null);
@@ -299,7 +301,6 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   const [highlighted, setHighlighted] = useState(null);
   const [pulse, setPulse] = useState(0);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
-  const [machines, setMachines] = useState({});
   const [wikiReader, setWikiReader] = useState(null);
   const [contentChange, setContentChange] = useState(null);
   const [annotationOpen, setAnnotationOpen] = useState(null);
@@ -341,6 +342,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
 
   const indexParams = new URLSearchParams({ q: query.trim() });
   if (personal && !searchTranscript && query.trim()) indexParams.set("names_only", "true");
+  if (personal && background) indexParams.set("background", "true");
   if (harness) indexParams.set("agent", harness);
   const indexKey = indexParams.toString();
 
@@ -376,15 +378,6 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     ], { duration: 230, easing: "cubic-bezier(.2, .72, .25, 1)" });
     return () => animation.cancel();
   }, [appliedHarness]);
-
-  useEffect(() => {
-    if (!hub || !active) return;
-    const controller = new AbortController();
-    daemonRequest("/v1/machines", { signal: controller.signal }).then((result) => {
-      if (!controller.signal.aborted) setMachines(Object.fromEntries(result.map((entry) => [entry.machine_id, entry.name])));
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [hub, active, tokenRevision]);
 
   const listed = useMemo(() => (overview.sessions ?? []).filter((session) => !indexedOnly || session.memory_count > 0),
     [indexedOnly, overview.sessions]);
@@ -466,9 +459,9 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
   }, [active, rightOpen, wikiReader, filter, sessionId, currentChain, morePages, pageFailed, revision]);
 
   useEffect(() => {
-    if (!active || hub || !sessionId || !transcriptAvailable) return;
+    if (!active || !sessionId || !transcriptAvailable) return;
     const controller = new AbortController();
-    // Optional Edge transcript provider. Older installations still render their indexed record.
+    // Optional local transcript provider. Older installations still render their indexed record.
     const history = personal && selectedSession?.agent_product === "codex" ? "?include_history=true" : "";
     daemonRequest("/v1/sessions/" + encodeURIComponent(sessionId) + "/transcript" + history, { signal: controller.signal })
       .then((result) => {
@@ -483,7 +476,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
         }
       }).catch(() => { if (!controller.signal.aborted) setRaw({ id: sessionId, turns: [] }); });
     return () => controller.abort();
-  }, [hub, active, sessionId, tokenRevision, transcriptAvailable, personal, selectedSession?.agent_product]);
+  }, [active, sessionId, tokenRevision, transcriptAvailable, personal, selectedSession?.agent_product]);
 
   useEffect(() => {
     if (!active || !sessionId || !memories.length || wikiReader || (transcriptAvailable && filter === "wiki")) return;
@@ -592,8 +585,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       cleanText(session.latest_memory) || projectName(session) || t("{0} conversation", [harnessLabel(session.agent_product) || "AMEM"]));
   const fmt = (timestamp) => timestamp ? timeFormat.format(timestamp * 1000) : "";
   const machineName = (session) => session.origin_machine_id
-    ? machines[session.origin_machine_id] ?? session.origin_machine_id.slice(0, 12)
-    : hub ? "Hub" : t("Local");
+    ? session.origin_machine_id.slice(0, 12)
+    : t("Local");
   const projects = useMemo(() => sidebarGroups(listed, personal), [listed, personal]);
   const folderFor = (session) => personal ? displayPath(session) : session.workspace_path;
   const labels = new Map();
@@ -716,7 +709,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
     <WorkspacePanel id="memory-sessions" side="left" open={sidebar.open} modal={sidebar.narrow} resize={left}
       singleToggle={personal} onOpenChange={personal ? sidebar.setOpen : undefined} inert={notesModal && rightOpen}
       label={t("Conversation sidebar")} className="pi-sidebar" triggerRef={sidebar.triggerRef} onClose={sidebar.close}
-      title={<div className="sidebar-brand"><strong>Amem</strong><small>{t(hub ? "Hub workspace" : "Local workspace")}</small></div>}>
+      title={<div className="sidebar-brand"><strong>Amem</strong><small>{t("Local workspace")}</small></div>}>
       <div className="session-search">
         <Search size={16} aria-hidden="true" />
         <input aria-label={t("Search conversations")} placeholder={t(personal && !searchTranscript ? "Title or project" : "Search conversations")}
@@ -733,6 +726,8 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
       </div>
       <div className="sidebar-title transcript-sidebar-title"><h2>{t("Projects")}</h2>
         <div className="transcript-sidebar-tools">
+          {personal && <button type="button" className="icon-button indexed-filter" aria-label={t("Include background sessions")} title={t("Include background sessions")}
+            aria-pressed={background} onClick={() => setBackground(value => !value)}><GitBranchIcon size={16} /></button>}
           <button type="button" className="icon-button indexed-filter" aria-label={t("With memories only")} title={t("With memories only")}
             aria-pressed={indexedOnly} onClick={() => setIndexedOnly((value) => !value)}><ListFilter size={16} /></button>
           <button type="button" className="icon-button" title={t("Refresh conversations")} aria-label={t("Refresh conversations")} onClick={() => setRevision((value) => value + 1)}><History size={15} /></button>
@@ -753,7 +748,7 @@ export default function HubChat({ active, hub, personal, tokenRevision, onOpenGr
                   aria-current={!wikiReader && sessionId === session.session_id ? "true" : undefined} onClick={() => selectSession(session.session_id)}>
                   <span className="session-item-title">{titleFor(session)}</span>
                   <small className="session-item-meta"><span className="session-harness"><HarnessIcon agent={session.agent_product} size={16} />{harnessLabel(session.agent_product)}</span>
-                    <span className="session-machine">{nested
+                    <span className="session-machine">{session.background ? t("Background") : nested
                       ? <Folder size={13} role="img" aria-label={language === "en" ? "Subfolder" : "子目录"} />
                       : machineName(session)}</span><time>{fmt(latest.last_active_at)}</time></small>
                 </button>

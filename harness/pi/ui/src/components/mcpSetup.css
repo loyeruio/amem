@@ -91,3 +91,54 @@
 .guide-topic .mcp-setup + ol { margin-top: 18px; font-size: 14px; }
 .guide-topic[data-deck-id="mcp"] { padding-block: clamp(20px, 3.6cqi, 32px); }
 .guide-topic[data-deck-id="mcp"] .guide-topic-icon { display: none; }
+
+.mcp-setup .mcp-compact { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 12px; color: var(--muted); }
+.mcp-setup .mcp-compact input { width: 15px; height: 15px; margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+.mcp-line > .primary-button { flex-shrink: 0; }
+.mcp-line .mcp-command pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 175px; margin: 0; text-align: start; }
+/* A single rail follows the guide deck, including keyboard and wheel navigation. */
+.first-path {
+  display: grid; grid-template-columns: 1fr 1fr auto;
+  margin: 0 auto 13px; width: min(100%, 734px); padding-inline: clamp(8px, 3vw, 30px);
+}
+.first-path button {
+  display: flex; align-items: center; gap: 7px; min-width: 0; padding: 6px 0;
+  font-size: 14px; line-height: 1.35; font-weight: 550; color: var(--muted);
+  cursor: pointer; border: 0; background: none; text-align: start;
+  transition: color var(--motion-fast);
+}
+.first-path button:last-child { justify-self: end; }
+.first-path button:not(:last-child)::after {
+  content: ""; background: var(--line); height: 1px; flex: 1; margin: 0 14px 0 7px;
+}
+.first-path button span {
+  display: grid; place-items: center; width: 34px; height: 34px; flex: none;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 11px;
+  transition: background var(--motion-fast), color var(--motion-fast);
+}
+.first-path b { font: 11px ui-monospace, monospace; }
+.first-path button:is([aria-current],:hover) { color: var(--ink); }
+.first-path button:hover span { background: var(--accent-pale); }
+.first-path button[aria-current] span { background: var(--accent); color: var(--surface); }
+@container (max-width: 620px) {
+  .first-path { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .first-path button, .first-path button:nth-child(2), .first-path button:last-child {
+    margin: 0; flex-direction: column; justify-self: stretch; gap: 6px; font-size: 12px; text-align: center;
+  }
+  .first-path b, .first-path button:not(:last-child)::after { display: none; }
+}
+.mcp-direct .mcp-command { display: grid; gap: 3px; }
+.mcp-direct .mcp-command code { color: var(--muted); font-size: 11px; }
+.mcp-setup .mcp-reconnect { border-top: 1px solid var(--line); padding-top: 12px; }
+.model-test-hint summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+.model-test-hint p { margin-block-start: 6px; }
+
+.first-path button:hover b { color: var(--accent); }
+@container (max-width: 390px) {
+  .first-path button { font-size: 11px; }
+}
+@media (max-width: 520px) {
+  .mcp-options .option-menu { flex: 1; }
+  .mcp-setup .mcp-direct { flex-wrap: wrap; }
+  .mcp-direct .mcp-command { min-width: min(170px, 100%); }
+}

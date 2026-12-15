@@ -8,7 +8,7 @@ use ulid::Ulid;
 
 const MAX_SECTION_BYTES: usize = 20_000;
 const MAX_EVIDENCE_TURNS: usize = 160;
-const COPY_REVISION: u32 = 9;
+const COPY_REVISION: u32 = 11;
 const SECTIONS: &[&str] = &["notes", "portrait", "roundtable", "guidelines"];
 pub(super) const FINAL_SECTIONS: &[&str] = &["roundtable", "portrait", "guidelines"];
 
@@ -340,7 +340,7 @@ mod tests {
             "agent":"codex","angle":"partner","role_badge":"Teammate","evidence_session_id":"test",
             "card_comment":"Codex thinks you like checking facts.", "private_summary":"This user checks results."
         }]});
-        assert!(write(&mut workspace, "roundtable", third_person.clone()).unwrap_err().to_string().contains("first person"));
+        assert!(write(&mut workspace, "roundtable", third_person.clone()).unwrap_err().to_string().contains("private_summary"));
         let mut resumed = Workspace::open(path.clone(), "test", true);
         assert!(resumed.call(READ, &json!({"section":"portrait"}), &privacy).unwrap().contains("Calm builder"));
         assert!(Workspace::open(path.clone(), "another model", true).section_names().is_empty());

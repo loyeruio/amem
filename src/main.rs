@@ -15,11 +15,10 @@ mod wiki;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "amem", version, about = "Local-first cross-agent duplex memory system")]
+#[command(name = "amem", version = env!("AMEM_DISPLAY_VERSION"), about = "Local-first cross-agent duplex memory system")]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -49,20 +48,6 @@ enum Commands {
         target: PathBuf,
         #[arg(long)]
         apply: bool,
-    },
-    /// Run the isolated multi-user Hub behind an HTTPS reverse proxy
-    Hub {
-        #[arg(long, default_value = "127.0.0.1:47320")]
-        bind: SocketAddr,
-        #[arg(long)]
-        data: Option<PathBuf>,
-        #[arg(long)]
-        ui: Option<PathBuf>,
-    },
-    /// Run the local daemon with background Hub synchronization
-    Edge {
-        #[command(subcommand)]
-        action: DaemonAction,
     },
     /// Pair this machine or show the current Hub binding
     Machine {
@@ -156,14 +141,27 @@ enum Commands {
         #[arg(long)]
         distill: bool,
     },
+    /// Show setup status or test and save a language model
+    Config(cli::first_run::Setup),
+    /// Preview up to three recent local transcripts, confirm that selection, or check progress
+    Sample(cli::first_run::Trial),
     /// Run thin stateless MCP Server over stdio
     Mcp {
+        /// Expose only common retrieval, source, note and impression tools
+        #[arg(long)]
+        compact: bool,
         /// Override the port of the running local Amem daemon
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
     },
     /// Connect local Amem MCP to one Agent or all detected supported Agents
     InstallMcp {
+        /// Print a portable mcpServers snippet without modifying any files
+        #[arg(long, conflicts_with = "dry_run")]
+        print_json: bool,
+        /// Register the smaller set of day-to-day tools
+        #[arg(long)]
+        compact: bool,
         #[arg(value_enum)]
         agent: cli::mcp_install::Agent,
         /// Report the file and planned action without writing
@@ -307,20 +305,16 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Commands::Up { port: None });
     if let Commands::Up { port } = command {
-        return personal::start(cli.config, port, false).await;
-    }
-    if let Commands::Edge { action: DaemonAction::Start } = command {
-        return personal::start(cli.config, None, true).await;
+        return personal::start(cli.config, port).await;
     }
     if let Commands::Open { port } = command {
         return cli::workspace::open(cli.config, port).await;
     }
-    if let Commands::InstallMcp { agent, dry_run, data_dir, port } = &command {
-        return cli::mcp_install::install(*agent, *dry_run, cli.config.as_deref(), data_dir.as_deref(), *port);
+    if let Commands::InstallMcp { agent, dry_run, data_dir, port, compact, print_json } = &command {
+        return cli::mcp_install::install(*agent, *dry_run, cli.config.as_deref(), data_dir.as_deref(), *port, *compact, *print_json);
     }
     let cfg = match (&command, cli.config) {
         (Commands::Machine { .. } | Commands::Install { .. } | Commands::Data { .. } | Commands::MergeArchive { .. }, _) => config::AppConfig::default(),
-        (Commands::Hub { .. }, path) => config::load_config_from(&path.unwrap_or_else(config::config_path))?,
         (_, Some(path)) => {
             let cfg = config::load_config_from(&path)?;
             config::ensure_layout(&cfg)?;
@@ -330,14 +324,8 @@ async fn main() -> Result<()> {
     };
 
     match command {
-        Commands::Up { .. } | Commands::Edge { .. } | Commands::Open { .. } => unreachable!("handled before legacy entry points"),
+        Commands::Up { .. } | Commands::Open { .. } => unreachable!("handled before loading the daemon configuration"),
         Commands::MergeArchive { archive, target, apply } => cli::archive::merge(&archive, &target, apply),
-        Commands::Hub { bind, data, ui } => hub::run(
-            cfg,
-            bind,
-            data.unwrap_or_else(|| config::data_dir().join("hub")),
-            ui.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("harness/pi/ui/dist")),
-        ).await,
         Commands::Machine { action } => match action {
             MachineAction::Enroll {
                 hub,
@@ -403,10 +391,12 @@ async fn main() -> Result<()> {
         Commands::Consolidate { compact, distill } => {
             cli::commands::cmd_consolidate(&cfg, compact, distill).await
         }
-        Commands::Mcp { port } => {
+        Commands::Config(options) => cli::first_run::configure(&cfg, options).await,
+        Commands::Sample(options) => cli::first_run::sample(&cfg, options).await,
+        Commands::Mcp { port, compact } => {
             let mut cfg = cfg;
             cfg.daemon.port = port.unwrap_or(cfg.daemon.port);
-            mcp::stdio_server::run_mcp_stdio(cfg).await
+            mcp::stdio_server::run_mcp_stdio(cfg, compact).await
         }
         Commands::InstallMcp { .. } => unreachable!("handled before loading Amem configuration"),
         Commands::Hook { agent } => cli::hook::cmd_hook(&cfg, &agent).await,

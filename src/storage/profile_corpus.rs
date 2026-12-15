@@ -111,6 +111,8 @@ fn excerpt_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn clean_display_snippet(text: &str) -> String {
+    let answer = crate::quality::answer_text(text);
+    let text = answer.as_ref();
     static WRAPPERS: OnceLock<Regex> = OnceLock::new();
     static MARKERS: OnceLock<Regex> = OnceLock::new();
     let without_blocks = WRAPPERS
@@ -251,9 +253,9 @@ impl SqliteStore {
             let mut stmt = conn.prepare(&format!(
                 "SELECT s.session_id, s.agent_product, s.workspace_path, s.mission, s.rolling_digest, s.started_at, s.last_active_at
                  FROM sessions s
-                 WHERE {}
+                 WHERE {} AND {}
                  ORDER BY last_active_at DESC, session_id DESC",
-                crate::storage::chain::HAS_NATIVE_SESSION,
+                crate::storage::chain::PRIMARY_SESSION, crate::storage::chain::HAS_NATIVE_SESSION,
             ))?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -302,7 +304,7 @@ impl SqliteStore {
                 }
                 let samples = agent_samples.entry(agent).or_default();
                 if samples.len() < 48 {
-                    let clean_mission = clean_display_snippet(&mission);
+                    let clean_mission = clean_display_snippet(&crate::quality::mission_text(&mission));
                     let clean_digest = clean_display_snippet(&rolling_digest);
                     let mission_ok = !clean_mission.is_empty() && !is_noise(&clean_mission);
                     let digest_ok = !clean_digest.is_empty() && !is_noise(&clean_digest);

@@ -1,3 +1,4 @@
+import { ImpressionSheet } from "./ImpressionSheet.jsx";
 import { useState } from "react";
 import { ArrowUpRight, Check, ChevronDown, History, NotePencil } from "../icons.js";
 import { harnessBrand } from "./harnessBrands.js";
@@ -14,6 +15,7 @@ const label = (item, zh) => views[item.feedback?.view]?.[zh ? 0 : 1];
 
 function Evidence({ item, earlier = false, date, zh, revision, onSave, onReload, onOpenSource }) {
   const [draft, setDraft] = useState(null);
+  const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -22,6 +24,7 @@ function Evidence({ item, earlier = false, date, zh, revision, onSave, onReload,
   const source = harnessBrand(item.agent).label;
   const edit = () => {
     setNotice(""); setError("");
+    setEditing(true);
     setDraft({ revision, view: feedback?.view || "", note: feedback?.note || "" });
   };
   const submit = async clear => {
@@ -32,7 +35,7 @@ function Evidence({ item, earlier = false, date, zh, revision, onSave, onReload,
         turn_index: item.turn_index, clear,
         ...(clear ? {} : { view: draft.view, note: draft.note.trim() }),
       });
-      setDraft(null);
+      setEditing(false);
       setNotice(clear ? say("已撤销", "Undone") : say("已保存在本机", "Saved locally"));
     } catch (cause) {
       setError(cause.message?.startsWith("Daemon 409") ? "conflict" : "failed");
@@ -49,25 +52,26 @@ function Evidence({ item, earlier = false, date, zh, revision, onSave, onReload,
     </div>
     <blockquote>“{item.quote}”</blockquote>
     <p>{item.context}</p>
-    {feedback && earlier && <div className="observation-my-view">
+    {feedback && <div className="observation-my-view">
       <strong>{say("我的看法", "My take")} · {label(item, zh)}</strong>
       <span>{date(feedback.updated_at)}</span>
       {feedback.note && <p>{feedback.note}</p>}
     </div>}
-    {(feedback || earlier) && <p className="observation-reading">{feedback ? say("原解读", "Original reading") : say("AI 解读", "AI’s reading")} · {item.impression}</p>}
+    {earlier && <p className="observation-reading">{feedback ? say("原解读", "Original reading") : say("AI 解读", "AI’s reading")} · {item.impression}</p>}
     <div className="observation-actions">
       {item.available ? <button type="button" onClick={() => onOpenSource?.({
         sessionId: item.session_id, turnIndex: item.turn_index,
       })}>{say("查看原话", "Open conversation")} <ArrowUpRight size={14} /></button>
         : <span>{say("原文暂时无法核对", "Original unavailable")}</span>}
-      {!draft && <button type="button" onClick={edit} disabled={saving}><NotePencil size={15} />
+      {!editing && <button type="button" onClick={edit} disabled={saving}><NotePencil size={15} />
         {feedback ? say("修改看法", "Edit my take") : say("补充或纠正", "Add my take")}</button>}
-      {!draft && feedback && <button type="button" onClick={() => submit(true)} disabled={saving}>
+      {!editing && feedback && <button type="button" onClick={() => submit(true)} disabled={saving}>
         <History size={14} />{say("撤销", "Undo")}</button>}
       {notice && <span role="status">{notice}</span>}
     </div>
-    {draft && <form className="observation-edit" onSubmit={event => { event.preventDefault(); submit(false); }}>
-      <fieldset disabled={saving}>
+    <div className="portrait-reveal" inert={!editing || undefined}>
+    <div>{draft && <form className="observation-edit" onSubmit={event => { event.preventDefault(); submit(false); }}>
+      <fieldset disabled={saving || !editing}>
         <legend>{say("你怎么看这次经历？", "How do you see this moment?")}</legend>
         <div className="observation-choices">{Object.entries(views).map(([view, names]) =>
           <button key={view} type="button" aria-pressed={draft.view === view} onClick={() => setDraft({ ...draft, view })}>
@@ -77,40 +81,44 @@ function Evidence({ item, earlier = false, date, zh, revision, onSave, onReload,
           placeholder={say("也可以说说，当时你是怎么想的（选填）", "What were you thinking at the time? (optional)")}
           onChange={event => setDraft({ ...draft, note: event.target.value })} />
         <div className="observation-actions"><span>{say("仅自己可见，不会发给模型", "Only on this device. Never sent to a model.")}</span>
-          <button type="button" onClick={() => { setDraft(null); setError(""); }}>{say("取消", "Cancel")}</button>
+          <button type="button" onClick={() => { setEditing(false); setError(""); }}>{say("取消", "Cancel")}</button>
           <button className="observation-commit" disabled={!draft.view || error === "conflict"} type="submit">
             {saving ? say("保存中…", "Saving…") : say("保存", "Save")}</button>
         </div>
       </fieldset>
-    </form>}
+    </form>}</div>
+    </div>
     {error && <div role="alert" className="observation-actions">{error === "conflict" ? <>
       {say("这条观察有了新版本，未覆盖已有内容。", "This observation changed. Your edit was not applied.")}
-      <button type="button" onClick={() => { setDraft(null); setError(""); onReload(); }}>{say("查看新版", "Reload")}</button>
+      <button type="button" onClick={() => { setEditing(false); setError(""); onReload(); }}>{say("查看新版", "Reload")}</button>
     </> : say("保存失败，请重试。", "Could not save. Please try again.")}</div>}
   </article>;
 }
 
-export default function ObservationTimeline({ entries, angle, ...props }) {
+export default function ObservationTimeline({ entries, angle, historical, ...props }) {
   const { zh } = props;
   const [Icon, cn, en] = angle;
   const [item, ...past] = entries;
-  return <details className="observation-moment">
-    <summary>
+  return <ImpressionSheet title={<><Icon size={21} />{zh ? cn : en}</>} lead={item.impression}
+    onOpenSource={props.onOpenSource} trigger={<button type="button" className="observation-moment">
+    <span className="observation-face">
       <span className="observation-angle"><Icon size={16} aria-hidden="true" />{zh ? cn : en}</span>
       <span className="observation-impression">
+        {historical && <b>{zh ? "过往观察" : "Previous observation"} · </b>}
         {item.feedback
           ? <><b>{zh ? "我的看法" : "My take"} · {label(item, zh)}</b>{item.feedback.note && " " + item.feedback.note}</>
           : item.impression}
         {entries.length > 1 && <small><History size={13} />{zh ? entries.length + " 次经历" : entries.length + " moments"}</small>}
       </span>
       <ChevronDown size={15} aria-hidden="true" />
-    </summary>
-    <div className="observation-evidence">
-      <Evidence key={identity(item)} item={item} {...props} />
+    </span>
+    </button>}>
+    {openSource => <div className="observation-evidence">
+      <Evidence key={identity(item)} item={item} {...props} onOpenSource={openSource} />
       {!!past.length && <details className="observation-past">
         <summary><History size={14} />{zh ? "对照其他经历" : "Compare moments"}<ChevronDown size={14} /></summary>
-        {past.map(entry => <Evidence earlier key={identity(entry)} item={entry} {...props} />)}
+        {past.map(entry => <Evidence earlier key={identity(entry)} item={entry} {...props} onOpenSource={openSource} />)}
       </details>}
-    </div>
-  </details>;
+    </div>}
+  </ImpressionSheet>;
 }

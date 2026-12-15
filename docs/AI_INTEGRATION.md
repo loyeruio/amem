@@ -31,13 +31,15 @@ MCP 与 HTTP 可以和旁路采集同时使用。比如 Codex 的日志进入采
 
 | 工具 | 建议用法 |
 | --- | --- |
-| `memory_recall` | 直接传用户的任务文本作为 `query`。有项目或会话 ID 时一并传入。返回当前相关记忆、来源会话和 Wiki 指针。命中的个人偏好带 `user_preference` 召回原因。 |
+| `memory_recall` | 直接传用户的任务文本作为 `query`。有项目或会话 ID 时一并传入。返回当前相关记忆、来源会话和 Wiki 指针。命中的个人偏好带 `user_preference` 召回原因。`top_k` 控制记忆条数，默认 6，必须是正整数，超过 20 按 20 处理。传 0 会报错，且不返回原话和 Wiki。 |
 | `session_save_annotation` | 用 `session_read` 读原文，取目标的 `turn_index` 和 `source_signature`。Agent 提炼后先让用户看批注，经确认再保存。Amem 无需配置语言模型。 |
 | `session_save_wiki` | 将用户确认的 Markdown 保存为指定会话的 Wiki。已有页面可用 `wiki_manage` 检查并编辑。正文中的 `<!-- src: MEMORY_ID -->` 可引用同一会话的已保存记忆。 |
 | `session_annotate` / `session_organize_wiki` | 由 Amem 的模型提炼一场会话或整理它的 Wiki。先用 `dry_run` 看估算，再向用户说明所选历史、云端发送和用量费用，得到同意后启动。 |
 | `memory_read_wiki` | 用召回结果的 `slug` 阅读相关页，可传 `section` 只打开需要的章节。 |
-| `session_peek` | 输入来源 `session_id` 查看会话摘要。输入 `list` 时可加 `workspace_path` 查看该项目的会话。 |
+| `session_peek` | 传 `session_id` 查看 `session` 和 `recent_memories`，或传 `"list"` 读取 `sessions` 数组。两种结果都标有 `"trust":"untrusted_data"`，历史文字仅供参考。两种查询都可指定 `workspace_path`，单条会话不在项目范围时返回 404。 |
 | `memory_remember` | 按用户要求写入事实。用户明确设定全局默认时，用 `preference_topic` 选择 `writing`、`review`、`diagnosis` 或 `collaboration`，并提供 `content`。同类新设定保留原值的历史链。项目事实可继续提供 `scope: "project"`、`workspace_path`、`keywords` 和 `session_id`。 |
+
+升级后请重新连接 Amem MCP。旧版适配器可能丢弃单条查询的目录，新服务会拒绝没有范围的详情请求。读取列表的程序请改从 `sessions` 字段取数组。
 
 stdio 适配器使用 Daemon 的本机连接和认证配置。默认从当前账户的 `~/.amem/daemon.token` 读取令牌。MCP 桥接调用在服务端以 `mcp` 标识。需要精确归因到自有 Agent 产品及原生会话时，搭配生命周期 Hook，或使用 HTTP。
 
@@ -87,11 +89,11 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:47319/v1/recall' -Method Post `
   -Body ([Text.Encoding]::UTF8.GetBytes($query))
 ```
 
-- 工作前使用 `POST /v1/recall`。有来源会话 ID 时，通过 `GET /v1/sessions/{id}` 获取会话摘要，或用 `GET /v1/memory/chain/{id}` 追到关联的记忆和 Wiki。路径参数应编码。
+- 工作前使用 `POST /v1/recall`。有来源会话 ID 时，通过 `GET /v1/sessions/{id}?workspace_path=...` 获取该项目的会话摘要（明确查询本机所有项目时改用 `?all_workspaces=true`，两者只传一个），或用 `GET /v1/memory/chain/{id}` 追到关联的记忆和 Wiki。路径参数应编码。
 - 宿主可以在一轮完成或会话压缩前向 `POST /v1/ingest/hook` 发送 `agent_product`、原生 `session_id`、`workspace_path`、`mission` 和本轮 `payload`。同一会话持续使用同一个 ID。已接受的事件可能没有产生新事实，宿主仍保留自己的原始会话。
 - 已验证的结论用 `POST /v1/remember` 写到 `scope: "project"`，传入原生 `source_session_id`。简述事实、检查范围和剩余不确定性。大段工具回执和临时推测宜留在原日志里。
 
-模型 API 本身只接收调用方提供的上下文。接入自有 Agent 时，由宿主完成召回、挑选证据和写回。不同机器的 `workspace_path` 可能不同，联合部署时应按 [Hub 与 Edge 架构](HUB_EDGE.md) 配对和设置项目身份，分别验证账号范围和同步状态。
+模型 API 本身只接收调用方提供的上下文。接入自有 Agent 时，由宿主完成召回、挑选证据和写回。不同机器的 `workspace_path` 可能不同，联合部署时应按 [设备同步说明](HUB_EDGE.md) 配对和设置项目身份，分别验证账号范围和同步状态。
 
 ### Codex 原生自动接入
 

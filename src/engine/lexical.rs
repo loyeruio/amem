@@ -93,21 +93,6 @@ impl LexicalIndex {
         }
     }
 
-    pub(crate) fn replace_memory_text(&mut self, node: NodeRef, previous: &str, replacement: &str) {
-        if let Some(length) = self.lengths.remove(&node) {
-            self.total_length -= u64::from(length);
-            for (term, _) in analyze(previous, MAX_DOCUMENT_CHARS) {
-                if let std::collections::hash_map::Entry::Occupied(mut item) = self.postings.entry(term) {
-                    item.get_mut().retain(|posting| posting.node != node);
-                    if item.get().is_empty() {
-                        item.remove();
-                    }
-                }
-            }
-        }
-        self.insert(node, &[replacement]);
-    }
-
     /// Eligibility is resolved against the current graph before ranking, including validity windows.
     pub fn search(
         &self,

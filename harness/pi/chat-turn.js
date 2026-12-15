@@ -1,3 +1,4 @@
+import { connectModel } from "./connect.js";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Agent } from "@mariozechner/pi-agent-core";
@@ -30,7 +31,7 @@ if (bridge) {
     gatewayFailure = undefined;
     let response;
     try {
-      response = await fetchRequest(...args);
+      response = await connectModel(fetchRequest, ...args);
     } catch (error) {
       gatewayFailure = "PI_MODEL_CONNECTION";
       throw error;

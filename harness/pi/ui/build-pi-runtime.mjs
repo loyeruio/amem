@@ -6,7 +6,6 @@ const path = (name) => fileURLToPath(new URL(name, import.meta.url));
 await build({
   entryPoints: [path("../chat-turn.js")],
   outfile: path("./dist/pi-runtime.mjs"),
-  nodePaths: [path("./node_modules")],
   platform: "node",
   target: "node22",
   format: "esm",
@@ -15,6 +14,13 @@ await build({
   plugins: [{
     name: "amem-openai-runtime",
     setup(builder) {
+      // chat-turn lives above this package. Resolve its dependencies against the UI lockfile,
+      // even on a developer machine with an independent harness/pi/node_modules.
+      builder.onResolve({ filter: /^@mariozechner\// }, (args) => {
+        if (args.importer === path("../chat-turn.js")) {
+          return builder.resolve(args.path, { kind: args.kind, resolveDir: path("./") });
+        }
+      });
       // chat-turn supplies the OpenAI-compatible transport explicitly.
       builder.onResolve({ filter: /register-builtins\.js$/ }, args => {
         if (args.importer.includes("@mariozechner")) {

@@ -20,6 +20,7 @@ use crate::engine::spreading::duplex_recall;
 use crate::hub::edge::{self, EdgeLink};
 use crate::protocol::types::*;
 use crate::quality::{omit_context, redact};
+use crate::storage::overview::PassageQuery;
 use crate::storage::sqlite::{MemoryInput, SqliteStore};
 use crate::wiki::parser::extract_section;
 use crate::wiki::watcher::{spawn_wiki_watcher, sync_wiki_directory};
@@ -55,7 +56,7 @@ pub struct AppState {
 }
 
 pub async fn run_daemon(cfg: AppConfig) -> Result<()> {
-    run_local(cfg, None, None, false).await
+    run_local(cfg, None, None).await
 }
 
 async fn maintain_personal_search_index(state: AppState) {
@@ -76,7 +77,7 @@ async fn maintain_personal_search_index(state: AppState) {
     }
 }
 
-pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: Option<crate::personal::Runtime>, enable_ota: bool) -> Result<()> {
+pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: Option<crate::personal::Runtime>) -> Result<()> {
     // Reject a duplicate start before spawning collectors or starting replication.
     let addr = format!("{}:{}", cfg.daemon.host, cfg.daemon.port);
     let listener = tokio::net::TcpListener::bind((cfg.daemon.host.as_str(), cfg.daemon.port)).await?;
@@ -84,6 +85,7 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
     let mut store = SqliteStore::open(&db_path())?;
     if let Some(runtime) = &personal {
         store.projects = runtime.project_index();
+        store.roles.seed(&cfg);
         store.evidence_dir = Some(db_path().with_extension("evidence"));
     }
     let sync = link.map(|link| edge::setup(&link).map(|(replication, allowed)| (link, replication, allowed))).transpose()?;
@@ -122,7 +124,7 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
         prompts,
     );
     if let Some((link, replication, allowed)) = sync {
-        tokio::spawn(edge::sync(link, replication, allowed, state.clone(), enable_ota));
+        tokio::spawn(edge::sync(link, replication, allowed, state.clone()));
     }
 
     // Personal search keeps its vector index up to date independently of Wiki organization.
@@ -232,28 +234,6 @@ pub(crate) async fn run_local(cfg: AppConfig, link: Option<EdgeLink>, personal: 
     Ok(())
 }
 
-pub fn hub_data_routes() -> Router<AppState> {
-    Router::new()
-        .route("/v1/chat", post(desk::chat))
-        .route("/v1/memory/chain", get(desk::overview))
-        .route("/v1/memory/chain/:id", get(desk::session))
-        .route("/v1/memory/history/:id", get(desk::history))
-        .route("/v1/health", get(handle_health))
-        .route("/v1/recall", post(handle_recall))
-        .route("/v1/recall/traces", get(handle_recall_traces))
-        .route("/v1/events/stream", get(handle_event_stream))
-        .route("/v1/remember", post(handle_remember))
-        .route("/v1/memories/:id", get(handle_editable_memory).patch(handle_update_memory).delete(handle_delete_memory))
-        .route("/v1/reinforce", post(handle_reinforce))
-        .route("/v1/sessions", get(handle_list_sessions))
-        .route("/v1/sessions/:id", get(handle_peek_session))
-        .route("/v1/wiki", get(handle_list_wikis))
-        .route("/v1/wiki-library", get(super::wiki_browser::library))
-        .route("/v1/wiki-document", get(super::wiki_browser::document))
-        .route("/v1/wiki/*slug", get(handle_read_wiki).patch(crate::wiki::editor::update).delete(crate::wiki::editor::delete))
-        .route("/v1/consolidate", post(handle_consolidate))
-}
-
 async fn handle_pi_sessions() -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let output = tokio::time::timeout(Duration::from_secs(8), Command::new("node")
         .arg("list-sessions.js")
@@ -302,6 +282,9 @@ async fn handle_recall(
     State(state): State<AppState>,
     Json(req): Json<RecallRequest>,
 ) -> std::result::Result<Json<DuplexRecallResponse>, (StatusCode, String)> {
+    if req.top_k == 0 {
+        return Err((StatusCode::BAD_REQUEST, "top_k must be at least 1".into()));
+    }
     let (response, _) = observed_recall(&state, &req).await.map_err(internal_err)?;
     Ok(Json(response))
 }
@@ -365,22 +348,50 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
     )
     .await?;
     if req.include_session_excerpt {
-        outcome.response.session_excerpts = recall_session_excerpts(state, req, &outcome.response.memory_hits)?;
-        if outcome.response.session_excerpts.is_empty()
-            && (req.workspace_path.as_deref().is_some_and(|path| !path.trim().is_empty())
-                || req.session_id.is_some() || req.source_agent == "observatory")
+        let plan = PassageQuery::new(&req.query);
+        let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
+        let purpose = crate::storage::overview::asks_purpose(&req.query);
+        if !(workspace.is_some() && purpose) && (workspace.is_some() || req.session_id.is_none()) {
+            outcome.response.session_excerpts = recall_session_excerpts(state, req, &plan, &outcome.response.memory_hits)?;
+        }
+        let mcp = req.source_agent == "mcp";
+        let handoff = outcome.response.memory_hits.iter()
+            .any(|h| h.triggered_by.iter().any(|reason| reason == "project_handoff"));
+        let compare = mcp && !handoff && plan.probes().is_some();
+        if (outcome.response.session_excerpts.is_empty() || compare)
+            && (workspace.is_some() || req.session_id.is_some() || mcp || req.source_agent == "observatory")
         {
-            let workspace = req.workspace_path.as_deref().filter(|path| !path.trim().is_empty());
             let exact_session = req.session_id.as_deref().filter(|_| workspace.is_none());
             let scope = state.store.projects.scope(workspace);
+            let mut sources = Vec::new();
             for path in scope.paths.iter().map(|s| Some(s.as_str())).chain(workspace.is_none().then_some(None)) {
-                let remaining = 4 - outcome.response.session_excerpts.len();
-                if remaining == 0 { break; }
-                outcome.response.session_excerpts.extend(state.store.raw_session_matches(&req.query, path, exact_session)?
-                    .into_iter()
-                    .filter(|entry| scope.allows_path(entry.workspace_path.as_deref()))
-                    .filter(|entry| super::transcript::local_source(state, &entry.session_id).is_some())
-                    .take(remaining));
+                for (entry, turn) in state.store.source_passages(&req.query, &plan, path, exact_session)? {
+                    if !scope.allows_path(entry.workspace_path.as_deref()) { continue; }
+                    let Some(source) = super::transcript::local_source(state, &entry.session_id) else { continue };
+                    sources.push((plan.score(&entry.rolling_digest), entry, turn, source));
+                }
+            }
+            sources.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+            if let Some(&(best, ..)) = sources.first() {
+                let excerpts = &mut outcome.response.session_excerpts;
+                // Only displace a cited digest when direct evidence is at least as strong.
+                if excerpts.iter().all(|s| plan.score(&s.rolling_digest) <= best) {
+                    *excerpts = sources.into_iter().take(4).map(|(_, mut entry, turn, (adapter, path))| {
+                        if let Some(index) = turn.filter(|_| mcp) {
+                            super::transcript::append_reply(&mut entry, index, &adapter, &path);
+                        }
+                        entry
+                    }).collect();
+                }
+                if plan.probes().is_some() && !purpose {
+                    // Keep non-lexical evidence and explicit preferences. A common
+                    // phrase alone should not outweigh several matching details.
+                    let minimum = if compare { best.min(12).div_ceil(2).max(1) } else { 1 };
+                    outcome.response.memory_hits.retain(|h| h.scope != "project"
+                        || h.triggered_by.as_slice() != ["lexical"]
+                        || plan.score(&h.compact_line) >= minimum);
+                    outcome.trace.memory_hits.clone_from(&outcome.response.memory_hits);
+                }
             }
         }
     }
@@ -399,7 +410,7 @@ pub(crate) async fn observed_recall(state: &AppState, req: &RecallRequest) -> Re
     Ok((outcome.response, trace_id))
 }
 
-fn recall_session_excerpts(state: &AppState, req: &RecallRequest, hits: &[MemoryHit]) -> Result<Vec<SessionSummary>> {
+fn recall_session_excerpts(state: &AppState, req: &RecallRequest, plan: &PassageQuery, hits: &[MemoryHit]) -> Result<Vec<SessionSummary>> {
     let scoped_workspace = state.store.projects.scope(req.workspace_path.as_deref());
     let hits = hits.iter()
         .filter(|hit| !hit.triggered_by.iter().any(|reason| reason == "user_preference"))
@@ -417,16 +428,26 @@ fn recall_session_excerpts(state: &AppState, req: &RecallRequest, hits: &[Memory
         if !scoped_workspace.allows_path(session.workspace_path.as_deref())
             || (scoped_workspace.hashes.is_empty() && session.workspace_path.is_some() && hit.scope != "project")
             || req.session_id.as_deref() == Some(session.session_id.as_str())
-            || !seen.insert(session.session_id.clone())
+            || seen.contains(&session.session_id)
         {
             continue;
         }
         session.mission = redact(super::continuation::task_mission(&session.mission)).chars().take(180).collect();
         session.rolling_digest = crate::quality::session_digest(super::continuation::recorded_progress(&session.rolling_digest))
             .map(|text| text.chars().take(300).collect()).unwrap_or_default();
-        if session.rolling_digest.is_empty() {
+        // For a handoff the scoped lookup already matched the requested
+        // mission title. The progress itself rarely repeats that title.
+        let handoff = hit.triggered_by.iter().any(|reason| reason == "project_handoff");
+        if !crate::storage::overview::useful(&session.rolling_digest, &req.query)
+            || (!handoff && plan.score(&session.rolling_digest) == 0) {
+            // The hit already carries source_session_id. Do not spend an
+            // excerpt slot on an unrelated or absent progress report.
             continue;
         }
+        if !handoff && plan.score(&session.mission) == 0 {
+            session.mission.clear();
+        }
+        seen.insert(session.session_id.clone());
         excerpts.push(session);
         if excerpts.len() == 3 { break; }
     }
@@ -827,6 +848,10 @@ pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, o
         req.importance = 0.75;
         req.keywords = vec![topic.cue().into()];
     }
+    req.content = redact(&req.content).into_owned();
+    for field in [&mut req.context, &mut req.gotcha].into_iter().flatten().chain(req.keywords.iter_mut()) {
+        *field = redact(field).into_owned();
+    }
     let mut kws = req.keywords.clone();
     if kws.is_empty() {
         kws = extract_fallback_keywords(&req.content, 5);
@@ -849,10 +874,20 @@ pub(crate) fn remember_with_policy(state: &AppState, mut req: RememberRequest, o
         }, only_if_unset).map_err(internal_err)?
             .ok_or((StatusCode::CONFLICT, "已有生效偏好，需要用户明确更新。".into()))?
     } else {
+        let raw = if req.ingest_mode == "explicit" {
+            crate::storage::sqlite::memory_body::MemoryBody {
+                full_content: req.content,
+                context: req.context,
+                gotcha: req.gotcha,
+                incomplete_fields: vec![],
+            }.encode().map_err(internal_err)?
+        } else {
+            req.content
+        };
         state.store.insert_memory_with_cues(
             &code,
             &line,
-            &req.content,
+            &raw,
             &req.scope,
             req.workspace_path.as_deref(),
             &req.source_agent,
@@ -1018,6 +1053,18 @@ async fn handle_reinforce(
 #[derive(Deserialize)]
 struct SessionListQuery {
     workspace_path: Option<String>,
+    #[serde(default)]
+    all_workspaces: bool,
+}
+
+impl SessionListQuery {
+    fn workspace(&self) -> std::result::Result<Option<&str>, (StatusCode, String)> {
+        let path = self.workspace_path.as_deref().map(str::trim);
+        if path.is_some_and(|p| p.is_empty() || p.len() > 2048 || self.all_workspaces) {
+            return Err((StatusCode::BAD_REQUEST, "Invalid or conflicting workspace_path".into()));
+        }
+        Ok(path)
+    }
 }
 
 async fn handle_list_sessions(
@@ -1026,7 +1073,7 @@ async fn handle_list_sessions(
 ) -> std::result::Result<Json<Vec<SessionSummary>>, (StatusCode, String)> {
     state
         .store
-        .list_sessions(q.workspace_path.as_deref(), None, 20)
+        .list_sessions(q.workspace()?, None, 20)
         .map(Json)
         .map_err(internal_err)
 }
@@ -1034,11 +1081,30 @@ async fn handle_list_sessions(
 async fn handle_peek_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    Query(q): Query<SessionListQuery>,
 ) -> std::result::Result<Json<SessionDetailResponse>, (StatusCode, String)> {
-    match state.store.get_session_detail(&id).map_err(internal_err)? {
-        Some(detail) => Ok(Json(detail)),
-        None => Err((StatusCode::NOT_FOUND, format!("session not found: {}", id))),
+    let workspace = q.workspace()?;
+    if workspace.is_none() && !q.all_workspaces {
+        return Err((StatusCode::BAD_REQUEST,
+            "Missing session scope. Reconnect the Amem MCP server or pass workspace_path or all_workspaces=true.".into()));
     }
+    let missing = || (StatusCode::NOT_FOUND, "Session not found".to_owned());
+    let scope = workspace.map(|path| state.store.projects.scope(Some(path)));
+    if let Some(scope) = &scope {
+        state.store.context_member(scope, &id).map_err(internal_err)?.ok_or_else(missing)?;
+    }
+    let mut detail = state.store.get_session_detail(&id).map_err(internal_err)?.ok_or_else(missing)?;
+    if let Some(scope) = scope {
+        // Check the retrieved row as well in case the source moved between reads.
+        if !scope.allows_path(detail.session.workspace_path.as_deref()) {
+            return Err(missing());
+        }
+        detail.recent_memories.retain(|m| match m.workspace_path.as_deref() {
+            Some(path) => scope.allows_path(Some(path)),
+            None => m.scope != "project",
+        });
+    }
+    Ok(Json(detail))
 }
 
 async fn handle_list_wikis(
@@ -1074,7 +1140,10 @@ async fn handle_read_wiki(
 
     let revision = crate::config::sha256_hex(&raw);
     let content = match q.section.as_deref() {
-        Some(sec) => extract_section(&raw, sec).unwrap_or(raw),
+        Some(sec) => extract_section(&raw, sec).ok_or_else(|| (
+            StatusCode::NOT_FOUND,
+            "Wiki section not found. Use the exact heading or omit section to request the full page.".to_owned(),
+        ))?,
         None => raw,
     };
 

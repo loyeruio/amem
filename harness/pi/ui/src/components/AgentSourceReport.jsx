@@ -21,6 +21,12 @@ const clients = [
   { value: "claude-code", label: "Claude Code" },
   { value: "cursor", label: "Cursor" },
   { value: "gemini-cli", label: "Gemini CLI" },
+  { value: "antigravity", label: "Antigravity" },
+  { value: "workbuddy", label: "WorkBuddy" },
+  { value: "cline", label: "Cline · VS Code" },
+  { value: "roo-code", label: "Roo Code · VS Code" },
+  { value: "trae", label: "TRAE" },
+  { value: "other", label: "MCP · JSON" },
 ];
 
 // Keep the launcher's quoting, config, port and data directory intact. Don't guess
@@ -56,41 +62,85 @@ function CopyAction({ label, text, messages }) {
   </>;
 }
 
-export function McpSetup({ installCommand, inDialog = false }) {
+export function McpSetup({ installCommand, setup, inDialog = false }) {
   const { t, language } = useT();
+  const zh = language === "zh-CN";
   const messages = (guides[language] ?? guides.en).mcp;
   const [target, setTarget] = useState("codex");
-  const [mode, setMode] = useState("preview");
+  const [mode, setMode] = useState("install");
+  const [compact, setCompact] = useState(false);
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const destination = setup?.mcp_clients?.[target];
   const preview = mode === "preview";
   const command = targetCommand(installCommand, target, preview);
+  const manual = target === "other" || mode === "json";
+  const direct = destination && mode === "install" && !manual;
+  const config = setup?.mcp_config;
+  const entry = config?.mcpServers?.["amem-personal"];
+  const snippet = entry && JSON.stringify({ mcpServers: { "amem-personal": {
+    ...entry, args: compact ? [...entry.args, "--compact"] : entry.args,
+  } } }, null, 2);
+  const text = manual ? snippet : command && command + (compact ? " --compact" : "");
+  const connect = async () => {
+    setBusy(true);
+    try {
+      const result = await daemonRequest("/v1/personal/mcp-install", {
+        method: "POST", body: { client: target, compact, destination },
+      });
+      setStatus(result.changed ? (zh ? "已写入，请重连。" : "Saved. Reconnect to load the tools.")
+        : (zh ? "配置已一致，请重连。" : "Already configured. Reconnect to load the tools."));
+    } catch {
+      setStatus(zh ? "未能合并。检查配置文件和同名服务，可用预览命令查看原因。" :
+        "Could not merge. Check the file or duplicate server using Preview.");
+    } finally { setBusy(false); }
+  };
   return <div className="mcp-setup">
-    {command ? <>
-      <div className="mcp-options">
-        <OptionMenu label={messages.agent} value={target} menuClassName={inDialog ? "dialog-option-list" : ""}
-          options={[...clients, { value: "all", label: messages.all }]}
-          onChange={(agent) => { setTarget(agent); setMode("preview"); }} />
-        <SegmentedControl label={messages.mode} value={mode} onChange={setMode}
-          items={[{ value: "preview", label: messages.preview }, { value: "install", label: messages.install }]} />
+    <div className="mcp-options">
+      <OptionMenu label={messages.agent} value={target} menuClassName={inDialog ? "dialog-option-list" : ""}
+        options={[...clients, { value: "all", label: messages.all }]} disabled={busy}
+        onChange={(agent) => { setTarget(agent); setStatus(""); setMode(agent === "other" ? "json" : "install"); }} />
+      {target !== "other" && <SegmentedControl label={messages.mode} value={mode} onChange={value => { setMode(value); setStatus(""); }}
+        items={[{ value: "install", label: zh ? "接入" : "Install" },
+          ...(destination ? [{ value: "command", label: zh ? "命令" : "CLI" }] : []),
+          { value: "preview", label: zh ? "预览" : "Preview" },
+          ...(["codex", "all"].includes(target) ? [] : [{ value: "json", label: "JSON" }])]} />}
+    </div>
+    <label className="mcp-compact"><input type="checkbox" checked={compact} disabled={busy}
+      onChange={(e) => { setCompact(e.target.checked); setStatus(""); }} />
+      {zh ? "精简模式 · 只提供 9 个常用工具，含查原文、批注和印象卡" : "Compact · 9 tools for lookup, notes and impressions"}</label>
+    {direct && <div className="mcp-line mcp-direct">
+      <div className="mcp-command">
+        <strong>{zh ? "合并到本机配置" : "Merge into local config"}</strong>
+        <code>{destination}</code>
       </div>
+      <button type="button" className="primary-button" disabled={busy} onClick={connect}>
+        {zh ? "写入配置" : "Save to client"}</button>
+    </div>}
+    {status && <p role="status">{status}</p>}
+    {!direct && (text ? <>
       <div className="mcp-line guide-command" data-deck-native-scroll>
         <div className="mcp-command">
-          <code><span>amem install-mcp</span> <span>{target}{preview && " --dry-run"}</span></code>
-          <details key={target + mode}><summary>{messages.full}</summary>
-            <pre data-deck-native-scroll><code>{command}</code></pre>
-          </details>
+          {manual ? <pre data-deck-native-scroll><code>{text}</code></pre> : <>
+            <code>amem install-mcp {target}{compact && " --compact"}{preview && " --dry-run"}</code>
+            <details key={target + mode}><summary>{messages.full}</summary>
+              <pre data-deck-native-scroll><code>{text}</code></pre>
+            </details>
+          </>}
         </div>
-        <CopyAction label={t("Copy command")} text={command} messages={messages} />
+        <CopyAction label={manual ? (zh ? "复制 JSON" : "Copy JSON") : t("Copy command")} text={text} messages={messages} />
       </div>
-      <p>{preview ? messages.previewHint : messages.installHint} {command.startsWith("& ") && messages.shell}</p>
-    </> : <p role="status">{installCommand === undefined ? t("Loading personal settings…") : messages.unavailable}</p>}
-    <strong>{messages.verify}</strong>
+      <p>{manual ? (zh ? "在客户端 MCP 设置中合并 mcpServers，保留其他服务。" : "Merge mcpServers into the client’s MCP settings. Keep other servers.")
+        : preview ? messages.previewHint : messages.installHint} {!manual && command?.startsWith("& ") && messages.shell}</p>
+    </> : <p role="status">{installCommand === undefined ? t("Loading personal settings…") : messages.unavailable}</p>)}
+    <strong className="mcp-reconnect">{zh ? "重连 MCP 或重开客户端，在新对话里验证" : "Reconnect MCP or restart the client, then verify in a new chat"}</strong>
     <div className="mcp-line mcp-example" data-deck-native-scroll><span>{messages.request}</span>
       <CopyAction label={messages.copyRequest} text={messages.request} messages={messages} />
     </div>
   </div>;
 }
 
-export default function AgentSourceReport({ revision, installCommand }) {
+export default function AgentSourceReport({ revision, installCommand, setup, showSetup }) {
   const { t, language } = useT();
   const mcp = (guides[language] ?? guides.en).mcp;
   const [report, setReport] = useState(null);
@@ -146,11 +196,11 @@ export default function AgentSourceReport({ revision, installCommand }) {
     </li>;
   };
   return <section className="source-report" aria-label={t("Local Agent sources")}>
-    <details className="source-mcp">
+    <details className="source-mcp" open={showSetup || undefined}>
       <summary><Terminal size={18} aria-hidden="true" /><strong>{mcp.title}</strong><span>{mcp.hint}</span>
         <ChevronDown size={15} aria-hidden="true" /></summary>
       <p>{mcp.distinction}</p>
-      <McpSetup installCommand={installCommand} inDialog />
+      <McpSetup installCommand={installCommand} setup={setup} inDialog />
     </details>
     <div className="source-report-heading"><h3>{t("Local Agent sources")}</h3>
       <button type="button" className="secondary-button" disabled={!report && !failed}

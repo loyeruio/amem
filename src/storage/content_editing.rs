@@ -1,3 +1,4 @@
+use super::memory_body::MemoryBody;
 use super::{SqliteStore, TurnAnnotation, TURN_ANNOTATION_PREFIX};
 use crate::config::now_ts;
 use crate::engine::compressor::{format_compact_line, extract_fallback_keywords};
@@ -12,18 +13,23 @@ pub(crate) struct EditableMemory {
     pub(crate) line: String,
     pub(crate) note_text: Option<String>,
     pub(crate) revision: String,
+    #[serde(flatten)]
+    body: Option<MemoryBody>,
 }
 
 impl SqliteStore {
     pub(crate) fn editable_memory(&self, id: &str) -> Result<Option<EditableMemory>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         Ok(conn.query_row(
-            "SELECT compact_line,raw_content FROM memories WHERE id=?1 AND status!='archived'", [id], |row| {
+            "SELECT compact_line,raw_content,ingest_mode FROM memories WHERE id=?1 AND status!='archived'", [id], |row| {
                 let line: String = row.get(0)?;
                 let raw: Option<String> = row.get(1)?;
                 let note_text = raw.as_deref().and_then(TurnAnnotation::from_raw).map(|note| note.text);
-                let revision = memory_revision(&line, note_text.as_deref());
-                Ok(EditableMemory { line, note_text, revision })
+                let revision = memory_revision(&line, note_text.as_deref().or(MemoryBody::encoded(raw.as_deref())));
+                let body = if note_text.is_none() && row.get::<_,String>(2)?=="explicit" {
+                    MemoryBody::read(&line,raw.as_deref())
+                } else { None };
+                Ok(EditableMemory { line: redact(&line).into_owned(), note_text:note_text.map(|s|redact(&s).into_owned()), revision, body })
             },
         ).optional()?)
     }
@@ -32,30 +38,39 @@ impl SqliteStore {
         let mut conn = self.conn.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction()?;
         let current = tx.query_row(
-            "SELECT compact_code,compact_line,raw_content,scope,workspace_hash FROM memories WHERE id=?1 AND status!='archived'", [id],
+            "SELECT compact_code,compact_line,raw_content,scope,workspace_hash,ingest_mode FROM memories WHERE id=?1 AND status!='archived'", [id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?,
-                row.get::<_,String>(3)?, row.get::<_,Option<String>>(4)?)),
+                row.get::<_,String>(3)?, row.get::<_,Option<String>>(4)?,row.get::<_,String>(5)?)),
         ).optional()?;
-        let Some((code, old_line, raw, scope, workspace)) = current else { return Ok(false) };
+        let Some((code, old_line, raw, scope, workspace, mode)) = current else { return Ok(false) };
         let mut note = raw.as_deref().and_then(TurnAnnotation::from_raw);
-        if memory_revision(&old_line, note.as_ref().map(|note| note.text.as_str())) != edit.expected_revision {
+        if memory_revision(&old_line, note.as_ref().map(|note| note.text.as_str()).or(MemoryBody::encoded(raw.as_deref()))) != edit.expected_revision {
             return Ok(false);
         }
         let old_text = note.as_ref().map(|n| n.text.clone());
         let text = redact(edit.text.trim()).into_owned();
         let clean = |text: &str| redact(text).replace(" | ", " ｜ ");
         let field = |prefix| old_line.split(" | ").skip(1).find_map(|part| part.strip_prefix(prefix));
-        let context = edit.context.as_deref().or_else(|| field("C:")).map(clean);
-        let gotcha = edit.gotcha.as_deref().or_else(|| field("G:")).map(clean);
+        let body = MemoryBody::read(&old_line,raw.as_deref()).filter(|_|mode=="explicit" && note.is_none());
+        let context = edit.context.as_deref().or_else(||body.as_ref()?.context.as_deref()).or_else(|| field("C:")).map(clean);
+        let gotcha = edit.gotcha.as_deref().or_else(||body.as_ref()?.gotcha.as_deref()).or_else(|| field("G:")).map(clean);
         let wiki = field("W:");
         let line = format_compact_line(&code, &clean(&text), context.as_deref(), gotcha.as_deref(), wiki);
         let new_raw = if let Some(note) = note.as_mut() {
             note.text.clone_from(&text);
             Some(format!("{TURN_ANNOTATION_PREFIX}{}", serde_json::to_string(note)?))
+        } else if mode=="explicit" {
+            let mut incomplete_fields = body.map(|b|b.incomplete_fields).unwrap_or_default();
+            incomplete_fields.retain(|key| match key.as_str() {
+                "context" => context.as_ref().is_some_and(|v|v.ends_with('…')),
+                "gotcha" => gotcha.as_ref().is_some_and(|v|v.ends_with('…')),
+                _ => text.ends_with('…'),
+            });
+            Some(MemoryBody { full_content:text.clone(),context,gotcha,incomplete_fields }.encode()?)
         } else { raw };
         let now = now_ts();
-        tx.execute("UPDATE memories SET compact_line=?2,raw_content=?3,updated_at=?4 WHERE id=?1",
-            params![id, line, new_raw, now])?;
+        tx.execute("UPDATE memories SET compact_line=?2,raw_content=?3,updated_at=?4,content_sha256=?5 WHERE id=?1",
+            params![id, line, new_raw, now,crate::config::sha256_hex(&format!("{id}:{line}"))])?;
         tx.execute("DELETE FROM memories_fts WHERE target_type='memory' AND target_id=?1", [id])?;
         tx.execute("INSERT INTO memories_fts VALUES ('memory',?1,?2)", params![id,
             crate::engine::lexical::index_body(&line, workspace.as_deref())])?;
@@ -67,7 +82,7 @@ impl SqliteStore {
                 OR (dst_type='cue' AND src_type='memory' AND src_id=?1))", [id])?;
             Self::index_memory_cues(&tx, id, &extract_fallback_keywords(&text, 5), now)?;
         }
-        let revision = memory_revision(&line, note.as_ref().map(|n| n.text.as_str()));
+        let revision = memory_revision(&line, note.as_ref().map(|n| n.text.as_str()).or(MemoryBody::encoded(new_raw.as_deref())));
         self.record_change("memory",id,Some((&scope,workspace.as_deref())), (&edit.expected_revision,old_text.as_deref().unwrap_or(&old_line)),
             (&revision,if note.is_some(){&text}else{&line}),edit.reason.as_deref(),edit.verification.as_deref())?;
         tx.commit()?;

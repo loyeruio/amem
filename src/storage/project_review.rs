@@ -17,6 +17,7 @@ const RECENT_PER_ROOT: usize = 64;
 pub(crate) struct Project {
     pub id: String,
     pub name: String,
+    #[serde(serialize_with = "crate::protocol::types::display_roots")]
     paths: Vec<String>,
     pub count: i64,
     at: i64,
@@ -26,8 +27,9 @@ pub(crate) struct Project {
 #[derive(Serialize)]
 pub(crate) struct Work {
     pub id: String,
-    agent: String,
-    title: String,
+    pub(crate) agent: String,
+    pub(crate) title: String,
+    background: bool,
     at: i64,
     pub progress: String,
 }
@@ -67,6 +69,46 @@ fn excerpt(text: &str, n: usize) -> String {
         .collect::<String>()
 }
 
+fn review_title(db: &rusqlite::Connection, id: &str, mission: &str) -> rusqlite::Result<String> {
+    if mission.starts_with("# Browser comments:") || mission.starts_with("# Files mentioned by the user:") {
+        return Ok(String::new());
+    }
+    let answer = crate::quality::mission_text(mission);
+    if !answer.is_empty() || !mission.starts_with("<send_user_message_question_reply>") {
+        return Ok(excerpt(&answer, 130));
+    }
+    // Old missions were truncated before whitespace folding. Use only an
+    // exact matching prefix from the same session, with indexed row lookups.
+    let mut stmt = db.prepare_cached(
+        "SELECT substr(body,1,131072) FROM session_turns_fts
+         WHERE rowid IN (SELECT rowid FROM transcript_search_rows WHERE session_id=?1
+                         ORDER BY turn_index DESC LIMIT 64)
+         AND substr(body,1,34) = substr(?2,1,34)",
+    )?;
+    let mut recovered = None;
+    for row in stmt.query_map(params![id, mission], |r| r.get::<_, String>(0))? {
+        let body = row?;
+        let prefix = body.chars().take(260).collect::<String>();
+        if prefix.split_whitespace().eq(mission.split_whitespace()) {
+            let title = excerpt(&crate::quality::answer_text(&body), 130);
+            if recovered.as_ref().is_some_and(|old| old != &title) {
+                return Ok(String::new());
+            }
+            recovered = Some(title);
+        }
+    }
+    Ok(recovered.unwrap_or_default())
+}
+
+// Never group by text. The optional expanded catalog keeps each log addressable.
+fn catalog_filter(background: bool) -> (&'static str, &'static str) {
+    if background {
+        ("s.session_id", "1")
+    } else {
+        ("CASE WHEN s.agent_product='codex' THEN 'thread:' || amem_thread(s.session_id) ELSE 'log:' || s.session_id END", crate::storage::chain::PRIMARY_SESSION)
+    }
+}
+
 impl SqliteStore {
     fn project_label(&self, key: &str, path: &str) -> (String, String) {
         if let Some(group) = self.projects.group(key) {
@@ -90,13 +132,20 @@ impl SqliteStore {
 
     // Catalog only. Never join every memory or parse a transcript on navigation.
     pub(crate) fn review_projects(&self) -> Result<Vec<Project>> {
+        self.review_catalog(true)
+    }
+
+    pub(crate) fn review_catalog(&self, background: bool) -> Result<Vec<Project>> {
+        let (identity,visible) = catalog_filter(background);
         let db = self.conn.lock().expect("sqlite lock poisoned");
-        let mut q = db.prepare(
-            "SELECT workspace_hash,MAX(workspace_path),COUNT(*),MAX(last_active_at)
-            FROM sessions WHERE workspace_hash IS NOT NULL AND workspace_path IS NOT NULL
+        let mut q = db.prepare(&format!(
+            "SELECT workspace_hash,MAX(workspace_path),COUNT(DISTINCT {identity}),MAX(last_active_at)
+            FROM sessions s WHERE workspace_hash IS NOT NULL AND workspace_path IS NOT NULL
             AND length(trim(workspace_path))>0 AND workspace_hash NOT LIKE 'repo:%'
+            AND {visible} AND {native}
             GROUP BY workspace_hash ORDER BY MAX(last_active_at) DESC",
-        )?;
+            native = crate::storage::chain::HAS_NATIVE_SESSION,
+        ))?;
         let mut projects = BTreeMap::new();
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
@@ -151,19 +200,29 @@ impl SqliteStore {
         }))
     }
 
-    pub(crate) fn review_page(&self, project: &Project, offset: usize) -> Result<Overview> {
+    pub(crate) fn review_page(&self, project: &Project, offset: usize, background: bool) -> Result<Overview> {
         let db = self.conn.lock().expect("sqlite lock poisoned");
         let keys = serde_json::to_string(&project.keys)?;
-        let mut stmt=db.prepare("SELECT session_id,agent_product,substr(COALESCE(mission,''),1,800),
-            last_active_at,substr(COALESCE(rolling_digest,''),1,1200) FROM sessions
+        let (identity,visible) = catalog_filter(background);
+        let mut stmt=db.prepare(&format!("WITH ranked AS (
+            SELECT s.session_id, s.last_active_at, ROW_NUMBER() OVER (
+                PARTITION BY s.workspace_hash,{identity} ORDER BY s.last_active_at DESC,s.session_id
+            ) AS position FROM sessions s
             WHERE workspace_hash IN (SELECT value FROM json_each(?1)) AND length(trim(workspace_path))>0
-            ORDER BY last_active_at DESC,session_id LIMIT ?2 OFFSET ?3")?;
+              AND {visible} AND {native}
+        ), page AS (SELECT session_id FROM ranked WHERE position=1
+            ORDER BY last_active_at DESC,session_id LIMIT ?2 OFFSET ?3)
+            SELECT s.session_id,s.agent_product,substr(COALESCE(s.mission,''),1,800),
+            s.last_active_at,substr(COALESCE(s.rolling_digest,''),1,1200)
+            FROM page JOIN sessions s USING(session_id) ORDER BY s.last_active_at DESC,s.session_id",
+            native = crate::storage::chain::HAS_NATIVE_SESSION))?;
         let mut sessions = stmt
             .query_map(params![keys, PAGE + 1, offset], |r| {
                 Ok(Work {
                     id: r.get(0)?,
                     agent: r.get(1)?,
-                    title: excerpt(&r.get::<_, String>(2)?, 130),
+                    background: self.roles.hidden(&r.get::<_, String>(0)?),
+                    title: review_title(&db, &r.get::<_, String>(0)?, &r.get::<_, String>(2)?)?,
                     at: r.get(3)?,
                     progress: excerpt(&r.get::<_, String>(4)?, 260),
                 })
@@ -479,4 +538,25 @@ fn project_wikis(
         result.push(page);
     }
     Ok((result, partial))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::review_title;
+    use rusqlite::params;
+
+    #[test]
+    fn truncated_mission_uses_only_its_own_reply() {
+        let store = super::SqliteStore::open(std::path::Path::new(":memory:")).unwrap();
+        store.upsert_session("mine","codex",None,None,None,"active").unwrap();
+        let db = store.conn.lock().unwrap();
+        let payload = serde_json::json!([{"question":"q".repeat(300),"answer":"只删重复项"}]);
+        let raw = format!("<send_user_message_question_reply>\n{payload}\n</send_user_message_question_reply>");
+        let prefix = raw.chars().take(260).collect::<String>().replace('\n', " ");
+        let rowid = db.prepare("INSERT INTO transcript_search_rows(session_id,turn_index) VALUES ('mine',1)").unwrap().insert([]).unwrap();
+        db.execute("INSERT INTO session_turns_fts(rowid,session_id,turn_index,body) VALUES (?1,'mine',1,?2)",params![rowid,raw]).unwrap();
+        assert_eq!(review_title(&db,"mine",&prefix).unwrap(),"只删重复项");
+        assert_eq!(review_title(&db,"other",&prefix).unwrap(),"");
+        assert_eq!(review_title(&db,"mine","正常会话").unwrap(),"正常会话");
+    }
 }

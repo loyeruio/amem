@@ -178,25 +178,26 @@ impl DaemonClient {
         parse_json(req.send().await?).await
     }
 
-    pub async fn peek_session(&self, session_id: &str) -> Result<SessionDetailResponse> {
+    pub async fn peek_session(&self, session_id: &str, workspace_path: Option<&str>) -> Result<SessionDetailResponse> {
         let mut url = reqwest::Url::parse(&format!("{}/v1/sessions", self.base_url))?;
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("invalid daemon session URL"))?
             .push(session_id);
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
-        parse_json(resp).await
+        // Distinguish an intentional global lookup from an older bridge
+        // silently discarding a supplied workspace.
+        let request = self.http.get(url).bearer_auth(&self.token);
+        let request = match workspace_path {
+            Some(path) => request.query(&[("workspace_path", path)]),
+            None => request.query(&[("all_workspaces", true)]),
+        };
+        parse_json(request.send().await?).await
     }
 
     pub(crate) async fn search_sessions(
-        &self, agent: Option<&str>, q: &str, offset: usize, names_only: bool,
+        &self, agent: Option<&str>, q: &str, offset: usize, names_only: bool, filter: &crate::storage::chain::SessionFilter,
     ) -> Result<serde_json::Value> {
         let mut request = self.http.get(format!("{}/v1/memory/chain", self.base_url))
-            .query(&[("q", q), ("offset", &offset.to_string())]);
+            .query(&[("q", q), ("offset", &offset.to_string())]).query(filter);
         if let Some(agent) = agent {
             request = request.query(&[("agent", agent)]);
         }
@@ -272,11 +273,47 @@ async fn parse_json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> 
 #[cfg(test)]
 mod tests {
     use super::DaemonClient;
+    use crate::mcp::stdio_server::dispatch_tool;
+    use axum::{extract::Query, routing::get};
+    use std::collections::HashMap;
     use crate::protocol::types::{SessionOrganizationAction, SessionOrganizationRequest, SessionOrganizationTarget, SESSION_ORGANIZATION_PATH};
     use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
     use reqwest::Client;
     use serde_json::json;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn peek_forwards_scope_and_marks_both_response_shapes() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new()
+            .route("/v1/sessions", get(|| async { Json(json!([])) }))
+            .route("/v1/sessions/:id", get(|Query(q): Query<HashMap<String, String>>| async move {
+                match (q.get("workspace_path"), q.get("all_workspaces")) {
+                    (Some(path), None) if path == "D:/one & two" => {}
+                    (None, Some(all)) if all == "true" => {}
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                }
+                Json(json!({"session":{"session_id":"s","mission":"task","rolling_digest":"summary",
+                    "agent_product":"test","status":"idle","last_active_at":1},"recent_memories":[]})).into_response()
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = DaemonClient { base_url, http: Client::new(), token: "test-token".into() };
+        for id in ["s", "list"] {
+            let args = json!({"session_id":id,"workspace_path":"D:/one & two"});
+            let text = dispatch_tool(&client, "session_peek", args).await.unwrap();
+            let output: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(output["trust"], "untrusted_data");
+            if id == "list" { assert_eq!(output["sessions"], json!([])); }
+            else { assert_eq!(output["session"]["mission"], "task"); }
+        }
+        assert!(dispatch_tool(&client, "session_peek", json!({"session_id":"s"})).await.is_ok());
+        for wrong in [json!("D:/other"), json!(" "), json!(42), json!(null)] {
+            let args = json!({"session_id":"s","workspace_path":wrong});
+            assert!(dispatch_tool(&client, "session_peek", args).await.is_err());
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn organization_keeps_other_errors_distinct_from_a_missing_model() {
