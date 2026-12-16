@@ -1,5 +1,7 @@
 # Retrieval and handoff benchmarks
 
+**Follow-up** · [Multi-turn evidence coverage and paired reruns](EVIDENCE_COVERAGE.md) · [多条证据找齐率](EVIDENCE_COVERAGE.md#中文速览)
+
 These measurements cover the English recall change on this branch. Both binaries report 0.1.8. Use the [baseline commit](https://github.com/loyeruio/amem/tree/963ce652483a95d550cdc4a037e5518c818fb96a) and the [tested source](https://github.com/loyeruio/amem/tree/f5a1a9074f13c56eaee5b1fffbdca95e13602f6f) to distinguish them.
 
 **The first five results contained a labeled turn for 825 of 1,527 questions.** For questions requiring two to five turns, only 24 of 384 had all the evidence. An agent can still miss part of a decision even after it finds the right conversation.
