@@ -17,7 +17,7 @@ def fingerprint(binary):
 
 
 @contextmanager
-def isolated(binary, models=None):
+def isolated(binary, models=None, *, seed=None):
     with tempfile.TemporaryDirectory(prefix="amem-eval-") as temp:
         root = Path(temp)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
@@ -35,6 +35,17 @@ def isolated(binary, models=None):
                         wiki=dict(dir=str(root / "wiki"), git_versioning=False),
                         llm=dict(enabled=False), embedding=dict(enabled=False),
                         reranker=dict(enabled=False))
+        expected = 0
+        if seed is not None:
+            # Explicit writes can return while background graph rebuilds are still
+            # in flight. Read a fresh snapshot on startup, without retries or sleeps.
+            # Build the fixture offline. Model runs embed after restarting, once
+            # all rows exist, instead of queuing a background job per write.
+            config.write_text(json.dumps(settings), encoding="utf-8")
+            with workspace(binary.resolve(), config, env, port) as writer:
+                if writer("health")["memories_active"] != 0:
+                    raise RuntimeError("Expected an empty evaluation workspace")
+                expected = seed(temp, writer)
         for role, options in (models or {}).items():
             key = "BENCH_" + role.upper() + "_KEY"
             env[key] = "offline-loopback"
@@ -42,8 +53,8 @@ def isolated(binary, models=None):
         config.write_text(json.dumps(settings), encoding="utf-8")
         with workspace(binary.resolve(), config, env, port) as api:
             health = api("health")
-            if health["memories_active"] != 0:
-                raise RuntimeError("Expected an empty evaluation workspace")
+            if health["memories_active"] != expected:
+                raise RuntimeError("Unexpected number of memories in the evaluation workspace")
             yield temp, api, health["version"]
 
 

@@ -380,6 +380,29 @@ async fn rerank_or_fallback(
     degraded_mode
 }
 
+// Only use an explicit, single-name speaker label. Never infer a speaker
+// from the agent name, and never let attribution create a candidate.
+fn dialogue_weight(query: &str, fact: &str) -> f32 {
+    let Some((speaker, statement)) = fact.split_once(": ") else {
+        return 1.0;
+    };
+    if !(2..=32).contains(&speaker.len())
+        || !speaker.as_bytes()[0].is_ascii_uppercase()
+        || !speaker.as_bytes()[1..].iter().all(u8::is_ascii_lowercase)
+    {
+        return 1.0;
+    }
+    let named = query
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case(speaker));
+    let weight = if named { 1.3 } else { 1.0 };
+    if statement.trim_end().ends_with('?') {
+        weight * 0.8
+    } else {
+        weight
+    }
+}
+
 fn handoff_subject(query: &str) -> Option<&str> {
     let lower = query.to_ascii_lowercase();
     if !["接着", "接手", "继续", "handoff", "continue"]
@@ -652,7 +675,9 @@ pub(crate) async fn duplex_recall(
                 NodeRef::Memory(idx) => {
                     let memory = &g.mem_meta[idx as usize];
                     let fact = fact_text(&memory.compact_line);
-                    let factor = if recording_lookup
+                    let factor = if english_question {
+                        dialogue_weight(&req.query, fact)
+                    } else if recording_lookup
                         && (["召回", "检索", "搜索", "命中记忆", "关键词映射", "查证"]
                             .iter()
                             .any(|word| fact.contains(word)))
@@ -1271,6 +1296,17 @@ mod tests {
     use crate::config::{ApiKey, RerankerConfig};
     use crate::embedding::test_support::{MockResponse, MockServer};
     use serde_json::json;
+
+    #[test]
+    fn explicit_speaker_preference_is_a_ranking_hint_only() {
+        let query = "Which books has Pat read?";
+        let weight = |line| super::dialogue_weight(query, line);
+        assert!(weight("Pat: I read two books.") > weight("Ada: Has Pat read two books?"));
+        assert_eq!(weight("Patrick: Two books."), 1.0);
+        assert_eq!(weight("HTTP: request failed"), 1.0);
+        assert_eq!(weight("https://example.org"), 1.0);
+        assert_eq!(weight("plain text"), 1.0);
+    }
 
     #[test]
     fn keyword_results_merge_only_equivalent_facts_and_favor_new_sources() {

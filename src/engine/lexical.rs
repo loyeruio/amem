@@ -1,6 +1,8 @@
 use crate::engine::graph::NodeRef;
 use jieba_rs::Jieba;
 use regex::Regex;
+use rust_stemmers::{Algorithm, Stemmer};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -13,11 +15,14 @@ static JIEBA: OnceLock<Jieba> = OnceLock::new();
 #[derive(Debug, Default)]
 pub(crate) struct LexicalIndex {
     postings: HashMap<String, Vec<Posting>>,
+    // Only distinct spellings are added here. The original posting lists
+    // remain the source of truth for literals, mixed queries and identifiers.
+    forms: HashMap<String, Vec<String>>,
     lengths: HashMap<NodeRef, u16>,
     total_length: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Posting {
     node: NodeRef,
     frequency: u8,
@@ -78,6 +83,16 @@ const ANCHORED_TOPICS: [[&str; 3]; 7] = [
     ["@credential", "@browser_storage", "@live_subscription"],
 ];
 
+fn english_root(word: &str) -> Cow<'_, str> {
+    static STEMMER: OnceLock<Stemmer> = OnceLock::new();
+    if !(3..=48).contains(&word.len()) || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Cow::Borrowed(word);
+    }
+    STEMMER
+        .get_or_init(|| Stemmer::create(Algorithm::English))
+        .stem(word)
+}
+
 impl LexicalIndex {
     pub fn insert(&mut self, node: NodeRef, fields: &[&str]) {
         let text = fields.join(" ");
@@ -88,12 +103,48 @@ impl LexicalIndex {
         for (term, entry) in terms {
             self.postings
                 .entry(term)
-                .or_insert_with(|| Vec::with_capacity(1))
+                .or_insert_with_key(|word| {
+                    let root = english_root(word);
+                    if root != *word {
+                        self.forms
+                            .entry(root.into_owned())
+                            .or_default()
+                            .push(word.clone());
+                    }
+                    Vec::with_capacity(1)
+                })
                 .push(Posting {
                     node,
                     frequency: entry.frequency,
                 });
         }
+    }
+
+    // Each document contributes to document frequency only once per family,
+    // even if it contains both "deploy" and "deployed".
+    fn postings_for(&self, term: &str, english: bool) -> Option<Cow<'_, [Posting]>> {
+        let literal = self.postings.get(term);
+        let Some(forms) = self.forms.get(term).filter(|_| english) else {
+            return literal.map(|items| Cow::Borrowed(items.as_slice()));
+        };
+        if literal.is_none() && forms.len() == 1 {
+            return Some(Cow::Borrowed(&self.postings[&forms[0]]));
+        }
+        let mut frequencies = HashMap::<NodeRef, u8>::new();
+        for posting in literal
+            .into_iter()
+            .chain(forms.iter().map(|form| &self.postings[form]))
+            .flatten()
+        {
+            let frequency = frequencies.entry(posting.node).or_default();
+            *frequency = frequency.saturating_add(posting.frequency);
+        }
+        Some(Cow::Owned(
+            frequencies
+                .into_iter()
+                .map(|(node, frequency)| Posting { node, frequency })
+                .collect(),
+        ))
     }
 
     /// Eligibility is resolved against the current graph before ranking, including validity windows.
@@ -156,14 +207,20 @@ impl LexicalIndex {
         let mut query_concept_weight = 0.0;
         // Stable traversal also keeps floating point ties reproducible between processes.
         let mut terms: Vec<_> = terms.into_iter().collect();
-        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (term, query_term) in terms {
-            // Do not let grammatical scaffolding seed unrelated memories.
-            // Keep it indexed for exact lookups and mixed-language identifiers.
-            if english && question_word(&term) {
-                continue;
+        if english {
+            terms.retain(|(word, _)| !question_word(word));
+            for (word, _) in &mut terms {
+                let root = english_root(word);
+                if root != *word {
+                    *word = root.into_owned();
+                }
             }
-            let postings = self.postings.get(&term);
+        }
+        terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        terms.dedup_by(|a, b| a.0 == b.0);
+        for (term, query_term) in terms {
+            let family = self.postings_for(&term, english);
+            let postings = family.as_deref();
             // Keep the corpus size as a common normalizer, but don't let
             // invisible hits make a project's only match look ubiquitous.
             let frequency = postings.map_or(0.0, |items| {
@@ -1497,6 +1554,37 @@ mod tests {
         analyze, keyword_terms, matches_keyword, question_body, LexicalIndex, MAX_QUERY_CHARS,
     };
     use crate::engine::graph::NodeRef;
+
+    #[test]
+    fn english_questions_cover_related_forms_without_relaxing_keywords() {
+        let mut index = LexicalIndex::default();
+        let first = NodeRef::Memory(0);
+        let second = NodeRef::Memory(1);
+        let foreign = NodeRef::Memory(2);
+        index.insert(first, &["Rin: I deployed the scheduler on Tuesday."]);
+        index.insert(second, &["Rin: We are deploying the gateway today."]);
+        index.insert(foreign, &["Rin: Tomorrow we deploy a secret service."]);
+        for i in 3..25 {
+            index.insert(NodeRef::Memory(i), &["Rin: the build is ready."]);
+        }
+        let scope = |node, _: Option<&[String]>| (node != foreign).then_some(true);
+        let hits = index.search("What did Rin deploy?", None, scope);
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|h| h.node == first));
+        assert!(hits.iter().any(|h| h.node == second));
+        assert!(index
+            .search("deploy", keyword_terms("deploy").as_deref(), scope)
+            .is_empty());
+        let exact = index.search("deployed", keyword_terms("deployed").as_deref(), scope);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].node, first);
+
+        let variants = index.search("Did Rin deploy deployed deploying?", None, scope);
+        assert_eq!(variants.len(), hits.len());
+        for (a, b) in hits.iter().zip(variants) {
+            assert_eq!((a.node, a.score), (b.node, b.score));
+        }
+    }
 
     #[test]
     fn english_questions_rank_scoped_evidence_before_the_cutoff() {

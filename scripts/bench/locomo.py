@@ -74,13 +74,22 @@ def aggregate(rows, method):
 
 
 def evaluate(args, group, models, excluded):
+    limit = 32 if args.probe else 5
     docs = list(turns(group["conversation"]))
     if len(dict(docs)) != len(docs):
         raise ValueError("Repeated dialogue ID")
     if args.reverse:
         docs.reverse()
-    with isolated(args.binary, models.settings if models else None) as (project, api, version):
-        ids = {key: remember(api, project, text, "locomo") for key, text in docs}
+
+    ids = {}
+
+    def seed(project, writer):
+        for key, text in docs:
+            ids[key] = remember(writer, project, text, "locomo")
+        return len(set(ids.values()))
+
+    settings = models.settings if models else None
+    with isolated(args.binary, settings, seed=seed) as (project, api, version):
         unique = {}
         for key, text in docs:
             unique.setdefault(ids[key], text)
@@ -88,6 +97,8 @@ def evaluate(args, group, models, excluded):
         prefix = set(list(unique)[:30])
         if models:
             api("consolidate", dict(compact=False, distill=False))
+            if api("health")["cues_pending_embed"]:
+                raise RuntimeError("Embedding queue still pending after consolidation")
         rows = []
         for i, case in enumerate(group["qa"], 1):
             labels = set(case.get("evidence", []))
@@ -101,16 +112,22 @@ def evaluate(args, group, models, excluded):
             query = case["question"]
             start = time.perf_counter()
             result = api("recall", dict(query=query, workspace_path=project,
-                         source_agent="amem-eval", top_k=5, wiki_top_k=5, local_only=args.local_only,
+                         source_agent="amem-eval", top_k=limit, wiki_top_k=5, local_only=args.local_only,
                          include_session_excerpt=False, deep_search=bool(models)))
             ms = round((time.perf_counter() - start) * 1000, 3)
             hits = [m["memory_id"] for m in result["memory_hits"]]
-            if result.get("wiki_hits") or not set(hits) <= unique.keys() or len(hits) > 5:
+            if result.get("wiki_hits") or not set(hits) <= unique.keys() or len(hits) > limit:
                 raise ValueError("Unexpected result scope or size")
-            rows.append(dict(number=i, category=case["category"], evidence=len(gold),
-                             amem=measure(hits, gold), bm25=measure(control.search(query), gold),
-                             ms=ms, degraded=result["degraded_mode"], slots=len(hits),
-                             early=len(prefix.intersection(hits))))
+            # A separate invocation diagnoses reachable evidence at 32. Always
+            # score the five-result prefix, never count extra slots as hits.
+            prefix_hits = hits[:5]
+            row = dict(number=i, category=case["category"], evidence=len(gold),
+                       amem=measure(prefix_hits, gold), bm25=measure(control.search(query), gold),
+                       ms=ms, degraded=result["degraded_mode"], slots=len(prefix_hits),
+                       early=len(prefix.intersection(prefix_hits)))
+            if args.probe:
+                row["at32"] = measure(hits, gold)
+            rows.append(row)
         return dict(sample=group["sample_id"], turns=len(docs), memories=len(unique),
                     version=version, rows=rows)
 
@@ -123,13 +140,17 @@ def main():
     parser.add_argument("--reverse", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--local-only", action="store_true")
+    mode.add_argument("--probe", action="store_true",
+                      help="Separate offline diagnostic at 32 results. Do not use its latency as top-five latency.")
     mode.add_argument("--models", type=Path, help="Directory of local MiniLM models")
     args = parser.parse_args()
     data = [g for g in dataset(args.dataset) if not args.sample or g["sample_id"] == args.sample]
     if not data:
         parser.error("Unknown sample")
     report = dict(binary_sha256=fingerprint(args.binary), dataset_blob=DATA_BLOB,
-                  reverse=args.reverse, local_only=args.local_only, excluded=Counter(), groups=[])
+                  reverse=args.reverse, local_only=args.local_only, probe=args.probe,
+                  restart_after_ingest=True,
+                  excluded=Counter(), groups=[])
     backend = local_models(args.models) if args.models else nullcontext()
     with backend as models:
         for group in data:
@@ -140,12 +161,16 @@ def main():
             report["models"] = models.stats()
     rows = [row for group in report["groups"] for row in group["rows"]]
     times = sorted(row["ms"] for row in rows)
+    multiple = [r for r in rows if 2 <= r["evidence"] <= 5]
     report["summary"] = dict(
         amem=aggregate(rows, "amem"), bm25=aggregate(rows, "bm25"),
-        multiple=aggregate([r for r in rows if 2 <= r["evidence"] <= 5], "amem"),
+        single=aggregate([r for r in rows if r["evidence"] == 1], "amem"),
+        multiple=aggregate(multiple, "amem"),
         degraded=sum(r["degraded"] for r in rows),
         p95_ms=times[math.ceil(len(times) * 0.95) - 1],
         early=sum(r["early"] for r in rows), slots=sum(r["slots"] for r in rows))
+    if args.probe:
+        report["summary"]["multiple_at32"] = aggregate(multiple, "at32")
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(report["summary"])
 
