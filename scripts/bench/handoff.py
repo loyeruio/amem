@@ -65,7 +65,7 @@ def chat(instructions, data, limit=512):
         raise ValueError("Use HTTPS or a loopback chat endpoint")
     body = dict(model=os.environ["BENCH_LLM_MODEL"], temperature=0, max_tokens=limit,
                 messages=[dict(role="system", content=instructions),
-                          dict(role="user", content=json.dumps(data))])
+                          dict(role="user", content=json.dumps(data, ensure_ascii=False))])
     if os.environ.get("BENCH_DISABLE_THINKING") == "1":
         body["thinking"] = {"type": "disabled"}
     request = Request(url, data=json.dumps(body).encode(), headers={
