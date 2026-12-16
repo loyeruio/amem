@@ -1,12 +1,14 @@
 # How often did Amem find every supporting turn?
 
+**Latest results** · [First reads after writes and evidence coverage](CONSISTENCY_AND_RECALL.md) · [写后即读与多条证据找齐率](CONSISTENCY_AND_RECALL.md#中文速览)
+
 In 384 English questions that needed two to five distinct turns, **40 had all their evidence in the first five results**, up from 24. The new ranking completed 17 previously incomplete questions and lost one. For the other 344 questions, the five results still left gaps.
 
 ## 中文速览
 
 这次用相同的前五条预算复测了 LoCoMo 的 1,527 道英文题。至少找到一条标注证据的题从 825 道增加到 938 道。需要两到五条证据的 384 道题里，找齐率从 6.25% 升到 10.42%。其中 78 道需要四到五条证据的题，两次都没有找齐。这里测的是检索覆盖率，无法据此推断回答准确率或中文多跳推理能力。
 
-我们重启每一个临时实例后再查询，避免刚写入的记录还没有进入索引。这个步骤只用于控制评测条件。个人版在写入后立即读取，仍可能暂时漏掉最新记录。
+我们重启每一个临时实例后再查询，避免刚写入的记录还没有进入索引。这个步骤只用于控制评测条件。本报告所测的旧构建在写入后立即读取，仍可能暂时漏掉最新记录。后续构建的复测结果见[写后即读测试](CONSISTENCY_AND_RECALL.md#first-read-checks)。
 
 ## Results at five
 
