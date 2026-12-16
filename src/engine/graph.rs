@@ -1,3 +1,5 @@
+pub(crate) mod refresh;
+
 use crate::engine::lexical::LexicalIndex;
 use crate::storage::sqlite::{GraphSnapshot, StoredMemoryRow, StoredWikiRow};
 use std::collections::{HashMap, HashSet};
@@ -77,6 +79,8 @@ impl QuantizedVec {
 
 #[derive(Debug, Default)]
 pub struct NeuronGraph {
+    revision: refresh::Revision,
+    pub(crate) facts: crate::storage::sqlite::FactVectors,
     pub cue_id_to_idx: HashMap<String, u32>,
     pub norm_term_to_idx: HashMap<String, u32>,
     pub mem_id_to_idx: HashMap<String, u32>,
@@ -103,6 +107,7 @@ impl NeuronGraph {
     }
 
     pub(crate) fn extend_snapshot(&mut self, snap: GraphSnapshot) {
+        self.facts = snap.facts;
         for c in snap.cues {
             // Replicated memories can refer to a cue whose vector is already loaded.
             if self.cue_id_to_idx.contains_key(&c.id) {
@@ -317,6 +322,7 @@ mod quality_tests {
             })
             .collect();
         let graph = NeuronGraph::from_snapshot(GraphSnapshot {
+            facts: Default::default(),
             cues,
             memories: Vec::new(),
             wikis: Vec::new(),

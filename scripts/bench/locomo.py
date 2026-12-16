@@ -1,12 +1,14 @@
 """Offline LoCoMo evidence retrieval. See docs/BENCHMARKS.md for the protocol."""
 import argparse
 from collections import Counter
+from contextlib import closing
 from contextlib import nullcontext
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 import time
 
 from minilm import local_models
@@ -73,6 +75,23 @@ def aggregate(rows, method):
                 mrr=sum(s["rr"] for s in scores) / len(rows))
 
 
+def prepare_vectors(api, project, count, fill):
+    # Only the temporary database created by sandbox.isolated is inspected.
+    path = Path(project) / "data" / "memory.db"
+    total = 0
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        while True:
+            api("consolidate", dict(compact=False, distill=False))
+            current = db.execute("SELECT COUNT(*) FROM memory_embeddings").fetchone()[0]
+            if api("health")["cues_pending_embed"]:
+                raise RuntimeError("Embedding queue still pending after consolidation")
+            if not fill or current == count:
+                return current
+            if current <= total or current > count:
+                raise RuntimeError(f"Fact vector preparation stalled at {current}/{count}")
+            total = current
+
+
 def evaluate(args, group, models, excluded):
     limit = 32 if args.probe else 5
     docs = list(turns(group["conversation"]))
@@ -95,10 +114,7 @@ def evaluate(args, group, models, excluded):
             unique.setdefault(ids[key], text)
         control = BM25(unique)
         prefix = set(list(unique)[:30])
-        if models:
-            api("consolidate", dict(compact=False, distill=False))
-            if api("health")["cues_pending_embed"]:
-                raise RuntimeError("Embedding queue still pending after consolidation")
+        vectors = prepare_vectors(api, project, len(unique), args.index_facts) if models else 0
         rows = []
         for i, case in enumerate(group["qa"], 1):
             labels = set(case.get("evidence", []))
@@ -125,11 +141,13 @@ def evaluate(args, group, models, excluded):
                        amem=measure(prefix_hits, gold), bm25=measure(control.search(query), gold),
                        ms=ms, degraded=result["degraded_mode"], slots=len(prefix_hits),
                        early=len(prefix.intersection(prefix_hits)))
+            row["vector_slots"] = sum("memory_vector" in hit.get("triggered_by", [])
+                                      for hit in result["memory_hits"][:5])
             if args.probe:
                 row["at32"] = measure(hits, gold)
             rows.append(row)
         return dict(sample=group["sample_id"], turns=len(docs), memories=len(unique),
-                    version=version, rows=rows)
+                    version=version, indexed_facts=vectors, rows=rows)
 
 
 def main():
@@ -143,13 +161,17 @@ def main():
     mode.add_argument("--probe", action="store_true",
                       help="Separate offline diagnostic at 32 results. Do not use its latency as top-five latency.")
     mode.add_argument("--models", type=Path, help="Directory of local MiniLM models")
+    parser.add_argument("--index-facts", action="store_true",
+                        help="Prepare all temporary fact embeddings with the local models before scoring")
     args = parser.parse_args()
+    if args.index_facts and not args.models:
+        parser.error("--index-facts requires --models")
     data = [g for g in dataset(args.dataset) if not args.sample or g["sample_id"] == args.sample]
     if not data:
         parser.error("Unknown sample")
     report = dict(binary_sha256=fingerprint(args.binary), dataset_blob=DATA_BLOB,
                   reverse=args.reverse, local_only=args.local_only, probe=args.probe,
-                  restart_after_ingest=True,
+                  restart_after_ingest=True, index_facts=args.index_facts,
                   excluded=Counter(), groups=[])
     backend = local_models(args.models) if args.models else nullcontext()
     with backend as models:

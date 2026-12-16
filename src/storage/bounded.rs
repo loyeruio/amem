@@ -28,6 +28,7 @@ pub(crate) fn oversized(db: &Connection) -> rusqlite::Result<bool> {
 
 pub(super) fn empty() -> GraphSnapshot {
     GraphSnapshot {
+        facts: Default::default(),
         memories: vec![],
         cues: vec![],
         wikis: vec![],
@@ -359,6 +360,9 @@ impl SqliteStore {
             })
             .collect();
         snap.cues.retain(|c| visible.contains(&c.id));
+        if req.deep_search && !req.local_only {
+            snap.load_fact_vectors(&db, model)?;
+        }
         Ok(snap)
     }
 }

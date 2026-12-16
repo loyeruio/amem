@@ -424,6 +424,7 @@ mod tests {
         })
         .collect();
         let graph = NeuronGraph::from_snapshot(GraphSnapshot {
+            facts: Default::default(),
             cues,
             memories: Vec::new(),
             wikis: Vec::new(),
@@ -471,6 +472,7 @@ mod tests {
     #[test]
     fn wiki_graph_excludes_hippocampus_nodes() {
         let graph = NeuronGraph::from_snapshot(GraphSnapshot {
+            facts: Default::default(),
             cues: Vec::new(),
             memories: Vec::new(),
             wikis: vec![StoredWikiRow {

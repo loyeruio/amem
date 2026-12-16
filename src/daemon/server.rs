@@ -14,6 +14,7 @@ use crate::engine::compressor::{
 use crate::engine::consolidator::{
     embed_pending_cues, run_consolidation, run_consolidation_with_progress,
 };
+use crate::engine::graph::refresh;
 use crate::engine::graph::NeuronGraph;
 use crate::engine::preferences::PreferenceTopic;
 use crate::engine::spreading::{duplex_recall, RecallResources};
@@ -752,6 +753,7 @@ pub(crate) fn graph_response(
             .collect();
         result
     } else {
+        refresh::ensure(&state.graph, &state.store, state.embedder.index())?;
         let mut result = {
             let graph = state.graph.read().expect("graph read lock poisoned");
             graph_snapshot(
@@ -1068,16 +1070,8 @@ async fn handle_pi_rpc(
 }
 
 pub(crate) async fn reload_graph_async(state: &AppState) -> anyhow::Result<()> {
-    let store = state.store.clone();
-    let index = state.embedder.index().clone();
-    let next_graph = tokio::task::spawn_blocking(move || -> anyhow::Result<NeuronGraph> {
-        let snap = store.load_graph_snapshot(&index)?;
-        Ok(NeuronGraph::from_snapshot(snap))
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("graph reload task failed: {e}"))??;
-    *state.graph.write().expect("graph write lock poisoned") = next_graph;
-    Ok(())
+    refresh::invalidate(&state.graph);
+    refresh::ensure_async(&state.graph, &state.store, state.embedder.index()).await
 }
 
 async fn handle_remember(
@@ -1217,19 +1211,7 @@ pub(crate) fn remember_with_policy(
     };
 
     if !outcome.deduplicated {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let bg = state.clone();
-            handle.spawn(async move {
-                let _ = reload_graph_async(&bg).await;
-            });
-        } else {
-            let snap = state
-                .store
-                .load_graph_snapshot(state.embedder.index())
-                .map_err(internal_err)?;
-            *state.graph.write().expect("graph write lock poisoned") =
-                NeuronGraph::from_snapshot(snap);
-        }
+        refresh::invalidate(&state.graph);
     }
 
     let queued = outcome.pending_cues.len();

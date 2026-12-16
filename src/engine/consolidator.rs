@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
 use crate::engine::compressor::{build_compact_code, format_compact_line};
+use crate::engine::graph::refresh;
 use crate::engine::graph::{NeuronGraph, MIN_SYNONYM_SIMILARITY, SYNONYM_LIMIT};
 use crate::protocol::types::{ConsolidateRequest, ConsolidateResponse};
 use crate::storage::sqlite::{SqliteStore, StoredMemoryRow};
@@ -27,23 +28,11 @@ pub async fn embed_pending_cues(
     let mut changed = Vec::new();
     let embedded = persist_cue_batches(store, graph, embedder, &pending, &mut changed).await?;
     if embedded > 0 && !store.paged()? {
-        let links = store.load_cue_synapses()?;
-        let graph_needs_reload = {
-            let mut active = graph.write().expect("graph write lock poisoned");
-            if changed
-                .iter()
-                .all(|(id, _)| active.cue_id_to_idx.contains_key(id))
-            {
-                active.refresh_cue_vectors(changed, links);
-                false
-            } else {
-                true
-            }
-        };
-        if graph_needs_reload {
-            let snap = store.load_graph_snapshot(embedder.index())?;
-            *graph.write().expect("graph write lock poisoned") = NeuronGraph::from_snapshot(snap);
-        }
+        let (store, graph, index) = (store.clone(), graph.clone(), embedder.index().clone());
+        tokio::task::spawn_blocking(move || {
+            refresh::patch_vectors(&graph, &store, &index, changed)
+        })
+        .await??;
     }
     Ok(embedded)
 }
@@ -222,8 +211,8 @@ pub(crate) async fn run_consolidation_with_progress(
     let pruned_edges = store.recompute_all_actr_and_prune()?;
 
     // Reload graph snapshot so memory view stays 100% consistent with SQLite
-    let snap = store.load_graph_snapshot(embedder.index())?;
-    *graph.write().expect("graph write lock poisoned") = NeuronGraph::from_snapshot(snap);
+    refresh::invalidate(graph);
+    refresh::ensure_async(graph, store, embedder.index()).await?;
 
     Ok(ConsolidateResponse {
         embedded_cues,

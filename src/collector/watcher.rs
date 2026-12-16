@@ -7,6 +7,7 @@ use crate::collector::queue::{read_entry, Queue, READY_LIMIT};
 use crate::config::{data_dir, expand_tilde, AppConfig};
 use crate::daemon::telemetry::TelemetryHub;
 use crate::embedding::openai_compat::{EmbeddingClient, LlmClient};
+use crate::engine::graph::refresh;
 use crate::engine::graph::NeuronGraph;
 use crate::prompts::PromptSource;
 use crate::quality::redact;
@@ -326,9 +327,11 @@ async fn process_ready(queue: Queue, worker: ExtractionWorker) {
                     if created == 0 && !recovered {
                         continue;
                     }
-                    if let Ok(snapshot) = store.load_graph_snapshot(&embedding_index) {
-                        *graph.write().expect("graph write lock poisoned") =
-                            NeuronGraph::from_snapshot(snapshot);
+                    refresh::invalidate(&graph);
+                    if let Err(error) =
+                        refresh::ensure_async(&graph, &store, &embedding_index).await
+                    {
+                        warn!(%error, "Graph refresh deferred to next read");
                     }
                     events.publish("session_updated", serde_json::json!({
                         "agent_product": window.agent, "session_id": window.session_id, "memories_created": created,

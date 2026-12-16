@@ -112,10 +112,73 @@ pub struct StoredSynapseRow {
 
 #[derive(Debug, Clone)]
 pub struct GraphSnapshot {
+    pub(crate) facts: FactVectors,
     pub cues: Vec<StoredCueRow>,
     pub memories: Vec<StoredMemoryRow>,
     pub wikis: Vec<StoredWikiRow>,
     pub synapses: Vec<StoredSynapseRow>,
+}
+
+// This cache belongs to the same SQLite snapshot as the visible facts. A
+// paged request can only hydrate its selected primary keys, never a project scan.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct FactVectors {
+    pub model: String,
+    pub items: Vec<(String, crate::engine::graph::QuantizedVec)>,
+}
+
+impl GraphSnapshot {
+    pub(super) fn load_fact_vectors(
+        &mut self,
+        db: &Connection,
+        index: &EmbeddingIndex,
+    ) -> Result<()> {
+        const VECTOR_BYTES: usize = 16 * 1024 * 1024;
+        if self.memories.is_empty()
+            || index.dimensions == 0
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_embeddings)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+        let mut stmt = db.prepare_cached(
+            "SELECT embedding FROM memory_embeddings
+             WHERE memory_id=?1 AND model_key=?2 AND length(embedding)=?3",
+        )?;
+        let mut facts = FactVectors {
+            model: index.key.clone(),
+            items: Vec::new(),
+        };
+        for memory in self.memories.iter().rev() {
+            if facts.items.len() >= VECTOR_BYTES / index.dimensions {
+                break;
+            }
+            if memory.scope != "project" || memory.status != "active" {
+                continue;
+            }
+            let blob: Option<Vec<u8>> = stmt
+                .query_row(params![memory.id, index.key, index.dimensions * 4], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(bytes) = blob {
+                let vector = bytes_to_f32_vec(&bytes);
+                if validate_embedding(&vector, index.dimensions).is_ok() {
+                    let mut encoded = crate::engine::graph::QuantizedVec::quantize(&vector);
+                    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if norm.is_finite() && norm > 0.0 {
+                        encoded.scale /= norm;
+                        facts.items.push((memory.id.clone(), encoded));
+                    }
+                }
+            }
+        }
+        self.facts = facts;
+        Ok(())
+    }
 }
 
 fn load_cues(conn: &Connection, index: &EmbeddingIndex) -> Result<Vec<StoredCueRow>> {
@@ -1478,12 +1541,15 @@ impl SqliteStore {
             }
         }
 
-        Ok(GraphSnapshot {
+        let mut snapshot = GraphSnapshot {
+            facts: FactVectors::default(),
             cues,
             memories,
             wikis,
             synapses,
-        })
+        };
+        snapshot.load_fact_vectors(&conn, index)?;
+        Ok(snapshot)
     }
 
     pub(crate) fn load_cue_synapses(&self) -> Result<Vec<StoredSynapseRow>> {

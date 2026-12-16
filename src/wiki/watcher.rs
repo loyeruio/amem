@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::engine::graph::refresh;
 use crate::engine::graph::NeuronGraph;
 use crate::storage::sqlite::SqliteStore;
 use crate::wiki::parser::{parse_wiki_markdown, project_wiki_workspace};
@@ -40,8 +41,8 @@ pub fn sync_wiki_directory(
     }
 
     if updated > 0 {
-        let snap = store.load_graph_snapshot(&cfg.embedding.index())?;
-        *graph.write().expect("graph write lock poisoned") = NeuronGraph::from_snapshot(snap);
+        refresh::invalidate(graph);
+        refresh::ensure(graph, store, &cfg.embedding.index())?;
         rebuild_index_md(&root, store)?;
     }
     Ok(updated)

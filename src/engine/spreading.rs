@@ -5,6 +5,7 @@ use crate::config::{now_ts, SpreadingConfig};
 use crate::embedding::openai_compat::EmbeddingClient;
 use crate::embedding::reranker::RerankerClient;
 use crate::engine::compressor::extract_fallback_keywords;
+use crate::engine::graph::refresh;
 use crate::engine::graph::{NeuronGraph, NodeRef};
 use crate::engine::lexical::{
     english_text, has_han, is_file_identifier, keyword_terms, matches_keyword, technical_anchors,
@@ -566,6 +567,7 @@ pub(crate) async fn duplex_recall(
             );
         }
     }
+    refresh::ensure_async(graph, store, embedder.index()).await?;
     let paged = store.paged()?;
     let has_remote_projects = paged
         || req.workspace_path.is_some()
@@ -736,14 +738,44 @@ pub(crate) async fn duplex_recall(
         }
     }
 
-    // Exact identifiers and confident local matches stay on the local path.
+    // Confidence in one result does not imply coverage of a multi-result
+    // request. Keep lookup, expansion and the final response budget separate.
     let needs_semantics = !req.local_only
         && !local_confident
         && anchors.is_empty()
         && raw_identifier.is_none()
         && (!is_keyword || lexical_matches.is_empty());
-    let deep = needs_semantics && req.deep_search;
-    let query_vec = if deep && embedder.is_configured() {
+    let explore = req.deep_search
+        && !req.local_only
+        && req.top_k > 1
+        && !is_keyword
+        && req.keywords.is_empty()
+        && anchors.is_empty()
+        && handoff_memories.is_empty()
+        && !scope.hashes.is_empty()
+        && reranker.is_configured();
+    let has_facts = explore && embedder.is_configured() && {
+        let g = graph.read().expect("graph read lock poisoned");
+        let now = now_ts();
+        g.facts.model == embedder.index().key
+            && g.facts.items.iter().any(|(id, _)| {
+                g.mem_id_to_idx.get(id).is_some_and(|idx| {
+                    let m = &g.mem_meta[*idx as usize];
+                    scope.contains(m.workspace_hash.as_deref())
+                        && m.valid_from <= now
+                        && m.valid_to.is_none_or(|end| end > now)
+                })
+            })
+    };
+    let contested = explore
+        && lexical_matches
+            .iter()
+            .filter(|(kind, _, _)| *kind == "memory")
+            .count()
+            > req.top_k;
+    let deep = req.deep_search && (needs_semantics || has_facts || contested);
+    let embed = req.deep_search && embedder.is_configured() && (needs_semantics || has_facts);
+    let query_vec = if embed {
         let deadline = tokio::time::Instant::from_std(start + DEEP_EMBEDDING_BUDGET);
         tokio::time::timeout_at(deadline, embedder.embed_one(&req.query))
             .await
@@ -752,7 +784,7 @@ pub(crate) async fn duplex_recall(
     } else {
         None
     };
-    let mut degraded_mode = deep && embedder.is_configured() && (query_vec.is_none() || paged);
+    let mut degraded_mode = embed && (query_vec.is_none() || (paged && !has_facts));
 
     // 2. Use FTS only for scripts outside the word index or explicit cue requests.
     // Taking a global prefix here would undo the scoped ranking above.
@@ -847,8 +879,21 @@ pub(crate) async fn duplex_recall(
                 }
                 true
             };
-            let candidates = semantic::candidates(&g, qv, valid);
-            for candidate in candidates {
+            let candidates = if needs_semantics {
+                semantic::candidates(&g, qv, valid)
+            } else {
+                Vec::new()
+            };
+            let facts = if has_facts {
+                semantic::fact_candidates(&g, &embedder.index().key, qv, valid)
+            } else {
+                Vec::new()
+            };
+            // Never demote a lexical hit or an already corroborated cue.
+            for candidate in candidates.into_iter().chain(facts) {
+                if eligible.contains_key(&candidate.node) {
+                    continue;
+                }
                 eligible.insert(candidate.node, candidate.score);
                 energy.insert(candidate.node, candidate.score);
                 trace.insert(candidate.node, candidate.reasons);
@@ -1067,7 +1112,11 @@ pub(crate) async fn duplex_recall(
         );
         // Keep room for both retrieval methods without changing the local fallback.
         if deep {
-            mem_scored.truncate(req.top_k);
+            // Retain the original local order for deadline or model failures.
+            // The ranker already caps direct inputs at ten.
+            if !explore {
+                mem_scored.truncate(req.top_k);
+            }
             wiki_scored.truncate(req.wiki_top_k);
             semantic_memories
                 .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

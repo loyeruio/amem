@@ -7,11 +7,11 @@ use crate::collector::{
     extractor::{estimate_extraction, extraction_prompt, process, Window, MAX_CHUNKS},
 };
 use crate::config::{data_dir, sha256_hex, workspace_hash};
+use crate::daemon::server::reload_graph_async;
 use crate::daemon::server::{execute_consolidation, AppState};
 use crate::embedding::openai_compat::{
     input_budget_denied, task_llm_usage, with_llm_budget, LlmClient, LlmUsage, INPUT_BUDGET_REACHED,
 };
-use crate::engine::graph::NeuronGraph;
 use crate::prompts::PromptSource;
 use crate::protocol::types::{
     ConsolidateRequest, SaveSessionAnnotation, SaveSessionWiki, SessionOrganizationAction,
@@ -752,8 +752,8 @@ async fn run_session_wiki(state: AppState, jobs: Jobs, session_id: String) {
             }
         };
     if outcome == "completed" || outcome == "up_to_date" {
-        if let Ok(snapshot) = state.store.load_graph_snapshot(state.embedder.index()) {
-            *state.graph.write().expect("graph write lock") = NeuronGraph::from_snapshot(snapshot);
+        if let Err(error) = reload_graph_async(&state).await {
+            tracing::warn!(%error, "Graph refresh deferred to next read");
         }
         state
             .telemetry
@@ -838,8 +838,8 @@ async fn run(
     }
     let added = jobs.0.lock().expect("annotation lock").status.memories;
     if added > 0 {
-        if let Ok(snapshot) = state.store.load_graph_snapshot(state.embedder.index()) {
-            *state.graph.write().expect("graph write lock") = NeuronGraph::from_snapshot(snapshot);
+        if let Err(error) = reload_graph_async(&state).await {
+            tracing::warn!(%error, "Graph refresh deferred to next read");
         }
     }
     let mut job = jobs.0.lock().expect("annotation lock");

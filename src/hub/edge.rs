@@ -1,6 +1,6 @@
 use crate::config::{data_dir, db_path, expand_tilde, AppConfig};
+use crate::daemon::server::reload_graph_async;
 use crate::daemon::server::AppState;
-use crate::engine::graph::NeuronGraph;
 use crate::storage::replication::{Page, PushResult, Replication};
 use anyhow::{ensure, Context, Result};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
@@ -378,13 +378,7 @@ async fn sync_once(
             break;
         }
         if replication.apply_page(machine, &link.identity.machine_id, page)? {
-            let mut graph = state
-                .graph
-                .write()
-                .map_err(|_| anyhow::anyhow!("graph lock poisoned"))?;
-            *graph = NeuronGraph::from_snapshot(
-                state.store.load_graph_snapshot(state.embedder.index())?,
-            );
+            reload_graph_async(state).await?;
             state
                 .telemetry
                 .publish("sync", json!({ "direction": "pull" }));
