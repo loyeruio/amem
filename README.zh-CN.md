@@ -210,6 +210,8 @@ CI 构建覆盖 Windows x64、Linux x64 和 macOS（Apple Silicon、Intel）。�
 
 ## 一起改进
 
+[查看 LoCoMo 证据检索和 8 道跨会话任务的实测结果与复跑步骤](./docs/BENCHMARKS.md)。
+
 - Amem 正在快速迭代。下一阶段先让不配模型也能顺畅上手，并把模型用量和费用提示做清楚。
 - 碰到读不出来的会话，欢迎带上系统、工具版本和一小段模拟日志来提 [Issue](https://github.com/loyeruio/amem/issues)。
 - 项目采用 [Apache-2.0](./LICENSE)，漏洞反馈方式见 [SECURITY.md](./SECURITY.md)。

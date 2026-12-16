@@ -212,6 +212,8 @@ CI builds for Windows x64, Linux x64, and macOS (Apple silicon and Intel). Check
 
 ## Contributing
 
+[Reproduce the LoCoMo retrieval benchmark and the eight-task handoff test](./docs/BENCHMARKS.md).
+
 - Amem is in active development. The next iteration focuses on making the first run useful without a model and making model usage and costs easier to see.
 - Found a log Amem missed? Share the OS, Harness version, and a small synthetic example in an [issue](https://github.com/loyeruio/amem/issues).
 - Licensed under [Apache-2.0](./LICENSE). For private vulnerability reports, see [SECURITY.md](./SECURITY.md).

@@ -51,7 +51,14 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def chat(instructions, data, limit):
+class IncompleteResponse(ValueError):
+    def __init__(self, reason, tokens):
+        self.reason = reason
+        self.tokens = tokens
+        super().__init__(f"Chat response incomplete ({reason}), {tokens} tokens")
+
+
+def chat(instructions, data, limit=512):
     url = os.environ["BENCH_LLM_BASE"].rstrip("/") + "/chat/completions"
     parsed = urlparse(url)
     if parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname == "127.0.0.1"):
@@ -65,8 +72,13 @@ def chat(instructions, data, limit):
         "Authorization": "Bearer " + os.environ["BENCH_LLM_KEY"], "Content-Type": "application/json"})
     with build_opener(NoRedirect).open(request, timeout=45) as response:
         result = json.load(response)
-    usage = result["usage"]
-    return result["choices"][0]["message"]["content"], usage["total_tokens"]
+    tokens = result["usage"]["total_tokens"]
+    choice = result["choices"][0]
+    reason = choice.get("finish_reason")
+    content = choice["message"].get("content")
+    if reason == "length" or not content:
+        raise IncompleteResponse(reason or "missing_content", tokens)
+    return content, tokens
 
 
 def parse(text):
@@ -80,7 +92,7 @@ def prepare(api, project):
               "exact values, corrections, order and pending status. Preserve the supplied indices. "
               "Return a JSON object mapping every index to a string. Do not merge items.")
     sources = {str(i): text for i, text in enumerate(HISTORY, 1)}
-    answer, tokens = chat(prompt, sources, 900)
+    answer, tokens = chat(prompt, sources, 2048)
     facts = parse(answer)
     if facts.keys() != sources.keys() or not all(isinstance(f, str) and f.strip() for f in facts.values()):
         raise ValueError("Incomplete extraction, no task run")
@@ -108,7 +120,7 @@ def run_task(api, project, mode, task):
             data["history"] = HISTORY
         if mode == "amem":
             plan, used = chat("Choose one concise English search query for project memory. "
-                              'Return only JSON {"query":"a natural question"}.', data, 128)
+                              'Return only JSON {"query":"a natural question"}.', data)
             tokens += used
             query = parse(plan)["query"]
             if not isinstance(query, str) or not query.strip():
@@ -120,9 +132,12 @@ def run_task(api, project, mode, task):
             record.update(hits=len(data["history"]), degraded=response["degraded_mode"])
             if any("ink-72" in line for line in data["history"]):
                 raise RuntimeError("Project boundary violation")
-        answer, used = chat(SYSTEM, data, 128)
+        answer, used = chat(SYSTEM, data)
         tokens += used
         record["passed"] = parse(answer) == expected
+    except IncompleteResponse as error:
+        tokens += error.tokens
+        record.update(error=type(error).__name__, finish_reason=error.reason)
     except (KeyError, ValueError, TypeError, OSError) as error:
         record["error"] = type(error).__name__
     record.update(tokens=tokens, elapsed_ms=elapsed(start))
