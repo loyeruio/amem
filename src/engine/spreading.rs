@@ -7,7 +7,7 @@ use crate::embedding::reranker::RerankerClient;
 use crate::engine::compressor::extract_fallback_keywords;
 use crate::engine::graph::{NeuronGraph, NodeRef};
 use crate::engine::lexical::{
-    has_han, is_file_identifier, keyword_terms, matches_keyword, technical_anchors,
+    english_text, has_han, is_file_identifier, keyword_terms, matches_keyword, technical_anchors,
 };
 use crate::engine::preferences::{continuity_request, profile_topics, PreferenceTopic};
 use crate::engine::semantic;
@@ -600,7 +600,8 @@ pub(crate) async fn duplex_recall(
 
     let mut lexical_matches = Vec::new();
     let mut local_confident = !handoff_memories.is_empty();
-    if chinese_query || is_keyword || paged || req.local_only {
+    let english_question = req.keywords.is_empty() && !is_keyword && english_text(&req.query);
+    if chinese_query || english_question || is_keyword || paged || req.local_only {
         let g = graph.read().expect("graph read lock poisoned");
         let now = now_ts();
         let same_project = |workspace: Option<&str>| scope.contains(workspace);
@@ -728,8 +729,10 @@ pub(crate) async fn duplex_recall(
     };
     let mut degraded_mode = deep && embedder.is_configured() && (query_vec.is_none() || paged);
 
-    // 2. Keep the FTS5 fallback for non-Chinese requests.
+    // 2. Use FTS only for scripts outside the word index or explicit cue requests.
+    // Taking a global prefix here would undo the scoped ranking above.
     let fts_hits = if !paged
+        && !english_question
         && !is_keyword
         && !chinese_query
         && query_vec.is_none()
@@ -937,7 +940,9 @@ pub(crate) async fn duplex_recall(
         let now = now_ts();
         for (node, spread_score) in energy {
             let lexical_score = eligible.get(&node).copied();
-            if (is_keyword || chinese_query && req.keywords.is_empty()) && lexical_score.is_none() {
+            if (is_keyword || english_question || chinese_query && req.keywords.is_empty())
+                && lexical_score.is_none()
+            {
                 continue;
             }
             match node {

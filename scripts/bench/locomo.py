@@ -1,0 +1,154 @@
+"""Offline LoCoMo evidence retrieval. See docs/BENCHMARKS.md for the protocol."""
+import argparse
+from collections import Counter
+from contextlib import nullcontext
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import time
+
+from minilm import local_models
+from sandbox import fingerprint, isolated, remember
+
+DATA_BLOB = "d95b872480b413d935821fdc3c84f8a8f5f29e73"
+
+
+def dataset(path):
+    raw = path.read_bytes()
+    blob = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+    if blob != DATA_BLOB:
+        raise ValueError(f"Expected LoCoMo blob {DATA_BLOB}, got {blob}")
+    return json.loads(raw)
+
+
+def turns(conversation):
+    sessions = [key for key in conversation if re.fullmatch(r"session_\d+", key)]
+    for key in sorted(sessions, key=lambda s: int(s.split("_")[-1])):
+        for turn in conversation[key]:
+            yield turn["dia_id"], turn["speaker"] + ": " + turn["text"]
+
+
+def words(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+class BM25:
+    """Independent token baseline with k1=1.2, b=0.75 and stable input-order ties."""
+
+    def __init__(self, documents):
+        self.counts = {key: Counter(words(value)) for key, value in documents.items()}
+        self.df = Counter(word for counts in self.counts.values() for word in counts)
+        self.mean = sum(sum(c.values()) for c in self.counts.values()) / len(self.counts)
+
+    def search(self, question):
+        weights = {w: math.log((len(self.counts) + 1) / (self.df[w] + 0.5))
+                   for w in words(question)}
+        scores = {}
+        for key, counts in self.counts.items():
+            norm = 1.2 * (0.25 + 0.75 * sum(counts.values()) / self.mean)
+            score = sum(weight * 2.2 * counts[w] / (counts[w] + norm)
+                        for w, weight in weights.items() if w in counts)
+            if score:
+                scores[key] = score
+        return sorted(scores, key=scores.get, reverse=True)[:5]
+
+
+def measure(hits, gold):
+    ranks = [rank for rank, key in enumerate(hits, 1) if key in gold]
+    return dict(hit=int(bool(ranks)), complete=int(len(ranks) == len(gold)),
+                recall=len(ranks) / len(gold), rr=1 / ranks[0] if ranks else 0,
+                empty=int(not hits))
+
+
+def aggregate(rows, method):
+    if not rows:
+        return {}
+    scores = [row[method] for row in rows]
+    return dict(n=len(rows), hit=sum(s["hit"] for s in scores),
+                complete=sum(s["complete"] for s in scores),
+                empty=sum(s["empty"] for s in scores),
+                mean_recall=sum(s["recall"] for s in scores) / len(rows),
+                mrr=sum(s["rr"] for s in scores) / len(rows))
+
+
+def evaluate(args, group, models, excluded):
+    docs = list(turns(group["conversation"]))
+    if len(dict(docs)) != len(docs):
+        raise ValueError("Repeated dialogue ID")
+    if args.reverse:
+        docs.reverse()
+    with isolated(args.binary, models.settings if models else None) as (project, api, version):
+        ids = {key: remember(api, project, text, "locomo") for key, text in docs}
+        unique = {}
+        for key, text in docs:
+            unique.setdefault(ids[key], text)
+        control = BM25(unique)
+        prefix = set(list(unique)[:30])
+        if models:
+            api("consolidate", dict(compact=False, distill=False))
+        rows = []
+        for i, case in enumerate(group["qa"], 1):
+            labels = set(case.get("evidence", []))
+            if case["category"] == 5:
+                excluded["adversarial"] += 1
+                continue
+            if not labels or not labels <= ids.keys():
+                excluded["invalid" if labels else "empty"] += 1
+                continue
+            gold = {ids[label] for label in labels}
+            query = case["question"]
+            start = time.perf_counter()
+            result = api("recall", dict(query=query, workspace_path=project,
+                         source_agent="amem-eval", top_k=5, wiki_top_k=5, local_only=args.local_only,
+                         include_session_excerpt=False, deep_search=bool(models)))
+            ms = round((time.perf_counter() - start) * 1000, 3)
+            hits = [m["memory_id"] for m in result["memory_hits"]]
+            if result.get("wiki_hits") or not set(hits) <= unique.keys() or len(hits) > 5:
+                raise ValueError("Unexpected result scope or size")
+            rows.append(dict(number=i, category=case["category"], evidence=len(gold),
+                             amem=measure(hits, gold), bm25=measure(control.search(query), gold),
+                             ms=ms, degraded=result["degraded_mode"], slots=len(hits),
+                             early=len(prefix.intersection(hits))))
+        return dict(sample=group["sample_id"], turns=len(docs), memories=len(unique),
+                    version=version, rows=rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("binary", "dataset", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--sample", help="Run just this sample_id")
+    parser.add_argument("--reverse", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local-only", action="store_true")
+    mode.add_argument("--models", type=Path, help="Directory of local MiniLM models")
+    args = parser.parse_args()
+    data = [g for g in dataset(args.dataset) if not args.sample or g["sample_id"] == args.sample]
+    if not data:
+        parser.error("Unknown sample")
+    report = dict(binary_sha256=fingerprint(args.binary), dataset_blob=DATA_BLOB,
+                  reverse=args.reverse, local_only=args.local_only, excluded=Counter(), groups=[])
+    backend = local_models(args.models) if args.models else nullcontext()
+    with backend as models:
+        for group in data:
+            run = evaluate(args, group, models, report["excluded"])
+            report["groups"].append(run)
+            print(run["sample"], aggregate(run["rows"], "amem"), flush=True)
+        if models:
+            report["models"] = models.stats()
+    rows = [row for group in report["groups"] for row in group["rows"]]
+    times = sorted(row["ms"] for row in rows)
+    report["summary"] = dict(
+        amem=aggregate(rows, "amem"), bm25=aggregate(rows, "bm25"),
+        multiple=aggregate([r for r in rows if 2 <= r["evidence"] <= 5], "amem"),
+        degraded=sum(r["degraded"] for r in rows),
+        p95_ms=times[math.ceil(len(times) * 0.95) - 1],
+        early=sum(r["early"] for r in rows), slots=sum(r["slots"] for r in rows))
+    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(report["summary"])
+
+
+if __name__ == "__main__":
+    main()

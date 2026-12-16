@@ -148,6 +148,7 @@ impl LexicalIndex {
             None => question_terms(body),
         };
         let exact_count = keywords.map(|_| terms.len());
+        let english = keywords.is_none() && english_text(body);
         let documents = self.lengths.len() as f32;
         let average_length = (self.total_length as f32 / documents).max(1.0);
         let mut evidence = HashMap::<NodeRef, Evidence>::new();
@@ -157,10 +158,30 @@ impl LexicalIndex {
         let mut terms: Vec<_> = terms.into_iter().collect();
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (term, query_term) in terms {
+            // Do not let grammatical scaffolding seed unrelated memories.
+            // Keep it indexed for exact lookups and mixed-language identifiers.
+            if english && question_word(&term) {
+                continue;
+            }
             let postings = self.postings.get(&term);
-            let frequency = postings.map_or(0.0, |items| items.len() as f32);
+            // Keep the corpus size as a common normalizer, but don't let
+            // invisible hits make a project's only match look ubiquitous.
+            let frequency = postings.map_or(0.0, |items| {
+                if english {
+                    items
+                        .iter()
+                        .filter(|p| local_scope(p.node, None).is_some())
+                        .count() as f32
+                } else {
+                    items.len() as f32
+                }
+            });
             let rarity = (1.0 + (documents - frequency + 0.5) / (frequency + 0.5)).ln();
-            let mut weight = query_term.kind.weight() * rarity.clamp(0.2, 4.0);
+            let mut weight = if english {
+                query_term.kind.weight() * rarity
+            } else {
+                query_term.kind.weight() * rarity.clamp(0.2, 4.0)
+            };
             if postings.is_none() && matches!(query_term.kind, TermKind::Fragment) {
                 weight *= 0.5;
             }
@@ -202,7 +223,6 @@ impl LexicalIndex {
             }
         }
 
-        let ascii_query = body.is_ascii();
         let mut ranked = Vec::new();
         for (node, item) in evidence {
             if exact_count.is_some_and(|count| item.words != count) {
@@ -212,8 +232,10 @@ impl LexicalIndex {
                 continue;
             };
             let coverage = item.coverage / query_weight;
-            let independent_matches = if ascii_query {
-                item.words >= 2 && coverage >= if in_scope { 0.45 } else { 0.65 }
+            let independent_matches = if english {
+                // A rare subject may be the only literal overlap with a short reply.
+                // Keep the stricter confidence check below for skipping semantic search.
+                item.words >= 2 || item.words == 1 && coverage >= 0.25
             } else if in_scope {
                 item.han_words >= 1 && (item.words + item.concepts >= 2 || item.fragments >= 3)
                     || item.concepts >= 2 && (item.words >= 1 || item.concepts >= 3)
@@ -255,10 +277,12 @@ impl LexicalIndex {
             } else {
                 0.0
             };
-            let score = (0.72 * coverage
-                + 0.28 * item.relevance / query_weight
-                + concept_bonus
-                + if anchored_topic { 0.18 } else { 0.0 })
+            let lexical = if english {
+                item.relevance / query_weight
+            } else {
+                0.72 * coverage + 0.28 * item.relevance / query_weight
+            };
+            let score = (lexical + concept_bonus + if anchored_topic { 0.18 } else { 0.0 })
                 * if in_scope { 1.32 } else { 1.0 };
             ranked.push(LexicalMatch {
                 node,
@@ -355,6 +379,52 @@ const COMPETING: &[(&str, &str)] = &[
     ("导入", "导出"),
     ("上传", "下载"),
 ];
+
+/// The word index splits on non-ASCII letters. Allow typographic punctuation
+/// in English prose, leaving other scripts to their own retrieval paths.
+pub(crate) fn english_text(text: &str) -> bool {
+    text.bytes().any(|c| c.is_ascii_alphabetic())
+        && !text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+}
+
+fn question_word(term: &str) -> bool {
+    matches!(
+        term,
+        "who"
+            | "when"
+            | "where"
+            | "which"
+            | "why"
+            | "did"
+            | "does"
+            | "do"
+            | "was"
+            | "were"
+            | "are"
+            | "is"
+            | "has"
+            | "have"
+            | "had"
+            | "would"
+            | "could"
+            | "can"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "an"
+            | "it"
+            | "he"
+            | "she"
+            | "they"
+            | "we"
+            | "you"
+            | "his"
+            | "her"
+            | "their"
+    )
+}
 
 // Conversational padding otherwise consumes most of the limited FTS probes
 // and dilutes BM25 coverage. Keep literal keyword search and stored text intact.
@@ -1427,6 +1497,35 @@ mod tests {
         analyze, keyword_terms, matches_keyword, question_body, LexicalIndex, MAX_QUERY_CHARS,
     };
     use crate::engine::graph::NodeRef;
+
+    #[test]
+    fn english_questions_rank_scoped_evidence_before_the_cutoff() {
+        let query = "Where did Erin store the telescope after the trip?";
+        assert!(keyword_terms(query).is_none());
+        for target in [0, 99] {
+            let mut index = LexicalIndex::default();
+            for idx in 0..100 {
+                let text = if idx == target {
+                    "Erin: I left my telescope at home."
+                } else if idx < 80 {
+                    "Erin stored the telescope after the trip in a locker."
+                } else {
+                    "Erin: Did you enjoy the weather?"
+                };
+                index.insert(NodeRef::Memory(idx), &[text]);
+            }
+            let expected = NodeRef::Memory(target);
+            let hits = index.search(query, None, |node, _| match node {
+                NodeRef::Memory(i) if node == expected || i >= 80 => Some(true),
+                _ => None,
+            });
+            assert_eq!(hits.first().map(|hit| hit.node), Some(expected));
+            assert!(!hits[0].confident);
+            assert!(index
+                .search("Where did we go?", None, |_, _| Some(true))
+                .is_empty());
+        }
+    }
 
     #[test]
     fn short_keyword_search_requires_literal_evidence_and_respects_scope() {

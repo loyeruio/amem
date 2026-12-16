@@ -1574,7 +1574,7 @@ impl SqliteStore {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let mut stmt = conn.prepare(
             "SELECT target_type, target_id FROM memories_fts
-             WHERE memories_fts MATCH ?1 LIMIT ?2",
+             WHERE memories_fts MATCH ?1 ORDER BY rank LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![fts_expr, limit as i64], |r| {
             Ok((r.get(0)?, r.get(1)?))
