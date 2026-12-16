@@ -1,6 +1,8 @@
 # Retrieval and handoff benchmarks
 
-**Latest results** · [First reads after writes and evidence coverage](CONSISTENCY_AND_RECALL.md) · [写后即读与多条证据找齐率](CONSISTENCY_AND_RECALL.md#中文速览)
+**Latest results** · [Following missing evidence](EVIDENCE_FOLLOWUP.md) · [按需追查与同预算对照](EVIDENCE_FOLLOWUP.md#中文速览)
+
+**Previous results** · [First reads after writes and evidence coverage](CONSISTENCY_AND_RECALL.md) · [写后即读与多条证据找齐率](CONSISTENCY_AND_RECALL.md#中文速览)
 
 **Follow-up** · [Multi-turn evidence coverage and paired reruns](EVIDENCE_COVERAGE.md) · [多条证据找齐率](EVIDENCE_COVERAGE.md#中文速览)
 

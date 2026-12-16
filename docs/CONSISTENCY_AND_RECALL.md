@@ -1,5 +1,7 @@
 # First reads after writes and evidence coverage at five
 
+[Next experiment · Following missing evidence](EVIDENCE_FOLLOWUP.md) · [按需追查](EVIDENCE_FOLLOWUP.md#中文速览)
+
 A fresh write was visible on **768 of 768 immediate lookups** across three runs. With full local model indexing and deep search, **53 of 384** English questions requiring two to five supporting turns had all their evidence in the first five results. The previous build completed 40. Most of the gain came from questions with two supporting turns.
 
 ## 中文速览

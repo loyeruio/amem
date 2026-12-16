@@ -49,6 +49,27 @@ stdio 适配器使用 Daemon 的本机连接和认证配置。默认从当前账
 
 在另一个已接入的宿主开空白会话，只说「帮我拟一份给同事的迁移说明」，核对是否沿用了偏好。测试本轮例外时加一句「这一份先交代背景」，下一次仍沿用长期设定。
 
+### 已经查到一半，接下来怎么问
+
+比如你问「上次说账单导出出问题了要关哪个开关，谁来关？」Agent 查到了一份清单，里面只有开关名。这时先用 `memory_evidence` 读完整记录，看看有没有前提、修订或反例。
+
+- **指代不清**。如果记录里只写了「按刚才的约定」，在来源状态为 `matched` 且返回了游标时，用 `session_read` 读取该来源的 `session_id`。把 `context_cursor` 传给 `cursor` 来看前文，或用 `read_cursor` 直达原句。长对话按 `next_cursor` 翻页，核对同一 `turn_index` 的 `source_signature`。签名对不上时重新核实。
+- **还缺具体事实**。带着清单里的开关名查「谁负责关闭这个开关」，在 `exclude_memory_ids` 里传入已经看过的记忆 ID。用第一次检索的项目目录和可见范围。返回的 ID 取自预览的 `id` 字段，下面的名称和 ID 仅作示例。
+- **可以停了**。查到关闭条件，仍查不到谁负责，就把这两件事分开回答。维护清单的人未必有权关开关。证据足够、没有新线索或用完预算时结束。
+
+```json
+{
+  "query": "松塔开关由谁关闭",
+  "workspace_path": "C:\\Projects\\Billing",
+  "exclude_memory_ids": ["first-memory-id", "second-memory-id"],
+  "top_k": 5
+}
+```
+
+这组参数传给 `memory_recall`。每次最多排除 32 个 ID，每个最多 256 字节。排除只对这次返回的记忆生效，不会修改库。传入非空列表时，MCP 默认略过个人简介、Wiki 和会话摘录。需要摘录可以显式传 `include_session_excerpt: true`。同一事实可能有多个 ID，分页检索也有候选上限，查空时只能说这次没找到。
+
+以上步骤由正在对话的 Agent 按需选择。升级后重连 MCP，确认工具参数中出现 `exclude_memory_ids`。召回内容只作参考，原话匹配只能证明记录与原文一致。具体用法和实测见[按需追查评测](EVIDENCE_FOLLOWUP.md#中文速览)。
+
 ### Codex 交互与非交互模式工具授权
 
 交互会话可把 AMEM 的 `memory_recall`、`memory_read_wiki`、`session_peek` 加入只读工具的自动审批名单。`memory_remember` 和 `memory_reinforce` 会写数据，保持按需确认，在用户明确交代时调用。非交互流程也使用同一份只读名单。需要写入时，把授权和写入操作限定在该步骤。避免为单个只读工具使用一键全量放行。
