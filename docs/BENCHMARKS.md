@@ -1,6 +1,8 @@
 # Retrieval and handoff benchmarks
 
-**Latest results** · [Following missing evidence](EVIDENCE_FOLLOWUP.md) · [按需追查与同预算对照](EVIDENCE_FOLLOWUP.md#中文速览)
+**Latest results** · [Answer quality, source checks and cross-session evidence](ANSWER_QUALITY.md) · [回答、出处与跨会话证据](ANSWER_QUALITY.md#中文速览)
+
+**Follow-up retrieval** · [Following missing evidence](EVIDENCE_FOLLOWUP.md) · [按需追查与同预算对照](EVIDENCE_FOLLOWUP.md#中文速览)
 
 **Previous results** · [First reads after writes and evidence coverage](CONSISTENCY_AND_RECALL.md) · [写后即读与多条证据找齐率](CONSISTENCY_AND_RECALL.md#中文速览)
 

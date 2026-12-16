@@ -27,16 +27,24 @@ sources 是本次资料中支持结论的 id 字符串数组。列齐必要依�
 其余情况 action 填 done，argument 填 null。补查最多一次。"""
 
 
+def has_support(need, visible):
+    return all(k in visible or (not k.endswith("+") and k + "+" in visible) for k in need)
+
+
 def score(target, visible, response):
     """An ID ending in + requires the original exchange, not only its note."""
     refs = response["sources"]
     need = set(target.required)
     allowed = need | set(target.optional)
-    ids = {label(k.rstrip("+")): k for k in visible}
-    cited = {ids[r] for r in refs if r in ids}
-    available = need <= set(visible)
+    # Opening a note preserves its identity. A bare note cannot, however,
+    # discharge a requirement for the underlying exchange.
+    ids = {label(k.removesuffix("+")) for k in visible}
+    required_ids = {label(k.removesuffix("+")) for k in need}
+    allowed_ids = {label(k.removesuffix("+")) for k in allowed}
+    available = has_support(need, visible)
     correct = (response["state"], response["value"]) == (target.state, target.value)
-    valid = len(set(refs)) == len(refs) == len(cited) and need <= cited <= allowed
+    valid = (available and len(set(refs)) == len(refs)
+             and required_ids <= set(refs) <= allowed_ids.intersection(ids))
     if not available:
         issue = "missing_evidence"
     elif not correct:
@@ -73,20 +81,20 @@ def validate(answer):
     return answer
 
 
-def invoke(store, pair, docs, allow):
+def invoke(store, pair, docs, allow, limit=384):
     data = dict(question=pair.question, records=store.view(docs), can_follow_up=allow)
     visible = [k + "+" if k in store.preceding and text != store.notes[k] else k
                for k, text in docs.items()]
     start = time.perf_counter()
     attempt = dict(visible=visible, tokens=None)
     try:
-        raw, attempt["tokens"] = chat(PROMPT, data, limit=384)
+        raw, attempt["tokens"] = chat(PROMPT, data, limit=limit)
         answer = validate(parse(raw))
         if not allow and answer["action"] != "done":
             raise ValueError("Unrequested continuation")
         attempt["response"] = answer
     except IncompleteResponse as exc:
-        attempt.update(error="IncompleteResponse", tokens=exc.tokens)
+        attempt.update(error="IncompleteResponse", reason=exc.reason, tokens=exc.tokens)
     except Exception as exc:
         # Do not serialize provider error pages, request bodies or credentials.
         attempt["error"] = type(exc).__name__
@@ -124,7 +132,11 @@ def evaluate(store, history, after, pair, use_chat):
             guided.append(invoke(store, pair, more, False))
     attempts = dict(first=[first], wide=[invoke(store, pair, wide, False)], guided=guided,
                     history=[invoke(store, pair, history, False)])
-    target = pair.after if after else pair.before
+    return score_attempts(row, pair, attempts)
+
+
+def score_attempts(row, pair, attempts):
+    target = pair.after if row["after"] else pair.before
     row["attempts"] = attempts
     row["scores"] = {}
     for mode, calls in attempts.items():
@@ -132,7 +144,7 @@ def evaluate(store, history, after, pair, use_chat):
         if "response" in last:
             result = score(target, last["visible"], last["response"])
         else:
-            result = dict(available=set(target.required) <= set(last["visible"]),
+            result = dict(available=has_support(target.required, last["visible"]),
                           correct=False, grounded=False, unsupported_assertion=False,
                           issue="invalid_response")
         row["scores"][mode] = result
@@ -158,13 +170,32 @@ def summary(rows):
     return modes
 
 
+def rescore(report):
+    """Score frozen attempts offline. No model or store reads."""
+    pairs = {p.name: p for p in PAIRS}
+    rows = [score_attempts(dict(r), pairs[r["case"]], r["attempts"]) for r in report["rows"]]
+    changes = [dict(case=r["case"], after=r["after"], mode=mode, old=r["scores"][mode], new=value)
+               for r, revised in zip(report["rows"], rows)
+               for mode, value in revised["scores"].items() if r["scores"][mode] != value]
+    return dict(changes=changes, summary=summary(rows))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--binary", type=Path)
+    source.add_argument("--rescore", type=Path, help="Check a saved report without making calls")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--use-chat", action="store_true", help="Send synthetic records to configured model")
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
+    if args.rescore:
+        if args.use_chat or args.output:
+            parser.error("--rescore is offline and prints to stdout")
+        print(json.dumps(rescore(json.loads(args.rescore.read_text(encoding="utf-8")))))
+        return
+    if not args.output or args.output.exists():
+        parser.error("Provide a new --output file")
     if args.use_chat and not all(os.environ.get("BENCH_LLM_" + k) for k in ("BASE", "MODEL", "KEY")):
         parser.error("Set BENCH_LLM_BASE, BENCH_LLM_MODEL, BENCH_LLM_KEY for chat")
     binary = args.binary.resolve()

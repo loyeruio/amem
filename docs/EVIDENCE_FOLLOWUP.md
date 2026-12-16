@@ -1,5 +1,7 @@
 # How much does one more lookup help?
 
+See [answer quality and cross-session evidence](ANSWER_QUALITY.md) for paired tests of what the caller ultimately concludes.
+
 On **384 multi-evidence questions**, one local lookup completed 40 at five results and 63 at ten. Asking twice for five distinct results completed 64. Most of the gain came from reading more. A separate 28-question pilot found more relevant records by changing the query, with **four complete cases in both matched arms**. Keep follow-ups optional.
 
 ## 中文速览

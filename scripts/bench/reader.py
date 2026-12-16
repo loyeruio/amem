@@ -61,6 +61,8 @@ def grade(task, records, reply, canonical):
     if (value is not None and not isinstance(value, str) or not isinstance(citations, list)
             or len(set(citations)) != len(citations) or not set(citations) <= records.keys()):
         raise ValueError("Use a string or null and distinct visible references")
+    if (value is None and citations) or (value is not None and not value.strip()):
+        raise ValueError("Use null and no citations to abstain")
     expected = normalize(str(task["answer"]))
     actual = normalize(value or "")
     count = sum((Counter(expected) & Counter(actual)).values())
@@ -85,6 +87,12 @@ def score_sheet(groups, sheet, answers):
             records = entry["records"]
             if entry["question"] != task["question"] or len(records) > 5 or not records.keys() <= docs.keys():
                 raise ValueError("Unexpected question or sources")
+            for turn, preview in records.items():
+                source = " ".join(docs[turn].split())
+                body = preview.partition("] F:")[2]
+                if not body or (body != source and not (
+                        body.endswith("…") and len(body) > 1 and source.startswith(body[:-1]))):
+                    raise ValueError("Preview does not match its cited turn")
             results[key] = grade(task, records, answers[key], docs)
     return results
 
