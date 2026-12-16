@@ -306,6 +306,8 @@ impl SqliteStore {
         }
         search_keys(&db, &terms, &mut keys, 48)?;
         // Expand the best document hits, not an entire project or session.
+        keys.memory
+            .retain(|id| !req.exclude_memory_ids.contains(id));
         keys.memory.truncate(384);
         keys.wiki.truncate(64);
         if let Some(session) = &req.session_id {
@@ -317,7 +319,8 @@ impl SqliteStore {
         let mut snap = keys.hydrate(&db, None)?;
         let same = |key: Option<&str>| project_scope.contains(key);
         snap.memories.retain(|m| {
-            if !matches!(m.status.as_str(), "active" | "consolidated")
+            if req.exclude_memory_ids.contains(&m.id)
+                || !matches!(m.status.as_str(), "active" | "consolidated")
                 || m.valid_from > now
                 || m.valid_to.is_some_and(|t| t <= now)
             {

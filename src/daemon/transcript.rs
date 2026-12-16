@@ -228,6 +228,11 @@ fn slice_turn(turn: &TranscriptTurn, start: usize, limit: usize) -> TurnSlice {
     }
 }
 
+pub(super) fn readable_dialogue(turn: &TranscriptTurn) -> bool {
+    is_dialogue(turn)
+        && (turn.role != "user" || !crate::quality::answer_text(&turn.text).is_empty())
+}
+
 fn read_window(
     id: String,
     turns: Vec<TranscriptTurn>,
@@ -244,11 +249,7 @@ fn read_window(
     }) {
         return Err((StatusCode::BAD_REQUEST, "Use tail=1..24 without query"));
     }
-    let mut turns: Vec<_> = turns
-        .into_iter()
-        .filter(is_dialogue)
-        .filter(|turn| turn.role != "user" || !crate::quality::answer_text(&turn.text).is_empty())
-        .collect();
+    let mut turns: Vec<_> = turns.into_iter().filter(readable_dialogue).collect();
     let mut page = SessionReadPage {
         session_id: id,
         partial: false,

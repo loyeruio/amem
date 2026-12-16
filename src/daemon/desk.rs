@@ -289,6 +289,7 @@ async fn answer_chat(state: AppState, input: ChatRequest) -> DeskResult<Answer> 
             let (result, trace_id) = observed_recall(
                 &state,
                 &RecallRequest {
+                    exclude_memory_ids: Default::default(),
                     query: latest.text.clone(),
                     keywords: Vec::new(),
                     workspace_path: workspace.clone(),
@@ -541,6 +542,7 @@ async fn answer_chat(state: AppState, input: ChatRequest) -> DeskResult<Answer> 
             let (response, id) = observed_recall(
                 &state,
                 &RecallRequest {
+                    exclude_memory_ids: Default::default(),
                     query: latest.text.clone(),
                     keywords: Vec::new(),
                     workspace_path: workspace,

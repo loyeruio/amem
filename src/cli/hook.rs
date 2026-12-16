@@ -82,6 +82,7 @@ async fn handle_hook_event(cfg: &AppConfig, agent: &str, event: &Value) -> Resul
             return Ok(json!({}));
         }
         let req = RecallRequest {
+            exclude_memory_ids: Default::default(),
             query: truncate_chars(prompt, MAX_PROMPT_CHARS),
             keywords: vec![],
             workspace_path: cwd,

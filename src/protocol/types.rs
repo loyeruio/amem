@@ -122,8 +122,59 @@ pub struct RememberResponse {
     pub queued_embeddings: usize,
 }
 
+/// Negative filter only. IDs are never resolved, so knowing an ID cannot grant access.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct ExcludedMemoryIds(Vec<String>);
+
+impl ExcludedMemoryIds {
+    pub(crate) const MAX: usize = 32;
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.0
+            .binary_search_by(|item| item.as_str().cmp(id))
+            .is_ok()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn from_args(args: &serde_json::Value) -> serde_json::Result<Self> {
+        args.get("exclude_memory_ids")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+}
+
+impl TryFrom<Vec<String>> for ExcludedMemoryIds {
+    type Error = &'static str;
+
+    fn try_from(mut ids: Vec<String>) -> Result<Self, Self::Error> {
+        if ids.len() > Self::MAX
+            || ids.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 256
+                    || id.trim() != id
+                    || id.chars().any(char::is_control)
+            })
+        {
+            return Err(
+                "exclude_memory_ids accepts at most 32 non-empty IDs of up to 256 bytes each",
+            );
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(Self(ids))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallRequest {
+    #[serde(default, skip_serializing_if = "ExcludedMemoryIds::is_empty")]
+    pub exclude_memory_ids: ExcludedMemoryIds,
     pub query: String,
     #[serde(default)]
     pub keywords: Vec<String>,

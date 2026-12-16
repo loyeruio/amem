@@ -79,6 +79,7 @@ pub async fn cmd_recall(
 
     let resp = client
         .recall(&RecallRequest {
+            exclude_memory_ids: Default::default(),
             query,
             keywords: kw_vec,
             workspace_path: current_pwd(),

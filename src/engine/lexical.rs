@@ -630,9 +630,15 @@ pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
             };
             let valid = if han {
                 (2..=8).contains(&term.chars().count())
-                    && !["如何", "怎么", "为什么", "有没有", "帮我", "请问"]
-                        .iter()
-                        .any(|prefix| term.starts_with(prefix))
+                    // A short clause can be a question even after an entity or
+                    // a space. Requiring that whole clause loses the answer.
+                    && ![
+                        "如何", "怎么", "怎样", "什么", "何时", "为何", "哪些", "哪个",
+                        "哪条", "哪里", "是否", "能否", "能不能", "有没有", "是不是",
+                        "帮我", "请问",
+                    ]
+                    .iter()
+                    .any(|marker| term.contains(marker))
                     && !term.ends_with(['吗', '呢', '嘛'])
             } else {
                 let length = if term.bytes().all(|ch| ch.is_ascii_digit()) {
@@ -1754,6 +1760,28 @@ mod tests {
         assert!(hits[0].confident);
         let weak_hits = index.search(query, None, |node, _| (node == weak).then_some(true));
         assert!(weak_hits.iter().all(|hit| !hit.confident));
+    }
+
+    #[test]
+    fn short_han_questions_do_not_require_verbatim_interrogatives() {
+        let mut index = LexicalIndex::default();
+        let fact = NodeRef::Memory(0);
+        index.insert(fact, &["松塔开关只在错误率连续五分钟超过百分之一时关闭。"]);
+        for query in [
+            "松塔开关 什么时候关闭",
+            "何时关闭松塔开关",
+            "松塔开关怎么关",
+        ] {
+            let terms = keyword_terms(query);
+            assert!(terms.is_none(), "{query}");
+            let hits = index.search(query, terms.as_deref(), |_, _| Some(true));
+            assert_eq!(hits.first().map(|hit| hit.node), Some(fact), "{query}");
+        }
+        assert!(keyword_terms("TokenOps 哪些问题").is_none());
+        assert_eq!(
+            keyword_terms("松塔开关 关闭").unwrap(),
+            ["松塔开关", "关闭"]
+        );
     }
 
     #[test]

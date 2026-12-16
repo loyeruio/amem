@@ -92,6 +92,47 @@ def prepare_vectors(api, project, count, fill):
             total = current
 
 
+def followup_controls(api, project, query, first, allowed, plan, key):
+    """Run controls without labels. The caller decides whether and what to ask next."""
+    def ask(text, limit, seen):
+        response = api("recall", dict(query=text, workspace_path=project,
+                       source_agent="amem-eval", top_k=limit, wiki_top_k=0, local_only=True,
+                       include_session_excerpt=False, exclude_memory_ids=seen))
+        ids = [hit["memory_id"] for hit in response["memory_hits"]]
+        if (response["degraded_mode"] or len(ids) > limit or len(set(ids)) != len(ids)
+                or not set(ids) <= allowed or not set(ids).isdisjoint(seen)):
+            raise ValueError(f"Unexpected follow-up results for {key}")
+        return ids
+
+    controls = {"wide": ask(query, 10, []), "repeat": first + ask(query, 5, first)}
+    if key in plan:
+        follow = plan[key]
+        # Isolate query reformulation from the caller's stop decision.
+        controls["same_budget"] = controls["repeat"] if follow else first
+        controls["guided"] = first + ask(follow, 5, first) if follow else first
+    return controls
+
+
+def followup_summary(rows, plan):
+    selected = [r for r in rows if "guided" in r]
+    if len(selected) != len(plan):
+        raise ValueError("Expected exactly one scored question per pilot decision")
+
+    followups = sum(bool(q) for q in plan.values())
+
+    def arm(subset, method):
+        extra = {"repeat": len(subset), "same_budget": followups, "guided": followups}
+        slots = "slots" if method == "amem" else method + "_slots"
+        return dict(aggregate(subset, method), calls=len(subset) + extra.get(method, 0),
+                    slots=sum(r[slots] for r in subset),
+                    turns=sum(round(r[method]["recall"] * r["evidence"]) for r in subset))
+
+    return dict(multiple={m: arm([r for r in rows if 2 <= r["evidence"] <= 5], m)
+                          for m in ("amem", "wide", "repeat")},
+                pilot={m: arm(selected, m) for m in ("amem", "wide", "repeat", "same_budget", "guided")},
+                followups=followups)
+
+
 def evaluate(args, group, models, excluded):
     limit = 32 if args.probe else 5
     docs = list(turns(group["conversation"]))
@@ -143,6 +184,13 @@ def evaluate(args, group, models, excluded):
                        early=len(prefix.intersection(prefix_hits)))
             row["vector_slots"] = sum("memory_vector" in hit.get("triggered_by", [])
                                       for hit in result["memory_hits"][:5])
+            if args.followups is not None:
+                key = f"{group['sample_id']}#{i}"
+                controls = followup_controls(api, project, query, prefix_hits, unique.keys(),
+                                             args.followups, key)
+                for mode, found in controls.items():
+                    row[mode] = measure(found, gold)
+                    row[mode + "_slots"] = len(found)
             if args.probe:
                 row["at32"] = measure(hits, gold)
             rows.append(row)
@@ -161,9 +209,19 @@ def main():
     mode.add_argument("--probe", action="store_true",
                       help="Separate offline diagnostic at 32 results. Do not use its latency as top-five latency.")
     mode.add_argument("--models", type=Path, help="Directory of local MiniLM models")
+    parser.add_argument("--followups", type=Path, metavar="PLAN",
+                        help="Separate local-only ten-slot controls and a fixed caller plan")
     parser.add_argument("--index-facts", action="store_true",
                         help="Prepare all temporary fact embeddings with the local models before scoring")
     args = parser.parse_args()
+    if args.followups is not None:
+        if not args.local_only:
+            parser.error("--followups requires --local-only")
+        plan = json.loads(args.followups.read_text(encoding="utf-8"))
+        if (not isinstance(plan, dict) or not plan or any(
+                q is not None and (not isinstance(q, str) or not q.strip()) for q in plan.values())):
+            parser.error("Expected sample#question keys with a focused query or null to stop")
+        args.followups = plan
     if args.index_facts and not args.models:
         parser.error("--index-facts requires --models")
     data = [g for g in dataset(args.dataset) if not args.sample or g["sample_id"] == args.sample]
@@ -193,6 +251,8 @@ def main():
         early=sum(r["early"] for r in rows), slots=sum(r["slots"] for r in rows))
     if args.probe:
         report["summary"]["multiple_at32"] = aggregate(multiple, "at32")
+    if args.followups is not None:
+        report["followups"] = followup_summary(rows, args.followups)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(report["summary"])
 

@@ -16,16 +16,22 @@ def fingerprint(binary):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def environment(root):
+    temp = str(root)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
+        ("AMEM_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "BENCH_"))}
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "AMEM_PERSONAL_HOME",
+                "AMEM_PERSONAL_VAULT_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        env[key] = temp
+    env.update(CI="1", AMEM_PERSONAL_DATA_DIR=str(root / "data"), AMEM_NO_AUTO_OPEN="1")
+    return env
+
+
 @contextmanager
-def isolated(binary, models=None, *, seed=None):
+def isolated(binary, models=None, *, seed=None, codex_fixture=None):
     with tempfile.TemporaryDirectory(prefix="amem-eval-") as temp:
         root = Path(temp)
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(
-            ("AMEM_", "OPENAI_", "ANTHROPIC_", "DEEPSEEK_", "BENCH_"))}
-        for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "AMEM_PERSONAL_HOME",
-                    "AMEM_PERSONAL_VAULT_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
-            env[key] = temp
-        env.update(CI="1", AMEM_PERSONAL_DATA_DIR=str(root / "data"), AMEM_NO_AUTO_OPEN="1")
+        env = environment(root)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -35,6 +41,11 @@ def isolated(binary, models=None, *, seed=None):
                         wiki=dict(dir=str(root / "wiki"), git_versioning=False),
                         llm=dict(enabled=False), embedding=dict(enabled=False),
                         reranker=dict(enabled=False))
+        if codex_fixture is not None:
+            logs = root / "logs"
+            logs.mkdir()
+            codex_fixture(logs, root)
+            settings["collector"] = dict(enabled=True, sources=[dict(adapter="codex", path=str(logs))])
         expected = 0
         if seed is not None:
             # Explicit writes can return while background graph rebuilds are still

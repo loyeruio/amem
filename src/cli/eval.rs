@@ -95,6 +95,7 @@ pub(crate) async fn run(cfg: &AppConfig, path: &Path, json: bool) -> Result<()> 
         let started = Instant::now();
         let response = client
             .recall(&RecallRequest {
+                exclude_memory_ids: Default::default(),
                 query: case.query.clone(),
                 keywords: case.keywords.clone(),
                 workspace_path: case.workspace_path.clone(),

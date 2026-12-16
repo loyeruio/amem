@@ -471,6 +471,7 @@ pub(crate) async fn duplex_recall(
         cfg,
     } = resources;
     let start = Instant::now();
+    let excluded = &req.exclude_memory_ids;
     let profile = profile_topics(&req.query);
     if profile.is_some() || (req.keywords.is_empty() && crate::quality::is_noise(&req.query)) {
         let mut memory_hits = Vec::new();
@@ -480,6 +481,9 @@ pub(crate) async fn duplex_recall(
                     break;
                 }
                 if let Some(hit) = store.personal_preference(topic)? {
+                    if excluded.contains(&hit.memory_id) {
+                        continue;
+                    }
                     memory_hits.push(hit);
                 }
             }
@@ -534,6 +538,9 @@ pub(crate) async fn duplex_recall(
         let preference_limit = req.top_k.saturating_sub(1).max(1);
         for topic in PreferenceTopic::for_request(&req.query) {
             if let Some(hit) = store.personal_preference(topic)? {
+                if excluded.contains(&hit.memory_id) {
+                    continue;
+                }
                 preferences.push(hit);
                 if preferences.len() == preference_limit {
                     break;
@@ -567,6 +574,7 @@ pub(crate) async fn duplex_recall(
             );
         }
     }
+    handoff_memories.retain(|id| !excluded.contains(id));
     refresh::ensure_async(graph, store, embedder.index()).await?;
     let paged = store.paged()?;
     let has_remote_projects = paged
@@ -641,11 +649,11 @@ pub(crate) async fn duplex_recall(
                 |node, terms| match node {
                     NodeRef::Memory(idx) => {
                         let memory = &g.mem_meta[idx as usize];
-                        let valid =
-                            memory_matches_context(memory, &scope, req.session_id.as_deref())
-                                && matches!(memory.status.as_str(), "active" | "consolidated")
-                                && memory.valid_from <= now
-                                && memory.valid_to.is_none_or(|end| end > now);
+                        let valid = !excluded.contains(&memory.id)
+                            && memory_matches_context(memory, &scope, req.session_id.as_deref())
+                            && matches!(memory.status.as_str(), "active" | "consolidated")
+                            && memory.valid_from <= now
+                            && memory.valid_to.is_none_or(|end| end > now);
                         let fact = fact_text(&memory.compact_line);
                         let fields = if terms
                             .is_some_and(|terms| terms.iter().all(|term| term.is_ascii()))
@@ -733,6 +741,7 @@ pub(crate) async fn duplex_recall(
                 store
                     .exact_raw_identifier(identifier, hash, None, req.session_id.as_deref())?
                     .into_iter()
+                    .filter(|id| !excluded.contains(id))
                     .map(|id| ("memory", id, 0.80)),
             );
         }
@@ -759,12 +768,13 @@ pub(crate) async fn duplex_recall(
         let now = now_ts();
         g.facts.model == embedder.index().key
             && g.facts.items.iter().any(|(id, _)| {
-                g.mem_id_to_idx.get(id).is_some_and(|idx| {
-                    let m = &g.mem_meta[*idx as usize];
-                    scope.contains(m.workspace_hash.as_deref())
-                        && m.valid_from <= now
-                        && m.valid_to.is_none_or(|end| end > now)
-                })
+                !excluded.contains(id)
+                    && g.mem_id_to_idx.get(id).is_some_and(|idx| {
+                        let m = &g.mem_meta[*idx as usize];
+                        scope.contains(m.workspace_hash.as_deref())
+                            && m.valid_from <= now
+                            && m.valid_to.is_none_or(|end| end > now)
+                    })
             })
     };
     let contested = explore
@@ -805,7 +815,9 @@ pub(crate) async fn duplex_recall(
         let g = graph.read().expect("graph read lock poisoned");
         let visible = |node| match node {
             NodeRef::Memory(idx) => {
-                memory_matches_context(&g.mem_meta[idx as usize], &scope, req.session_id.as_deref())
+                let memory = &g.mem_meta[idx as usize];
+                !excluded.contains(&memory.id)
+                    && memory_matches_context(memory, &scope, req.session_id.as_deref())
             }
             NodeRef::Wiki(idx) => wiki_matches_context(&g.wiki_meta[idx as usize], &scope),
             _ => true,
@@ -1497,6 +1509,7 @@ mod tests {
             (Some(beta), Some(&b)),
         ] {
             let req = RecallRequest {
+                exclude_memory_ids: Default::default(),
                 query: "boundaryprobe".into(),
                 keywords: cue.clone(),
                 workspace_path: workspace,

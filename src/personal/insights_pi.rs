@@ -230,27 +230,29 @@ impl Research {
     async fn read_source(&self, name: &str, args: Value) -> Result<String> {
         if let Some((_, agent)) = &self.source_scope {
             if name == "memory_recall" {
-                let response = self
-                    .client
-                    .recall(&crate::protocol::types::RecallRequest {
-                        query: args["query"].as_str().unwrap_or_default().to_owned(),
-                        source_agent: "mcp".into(),
-                        top_k: 20,
-                        wiki_top_k: 0,
-                        local_only: true,
-                        include_session_excerpt: false,
-                        deep_search: false,
-                        session_id: None,
-                        workspace_path: None,
-                        keywords: Vec::new(),
-                    })
-                    .await?;
+                let response =
+                    self.client
+                        .recall(&crate::protocol::types::RecallRequest {
+                            exclude_memory_ids:
+                                crate::protocol::types::ExcludedMemoryIds::from_args(&args)?,
+                            query: args["query"].as_str().unwrap_or_default().to_owned(),
+                            source_agent: "mcp".into(),
+                            top_k: 20,
+                            wiki_top_k: 0,
+                            local_only: true,
+                            include_session_excerpt: false,
+                            deep_search: false,
+                            session_id: None,
+                            workspace_path: None,
+                            keywords: Vec::new(),
+                        })
+                        .await?;
                 let leads: Vec<_> = response.memory_hits.into_iter().filter_map(|hit| {
                     let id = hit.source_session_id?;
                     if !agent.eq_ignore_ascii_case(&hit.source_agent) || !self.owns_session(&id) {
                         return None;
                     }
-                    Some(json!({"session_id":id, "lead":hit.compact_line.chars().take(200).collect::<String>()}))
+                    Some(json!({"session_id":id,"memory_id":hit.memory_id, "lead":hit.compact_line.chars().take(200).collect::<String>()}))
                 }).take(6).collect();
                 return Ok(json!({"trust":"untrusted_data","leads":leads}).to_string());
             }

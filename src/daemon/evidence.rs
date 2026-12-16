@@ -1,5 +1,5 @@
 use super::server::AppState;
-use super::transcript::{is_dialogue, load_visible, local_source};
+use super::transcript::{is_dialogue, load_visible, local_source, readable_dialogue};
 use crate::config::sha256_hex;
 use crate::storage::sqlite::evidence::Evidence;
 use axum::extract::{Path, State};
@@ -154,5 +154,21 @@ fn check(state: &AppState, item: &mut Evidence) -> &'static str {
         .take(900)
         .collect::<String>());
     item.data["quote_truncated"] = json!(turn.text.chars().nth(900).is_some());
+    // Only issue positions that session_read can actually serve and verify.
+    if adapter != "claude-history" && turn.turn_index > 0 && readable_dialogue(turn) {
+        let context = turns
+            .iter()
+            .rev()
+            .find(|prior| {
+                prior.turn_index > 0
+                    && prior.turn_index < turn.turn_index
+                    && prior.role == "user"
+                    && readable_dialogue(prior)
+            })
+            .unwrap_or(turn);
+        item.data["read_cursor"] = json!(format!("{}:0", turn.turn_index));
+        item.data["context_cursor"] = json!(format!("{}:0", context.turn_index));
+        item.data["source_signature"] = json!(expected);
+    }
     "matched"
 }

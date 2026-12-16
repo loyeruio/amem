@@ -72,10 +72,10 @@ def check(binary, server):
     with isolated(binary, models, seed=seed) as (root, api, _):
         api("consolidate", dict(compact=False, distill=False))
         server.calls.clear()
-        def search(deep=True, local=False):
+        def search(deep=True, local=False, seen=()):
             result = api("recall", dict(query=QUERY, workspace_path=str(Path(root) / "A"),
                          source_agent="test", top_k=5, wiki_top_k=0, deep_search=deep,
-                         local_only=local, include_session_excerpt=False))
+                         local_only=local, include_session_excerpt=False, exclude_memory_ids=seen))
             return {r["memory_id"]: r["triggered_by"] for r in result["memory_hits"]}, result["degraded_mode"]
 
         server.mode = "accept"
@@ -98,6 +98,13 @@ def check(binary, server):
             if degraded != (mode == "failure"):
                 raise AssertionError(("degradation", mode, degraded))
             print(f"{mode} passed, {len(hits)} hits, degraded={degraded}")
+        server.mode = "accept"
+        server.documents.clear()
+        hits, degraded = search(seen=[ids["direct"]])
+        docs = " ".join(server.documents).lower()
+        if degraded or set(hits) != {ids["detail"]} or "foreign" in docs or "trunk" in docs:
+            raise AssertionError(("follow-up exposed excluded text", hits, docs))
+        print("Verified the model saw only new, in-scope evidence.")
 
 
 if __name__ == "__main__":
