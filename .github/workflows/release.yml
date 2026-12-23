@@ -24,13 +24,17 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows_x86_64
+          # Cross-compile with the Apple SDK. Reserve one ARM runner for
+          # the full native test suite and the exact offline npm candidate.
           - os: macos-15
+            build_os: macos-15-intel
+            retry_os: macos-26
             target: aarch64-apple-darwin
             platform: macos_aarch64
           - os: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos_x86_64
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.build_os || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,7 +49,7 @@ jobs:
           python-version: "3.12"
       - &check-mac-architecture
         name: Check native Mac runner and Node architecture
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.job == 'verify-npm' || !matrix.build_os)
         shell: bash
         run: |
           case "${{ matrix.target }}" in
@@ -79,12 +83,13 @@ jobs:
       - name: Lint Rust including tests
         run: cargo +stable clippy --locked --all-targets --target ${{ matrix.target }} -- -D warnings
 
-      - run: cargo +stable test --locked --target ${{ matrix.target }}
+      - if: matrix.build_os == ''
+        run: cargo +stable test --locked --target ${{ matrix.target }}
       - run: cargo +stable build --locked --release --target ${{ matrix.target }}
       - name: Check Windows release memory
         if: matrix.platform == 'windows_x86_64'
         run: python scripts/check-memory.py target/${{ matrix.target }}/release/amem.exe
-      - name: Package the binary and confirm it starts
+      - name: Check target and package the binary
         shell: bash
         run: |
           target="${{ matrix.target }}"
@@ -93,11 +98,15 @@ jobs:
           if [[ "$platform" == windows_* ]]; then binary="$binary.exe"; fi
           if [[ "$platform" == macos_* ]]; then
             lipo -info "$binary"
-            test "$(lipo -archs "$binary")" = "$(uname -m)"
+            expected=x86_64
+            if [[ "$target" == aarch64-apple-darwin ]]; then expected=arm64; fi
+            test "$(lipo -archs "$binary")" = "$expected"
           fi
-          version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
-          test "$("$binary" --version)" = "amem $version"
-          python scripts/check-workspace.py "$binary"
+          if [[ "${{ matrix.build_os }}" == "" ]]; then
+            version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+            test "$("$binary" --version)" = "amem $version"
+            python scripts/check-workspace.py "$binary"
+          fi
           python scripts/package-personal.py "$target" "$platform"
       - uses: actions/upload-artifact@v4
         with:
@@ -107,7 +116,7 @@ jobs:
 
   github-release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, verify-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -187,7 +196,8 @@ jobs:
   verify-npm:
     needs: npm-package
     strategy: *native-platforms
-    runs-on: ${{ matrix.os }}
+    # A manual retry can use a second standard ARM image if capacity runs out.
+    runs-on: ${{ github.run_attempt != '1' && matrix.retry_os || matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -203,6 +213,14 @@ jobs:
           name: amem-npm-tarball
           path: dist-npm/
       - *check-mac-architecture
+      - name: Run deferred Rust tests on the native target
+        if: matrix.build_os != ''
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          npm --prefix harness/pi/ui ci --replace-registry-host=always --registry=https://registry.npmjs.org --no-audit --no-fund
+          npm --prefix harness/pi/ui run build
+          cargo +stable test --locked --target ${{ matrix.target }}
       - name: Install the candidate offline and check CLI and MCP
         shell: python
         env:
