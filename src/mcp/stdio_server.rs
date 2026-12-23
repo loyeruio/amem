@@ -944,6 +944,27 @@ pub(crate) fn format_compact_recall(resp: &DuplexRecallResponse) -> String {
         return "No relevant memories found. (No confirmed preferences, facts, or Wiki pages matched this query.)".into();
     }
     let mut lines = Vec::new();
+    if let Some(review) = &resp.decision {
+        let hint = match review.status {
+            DecisionStatus::Excerpt => {
+                "The first session excerpt is the selected evidence. Check its exact wording."
+            }
+            DecisionStatus::Memory => {
+                "A memory was selected. Verify the cited source before relying on it."
+            }
+            DecisionStatus::Context => "Read the surrounding conversation before concluding.",
+            DecisionStatus::Conflict => {
+                "Possible disagreement. Compare the original sources and dates."
+            }
+            DecisionStatus::Insufficient => {
+                "No clear answer in the candidates. The original matches are leads only."
+            }
+            DecisionStatus::Unavailable => {
+                "Decision model unavailable. Original retrieval order retained."
+            }
+        };
+        lines.push(format!("Evidence review ({}) — {hint}", review.candidates));
+    }
     if let Some(activity) = &resp.project_activity {
         lines.push(format!("## Project activity: {} | current_time_utc={} | requested_since_utc={} | older_records={}",
             activity.name, activity.as_of, activity.since.as_deref().unwrap_or("unspecified"), activity.includes_older_records));

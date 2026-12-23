@@ -14,6 +14,7 @@ enum ModelKind {
     Llm,
     Embedding,
     Reranker,
+    Decision,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +59,7 @@ pub(super) async fn run(
         ModelKind::Llm => use_draft!(llm),
         ModelKind::Embedding => use_draft!(embedding),
         ModelKind::Reranker => use_draft!(reranker),
+        ModelKind::Decision => use_draft!(decision),
     }
     temporary.apply(&mut config);
     config.validate().map_err(|_| {
@@ -87,6 +89,10 @@ pub(super) async fn run(
             .embed_one("Amem model connection test")
             .await
             .map(|vector| Some(vector.len())),
+        ModelKind::Decision => crate::embedding::decision::DecisionClient::new(config.decision)
+            .probe()
+            .await
+            .map(|_| None),
         ModelKind::Reranker => RerankerClient::new(config.reranker)
             .rerank(
                 "search indexing",

@@ -2,6 +2,15 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.9
+
+Amem can now organize idle conversations on a schedule and point back to the exchange behind a remembered decision.
+
+- **Scheduled organization** is opt-in. Choose a lookback window, session limit and input budget. Review recent runs, pause work and check why a run stopped.
+- **Optional decision model** helps evaluate evidence and conflicts. Local search still works without model credentials. Configure generation, vector search and decision support independently.
+- **Conversation recall** handles spoken Chinese and mixed technical terms, filters out lookup reports and follows short progress updates to the relevant passage. Unverified indexed context is explicitly labelled.
+- **Personal settings** separate scheduled work from bulk annotations and explain what each combination of models enables.
+
 ## 0.1.8
 
 If a decision changed during a long conversation, you can now ask another Agent to find the latest answer, check the original exchange and read any corrections attached to it.

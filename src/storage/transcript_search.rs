@@ -247,6 +247,153 @@ impl SqliteStore {
             .collect())
     }
 
+    // Use the same scoped FTS lookup for local recall and the optional decision pass.
+    // A short-word scan of the newest sessions cannot cover older projects on its own.
+    fn indexed_fragments(
+        &self,
+        plan: &super::overview::PassageQuery,
+        workspace: Option<&str>,
+    ) -> Result<Vec<(i64, SessionSummary)>> {
+        let hash = workspace_hash(workspace);
+        if workspace.is_some() && hash.is_none() {
+            return Ok(Vec::new());
+        }
+        let terms = match &plan.identifier {
+            Some(name) => vec![format!("\"{name}\"")],
+            None => plan.search_alternatives(),
+        };
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let archived = workspace.and_then(missing_directory_key);
+        let mut passages = Vec::new();
+        {
+            let db = self.conn.lock().expect("sqlite lock poisoned");
+            let mut stmt = db.prepare(&format!(
+                "SELECT s.session_id, s.agent_product, s.workspace_path, s.status, s.last_active_at,
+                    f.turn_index, substr(f.body, MAX(1, instr(lower(f.body), ?2) - 80), 240)
+                 FROM session_turns_fts f JOIN sessions s ON s.session_id=f.session_id
+                 WHERE f.body MATCH ?1 AND (?3 IS NULL OR s.workspace_hash=?3 OR (s.workspace_hash=?4 AND s.workspace_path=?5))
+                    AND {} AND {}
+                 ORDER BY f.rowid DESC LIMIT 64",
+                super::chain::PRIMARY_SESSION, super::chain::HAS_NATIVE_SESSION
+            ))?;
+            for term in terms {
+                let rows = stmt.query_map(
+                    params![term, term.trim_matches('"'), hash, archived, workspace],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(5)?,
+                            SessionSummary {
+                                session_id: row.get(0)?,
+                                agent_product: row.get(1)?,
+                                workspace_path: row.get(2)?,
+                                status: row.get(3)?,
+                                last_active_at: row.get(4)?,
+                                mission: String::new(),
+                                rolling_digest: row.get(6)?,
+                            },
+                        ))
+                    },
+                )?;
+                passages.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+        }
+        Ok(passages)
+    }
+
+    /// A narrow second set for the optional judge. Each indexed fragment gets
+    /// its own window so a frequent subject cannot crowd out the actual question.
+    pub(crate) fn decision_passages(
+        &self,
+        plan: &super::overview::PassageQuery,
+        workspace: Option<&str>,
+    ) -> Result<Vec<SessionSummary>> {
+        let passages = self.indexed_fragments(plan, workspace)?;
+        let mut ranked = passages
+            .into_iter()
+            .filter_map(|(turn, mut row)| {
+                let text = &row.rolling_digest;
+                let score = plan.score(text);
+                let reported = plan.identifier.as_deref().is_some_and(|id| {
+                    super::overview::useful(text, &plan.literal) && Self::reported_change(id, text)
+                });
+                if score == 0 && !reported {
+                    return None;
+                }
+                row.rolling_digest = format!("[turn {turn}] {}", crate::quality::redact(text));
+                Some(((reported, score), turn, row))
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
+        // Preserve breadth first. Use spare slots for a second independent
+        // turn from long conversations. Different probes can hit the same turn.
+        let mut first = Vec::new();
+        let mut next = Vec::new();
+        let mut turns = std::collections::HashMap::new();
+        for (_, turn, row) in ranked {
+            if let Some(origin) = turns.get(&row.session_id) {
+                if *origin != turn
+                    && plan.identifier.is_none()
+                    && !next
+                        .iter()
+                        .any(|e: &SessionSummary| e.session_id == row.session_id)
+                {
+                    next.push(row);
+                }
+            } else {
+                turns.insert(row.session_id.clone(), turn);
+                first.push(row);
+                if first.len() == 8 {
+                    break;
+                }
+            }
+        }
+        first.extend(next.into_iter().take(8 - first.len()));
+        Ok(first)
+    }
+
+    // Require the whole anchor, matching index identities and consecutive
+    // turns. A known progress acknowledgement can precede the actual result.
+    // Neither adjacent row has a verified speaker in the FTS index.
+    pub(crate) fn indexed_followup(
+        &self,
+        id: &str,
+        turn: i64,
+        question: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let db = self.conn.lock().expect("sqlite lock poisoned");
+        let mut stmt = db.prepare(
+            "SELECT n.turn_index, substr(b.body,1,1024)
+             FROM transcript_search_rows r
+             JOIN session_turns_fts a ON a.rowid=r.rowid AND a.session_id=r.session_id AND a.turn_index=r.turn_index
+             JOIN transcript_search_rows n ON n.session_id=r.session_id AND n.turn_index BETWEEN r.turn_index+1 AND r.turn_index+2
+             JOIN session_turns_fts b ON b.rowid=n.rowid AND b.session_id=n.session_id AND b.turn_index=n.turn_index
+             WHERE r.session_id=?1 AND r.turn_index=?2 AND trim(a.body)=?3 COLLATE NOCASE
+             ORDER BY n.turn_index LIMIT 2",
+        )?;
+        let rows = stmt.query_map(params![id, turn, question.trim()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for (offset, row) in rows.enumerate() {
+            let (number, text) = row?;
+            if turn.checked_add(offset as i64 + 1) != Some(number)
+                || text.trim_end().ends_with(['?', '？'])
+                || text.trim().eq_ignore_ascii_case(question.trim())
+                || !super::overview::useful(&text, question)
+            {
+                return Ok(None);
+            }
+            if crate::quality::is_lookup_progress(&text) {
+                continue;
+            }
+            return Ok(crate::quality::session_digest(&text)
+                .filter(|text| !text.trim().is_empty() && super::overview::useful(text, question))
+                .map(|text| (number, text.chars().take(320).collect())));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn source_passages(
         &self,
         query: &str,
@@ -280,7 +427,8 @@ impl SqliteStore {
         } else {
             Vec::new()
         };
-        let phrase = search_phrase(identifier.unwrap_or(term));
+        let pair = plan.label_pair().filter(|_| scoped && probes.is_none());
+        let phrase = search_phrase(identifier.or(pair.as_deref()).unwrap_or(term));
         if !scoped && alternatives.is_empty() && phrase.is_none() {
             return Ok(Vec::new());
         }
@@ -385,35 +533,102 @@ impl SqliteStore {
         // For an exact resource name, a reported change is stronger evidence
         // than a plan from the same conversation. Rank before deduplication.
         let mut passages = Vec::new();
-        let check_coverage = probes.is_some() || identifier.is_some() || !alternatives.is_empty();
-        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let check_coverage =
+            probes.is_some() || identifier.is_some() || pair.is_some() || !alternatives.is_empty();
+        let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         drop(conn);
+        if probes.is_some() && workspace.is_some() && session.is_none() {
+            rows.extend(self.indexed_fragments(plan, workspace)?);
+        }
+        // A verbatim question alone is not evidence. Keep it as a cursor
+        // only when the same conversation has a usable next turn.
+        let mut repeats = std::collections::HashSet::new();
         for (turn, mut row) in rows {
-            let score = plan.score(&row.rolling_digest);
+            let mut score = plan.score(&row.rolling_digest);
+            let anchored_question = score == 0
+                && term.ends_with(['?', '？'])
+                && term.chars().count() >= 6
+                && row.rolling_digest.trim().eq_ignore_ascii_case(term)
+                && super::overview::useful(term, term.trim_end_matches(['?', '？']))
+                && repeats.len() < 12
+                && repeats.insert((row.session_id.clone(), turn))
+                && self
+                    .indexed_followup(&row.session_id, turn, term)?
+                    .is_some();
+            if anchored_question {
+                // Break a literal tie against a later quote of the same question.
+                score = 101;
+            }
             if score == 0 && (check_coverage || !super::overview::useful(&row.rolling_digest, term))
             {
                 continue;
             }
+            let tier = plan.concept_tier(&row.rolling_digest);
             let reported = scope.is_some()
                 && Self::reported_change(identifier.unwrap_or(term), &row.rolling_digest);
             if row.mission.trim() == row.rolling_digest.trim() || plan.score(&row.mission) == 0 {
                 row.mission.clear();
             }
             row.rolling_digest = format!("[turn {turn}] {}", row.rolling_digest);
-            passages.push(((reported, score), row, turn));
+            passages.push(((reported, score), tier, row, turn));
         }
+        // Within a project, a short exchange often contains the search terms
+        // across two turns. Compare only a bounded set of already relevant
+        // anchors, before dropping other turns from the same conversation.
         passages.sort_by_key(|(key, ..)| std::cmp::Reverse(*key));
+        if scope.is_some() && probes.is_some() {
+            let mut checked = std::collections::HashSet::new();
+            for ((_, score), _, row, turn) in &mut passages {
+                if checked.len() == 12 {
+                    break;
+                }
+                let Some((_, text)) = row.rolling_digest.split_once("] ") else {
+                    continue;
+                };
+                if !(4..100).contains(score)
+                    || !plan.dialogue_anchor(text)
+                    || !checked.insert((row.session_id.clone(), *turn))
+                {
+                    continue;
+                }
+                if let Some((_, next)) = self.indexed_followup(&row.session_id, *turn, text)? {
+                    let pair = format!("{text} {next}").replace(['?', '？', '。', '\n'], " ");
+                    // Reward complementary context by at most one independent term.
+                    *score = plan.score(&pair).clamp(*score, (*score + 2).min(99));
+                }
+            }
+            passages.sort_by_key(|(key, _, row, _)| {
+                let focused = key.1 < 100 && row.rolling_digest.chars().take(181).count() <= 180;
+                std::cmp::Reverse((*key, focused))
+            });
+        }
         let mut matches = Vec::new();
         let mut clients = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
         let best = passages.first().map(|(rank, ..)| *rank);
-        for (rank, mut row, turn) in passages {
-            if check_coverage && Some(rank) != best {
+        let best_coverage = passages
+            .iter()
+            .find(|(rank, ..)| rank.1 < 100)
+            .map(|(rank, tier, ..)| (*rank, *tier));
+        let (target, target_tier) = if best.is_some_and(|(_, s)| s >= 100) {
+            (
+                best_coverage.map(|(rank, _)| rank),
+                best_coverage.map(|(_, tier)| tier),
+            )
+        } else {
+            (best, passages.first().map(|(_, tier, ..)| *tier))
+        };
+        for (rank, tier, mut row, turn) in passages {
+            if rank.1 < 100 && check_coverage && Some(rank) != target {
+                let same_concept_tier = identifier.is_none()
+                    && target.is_some_and(|(rep, _)| rank.0 == rep)
+                    && target_tier.is_some_and(|t| t > 0 && tier >= t);
                 // A second client may mention the same subject without the question's wording.
-                if scoped
-                    || identifier.is_some()
-                    || best.is_some_and(|(_, n)| rank.1 < n.saturating_sub(1))
+                if !same_concept_tier
+                    && (scoped
+                        || identifier.is_some()
+                        || target.is_some_and(|(_, n)| rank.1 < n.saturating_sub(1)))
                 {
                     break;
                 }
@@ -499,6 +714,96 @@ mod tests {
             assert!(hits[0].rolling_digest.starts_with("[turn 9]"));
             assert!(hits[0].mission.is_empty());
         }
+    }
+
+    #[test]
+    fn decision_keeps_an_independent_turn_after_covering_distinct_sessions() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        for (id, count) in [("first", 4), ("second", 1)] {
+            store
+                .upsert_session(id, "qoder", Some("D:/One"), None, None, "idle")
+                .unwrap();
+            let turns = (1..=count)
+                .map(|turn_index| TranscriptTurn {
+                    turn_index,
+                    role: "assistant".into(),
+                    timestamp: None,
+                    text: format!("仓库冻结后的下载权限，第 {turn_index} 份说明。"),
+                })
+                .collect::<Vec<_>>();
+            store
+                .index_transcript(id, "test.jsonl", "r1", &turns)
+                .unwrap();
+        }
+        let plan = crate::storage::overview::PassageQuery::new("仓库冻结后的下载权限");
+        let hits = store.decision_passages(&plan, Some("D:/One")).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_ne!(hits[0].session_id, hits[1].session_id);
+        assert_eq!(hits[2].session_id, "first");
+        assert!(hits[..2]
+            .iter()
+            .all(|hit| hit.session_id != "first" || hit.rolling_digest != hits[2].rolling_digest));
+    }
+
+    #[test]
+    fn decision_finds_answer_outside_frequent_subject_without_crossing_projects() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        for (id, path, text) in [
+            ("lead", "D:/One", "普通用户有历史调用记录查询入口。"),
+            ("direct", "D:/One", "停用后无法调用，调用记录仍保留。"),
+            ("other", "D:/Other", "普通用户停用令牌后调用记录一律清空。"),
+            (
+                "echo",
+                "D:/One",
+                "memory_recall(普通用户停用令牌后调用记录还在吗) 没命中",
+            ),
+            ("archived", "D:/One", "旧 old-prod 0.1.5 | 已移除 |"),
+            ("neighbor", "D:/One", "旧 old-prod-2 已移除"),
+        ] {
+            store
+                .upsert_session(id, "qoder", Some(path), Some("private title"), None, "idle")
+                .unwrap();
+            store
+                .index_transcript(
+                    id,
+                    "test.jsonl",
+                    "r1",
+                    &[TranscriptTurn {
+                        turn_index: 5,
+                        role: "assistant".into(),
+                        timestamp: None,
+                        text: text.into(),
+                    }],
+                )
+                .unwrap();
+        }
+        let find = |q| {
+            store
+                .decision_passages(
+                    &crate::storage::overview::PassageQuery::new(q),
+                    Some("D:/One"),
+                )
+                .unwrap()
+        };
+        let results = find("普通用户停用令牌后调用记录还在吗");
+        assert!(
+            results.iter().any(|e| e.session_id == "direct"),
+            "{results:?}"
+        );
+        assert!(results
+            .iter()
+            .all(|e| matches!(e.session_id.as_str(), "direct" | "lead") && e.mission.is_empty()));
+        let global = store
+            .decision_passages(
+                &crate::storage::overview::PassageQuery::new("普通用户停用令牌后调用记录还在吗"),
+                None,
+            )
+            .unwrap();
+        assert!(global.iter().any(|e| e.session_id == "direct"));
+        assert!(global.iter().any(|e| e.session_id == "other"));
+        let retired = find("以前那个 old-prod 后来到底留没留");
+        assert_eq!(retired.len(), 1, "{retired:?}");
+        assert_eq!(retired[0].session_id, "archived");
     }
 
     #[test]
@@ -737,5 +1042,143 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn progress_bridge_requires_contiguous_turns_and_beats_a_later_quote() {
+        let db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let q = "导入按钮为什么一直是灰色？";
+        for (id, middle, last) in [
+            ("wait", "让我检查一下导入界面。", 9),
+            ("gap", "我先查下导入界面。", 10),
+            ("topic", "先打开导出配置吗？", 9),
+            ("error", "API Error: quota exceeded", 9),
+        ] {
+            db.upsert_session(id, "codex", Some("D:/Import"), None, None, "idle")
+                .unwrap();
+            let turns = [
+                (7, q),
+                (8, middle),
+                (last, "还没有选择文件。"),
+                (11, "原文是：导入按钮为什么一直是灰色？"),
+            ]
+            .into_iter()
+            .map(|(turn_index, text)| TranscriptTurn {
+                turn_index,
+                role: "user".into(),
+                timestamp: None,
+                text: text.into(),
+            })
+            .collect::<Vec<_>>();
+            db.index_transcript(id, "test.jsonl", "1", &turns).unwrap();
+            let next = db.indexed_followup(id, 7, q).unwrap();
+            if id == "wait" {
+                assert_eq!(next, Some((9, "还没有选择文件。".into())));
+                let hits = db.raw_session_matches(q, Some("D:/Import"), None).unwrap();
+                assert!(hits[0].rolling_digest.starts_with("[turn 7]"));
+            } else {
+                assert!(next.is_none(), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_ending_in_a_clarification_is_not_a_question_anchor() {
+        let plan = super::super::overview::PassageQuery::new("上传检查的结果是啥");
+        assert!(plan.dialogue_anchor("上传检查怎么样？结果出来了吗"));
+        assert!(!plan.dialogue_anchor("检查已通过。要继续上传吗？"));
+        assert!(!plan.dialogue_anchor("检测到 2 处冲突\n确认继续上传？"));
+    }
+
+    #[test]
+    fn spoken_query_keeps_a_two_word_technical_term_together() {
+        let plan = super::super::overview::PassageQuery::new("你上回说的API gateway啥意思");
+        assert!(plan.score("API Gateway 指网关服务") > 0);
+        for unrelated in ["api key, cloud gateway", "fastapi gateway", "api gateways"] {
+            assert_eq!(plan.score(unrelated), 0);
+        }
+    }
+
+    #[test]
+    fn repeated_question_must_have_adjacent_evidence_in_the_same_session() {
+        let db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let q = "为什么下载一直卡住？";
+        for (id, workspace, next) in [
+            ("alone", "D:/One", None),
+            ("follow", "D:/One", Some("缓存过期，重新拉取后已完成。")),
+            ("question", "D:/One", Some("列表里还有什么？")),
+            ("audit", "D:/One", Some("实机库复测命中了第三条原话")),
+            ("other", "D:/Two", Some("另一个项目的内容")),
+        ] {
+            db.upsert_session(id, "codex", Some(workspace), None, None, "idle")
+                .unwrap();
+            let turns = [Some(q), next]
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, text)| TranscriptTurn {
+                    turn_index: i + 1,
+                    role: if i == 0 { "user" } else { "assistant" }.into(),
+                    timestamp: None,
+                    text: text.into(),
+                })
+                .collect::<Vec<_>>();
+            db.index_transcript(id, "test.jsonl", "1", &turns).unwrap();
+        }
+        let hits = db.raw_session_matches(q, Some("D:/One"), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "follow");
+        assert!(db
+            .indexed_followup("follow", 1, "错误的锚点")
+            .unwrap()
+            .is_none());
+        assert!(db
+            .indexed_followup("follow", 1, q)
+            .unwrap()
+            .unwrap()
+            .1
+            .contains("缓存"));
+    }
+
+    #[test]
+    fn literal_repeat_does_not_drop_original_answer_and_audit_tables_are_excluded() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        let query = "上次星图拖拽动效改了什么";
+        let origin_text = "已完成三维记忆星图的拨弦拖拽回弹、星光涟漪与游星彗尾动效。";
+        let audit_text = "| 上次星图拖拽动效改了什么 | ❌ | ❌ |\n| 上次星图拖拽动效改了什么 | 找到测试报告 | 找到 Antigravity 第 57 轮原始说明 |";
+        let adjacent_text = "关于星图拖拽动效，还要再核对一次";
+        let repeat_text = "请确认一下上次星图拖拽动效改了什么";
+
+        for (id, text) in [
+            ("origin", origin_text),
+            ("audit", audit_text),
+            ("adjacent", adjacent_text),
+            ("repeat", repeat_text),
+        ] {
+            store
+                .upsert_session(id, "codex", Some("D:/One"), None, None, "idle")
+                .unwrap();
+            store
+                .index_transcript(
+                    id,
+                    "test.jsonl",
+                    "r1",
+                    &[TranscriptTurn {
+                        turn_index: 5,
+                        role: "assistant".into(),
+                        timestamp: None,
+                        text: text.into(),
+                    }],
+                )
+                .unwrap();
+        }
+
+        let hits = store
+            .raw_session_matches(query, Some("D:/One"), None)
+            .unwrap();
+        let ids: Vec<_> = hits.iter().map(|h| h.session_id.as_str()).collect();
+        assert!(!ids.contains(&"audit"), "{ids:?}");
+        assert!(ids.contains(&"adjacent"), "{ids:?}");
+        assert!(ids.contains(&"origin"), "{ids:?}");
     }
 }

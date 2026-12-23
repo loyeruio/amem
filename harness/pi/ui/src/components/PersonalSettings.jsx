@@ -2,11 +2,13 @@ import { useEffect, useId, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
-import HelpTip, { keepDialogOpenForHelp } from "./HelpTip.jsx";
+import { keepDialogOpenForHelp } from "./HelpTip.jsx";
 import OptionMenu from "./OptionMenu.jsx";
 import SegmentedControl from "./SegmentedControl.jsx";
-import { BookOpen, Folder, History, Layers2, Network, Settings2, X } from "../icons.js";
+import { BookOpen, Folder, History, Layers2, Moon, Network, Settings2, X } from "../icons.js";
 import AnnotationActions from "./AnnotationActions.jsx";
+import DreamSettings from "./DreamSettings.jsx";
+import ModelChoices from "./ModelChoices.jsx";
 import PromptEditor from "./PromptEditor.jsx";
 import ProjectBoundaries from "./ProjectBoundaries.jsx";
 import AgentSourceReport from "./AgentSourceReport.jsx";
@@ -15,6 +17,7 @@ const groups = [
   ["llm", "Language model", "Extracts memories and organizes the Wiki."],
   ["embedding", "Embedding", "Finds related memories even when phrased differently."],
   ["reranker", "Reranker", "Moves the most relevant matches to the top."],
+  ["decision", "Decision model", "Checks evidence in deep search and flags possible conflicts."],
 ];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const modelTestErrors = {
@@ -43,10 +46,11 @@ const languageChoices = [
 const tabs = [
   ["sources", "Agent sources", Network],
   ["models", "Models", Settings2],
+  ["dream", "Auto-dream", Moon],
+  ["history", "Full historical annotations", History],
   ["prompts", "Prompts", BookOpen],
   ["projects", "Projects & sync", Folder],
   ["storage", "Local storage", Layers2],
-  ["history", "Historical annotations", History],
 ];
 
 const originLabels = { personal: "Personal settings", hub: "Hub account", default: "Built-in default", config: "Configuration file", environment: "Environment variable", none: "No key" };
@@ -184,7 +188,8 @@ export default function PersonalSettings({ runningVersion, onClose, onSaved, ini
     } finally { setBusy(false); }
   }
 
-  const modelBody = () => Object.fromEntries(groups.map(([group]) => {
+  const availableGroups = groups.filter(([name]) => settings?.[name]);
+  const modelBody = () => Object.fromEntries(availableGroups.map(([group]) => {
     const { configured, original, source, api_key, dimensions, max_dimensions, ...model } = settings[group];
     return [group, { ...model, dimensions: dimensions == null ? undefined : Number(dimensions), api_key: api_key?.trim() || undefined }];
   }));
@@ -301,16 +306,16 @@ export default function PersonalSettings({ runningVersion, onClose, onSaved, ini
             {settings?.prompts && <PromptEditor initial={settings.prompts} defaults={settings.prompt_defaults} limit={settings.prompt_limit} />}
           </div>
           <div role="tabpanel" id={id + "-panel-models"} aria-labelledby={id + "models"} hidden={tab !== "models"}>
-            {settings && (
+            {settings && (<>
             <form onSubmit={(event) => save(event, "/v1/personal/models", "PUT", modelBody())}>
               <fieldset disabled={busy || testingModel !== null}>
                 <legend>{t("Models")}</legend>
-                <p>{t("Browsing conversations, keyword search, and manual notes work without a model.")}</p>
-                <p>{t("A local model runs on your machine. Hosted models receive the text needed for a task and may bill you for usage.")}</p>
-                <details className="model-test-hint">
-                  <summary>{language === "zh-CN" ? "测试和保存有什么区别？" : "Testing and saving"}</summary>
-                  <p>{t("A test sends a short sample using the current fields. Use Save models to apply the configuration.")}</p>
-                  <p>{t("Leave the API key blank to keep the saved key.")}</p>
+                <p>{language === "zh-CN"
+                  ? "浏览会话与关键词检索无需模型；本地模型在本机运行，云端模型按用量计费。"
+                  : "Browsing and keyword search work without a model. Local models run on your machine; hosted models may bill usage."}</p>
+                <details className="model-compare">
+                  <summary>{language === "zh-CN" ? "模型怎么选？对比不同配置的效果" : "Compare models and see examples"}</summary>
+                  <ModelChoices />
                 </details>
                 <div className="model-local-preset">
                   <button type="button" className="secondary-button" disabled={checkingOllama} onClick={detectOllama}>
@@ -330,7 +335,7 @@ export default function PersonalSettings({ runningVersion, onClose, onSaved, ini
                     ? "Ollama is running. No models are installed."
                     : "Ollama is unavailable on this machine.")}</p>}
                 </div>
-                {groups.map(([name, label, purpose]) => <div className="personal-model" key={name}>
+                {availableGroups.map(([name, label, purpose]) => <div className="personal-model" key={name}>
                   <div className="personal-model-heading">
                     <div><strong id={"personal-model-" + name}>{t(label)}</strong><p>{t(purpose)}</p></div>
                     <div className="personal-model-actions">
@@ -348,15 +353,22 @@ export default function PersonalSettings({ runningVersion, onClose, onSaved, ini
                   </div>
                   <ProviderPicker group={name} current={settings[name]} edit={editModel}
                     presets={name === "llm" ? settings.providers : settings[name + "_providers"]} />
-                  <label>{t("API base URL")}<input type="url" value={settings[name].base_url} onChange={(e) => editModel(name, "base_url", e.target.value)} /></label>
-                  <label>{t("Model name")}<input value={settings[name].model} onChange={(e) => editModel(name, "model", e.target.value)} /></label>
+                  {name === "decision" && <div className="decision-notice">
+                    {language === "zh-CN"
+                      ? "填写百炼工作空间地址，保留到 /compatible-mode/v1。启用后，观测台搜索和 MCP 深度检索可能向服务商发送问题和候选记忆或会话片段，按用量计费。"
+                      : "Use your Alibaba Cloud Model Studio workspace URL ending in /compatible-mode/v1. Observatory searches and MCP deep searches may send your question and short memory or chat excerpts. Usage charges may apply."}
+                    {" "}<a href="https://help.aliyun.com/zh/model-studio/decision-model-api" target="_blank" rel="noopener noreferrer">System One ↗</a>
+                  </div>}
+                  <label>{t("API base URL")}<input type="url" required={name === "decision" && settings[name].enabled} value={settings[name].base_url} onChange={(e) => editModel(name, "base_url", e.target.value)} /></label>
+                  <label>{t("Model name")}<input readOnly={name === "decision"} value={settings[name].model} onChange={(e) => editModel(name, "model", e.target.value)} /></label>
                   <label>{t("API key")}<input type="password" autoComplete="off" value={settings[name].api_key ?? ""}
+                    required={name === "decision" && settings[name].enabled && (changed(settings[name]) || !settings[name].configured)}
                     placeholder={!changed(settings[name]) && settings[name].configured ? t("Key configured") : ""} onChange={(e) => editModel(name, "api_key", e.target.value)} /></label>
-                  <p className="model-origin" data-changed={changed(settings[name])}>
-                    {t("Active endpoint · {0} · {1}", [t(originLabels[settings[name].source?.endpoint] ?? "Configuration file"), (settings[name].original ?? settings[name].base_url) || t("Not set")])}
-                    {" · "}{t("Key · {0}", [t(originLabels[settings[name].source?.credential] ?? "No key")])}
-                    {changed(settings[name]) && <strong> {t("Address changed. The old key will not be used.")}</strong>}
-                  </p>
+                  {(changed(settings[name]) || settings[name].configured) && <p className="model-origin" data-changed={changed(settings[name])}>
+                    {changed(settings[name])
+                      ? <strong>{t("Address changed. The old key will not be used.")}</strong>
+                      : t("Key · {0}", [t(originLabels[settings[name].source?.credential] ?? "No key")])}
+                  </p>}
                   {name === "embedding" && <div className="embedding-dimensions">
                     <label>{t("Expected vector dimensions")}
                       <input type="number" required min={1} max={settings.embedding.max_dimensions}
@@ -377,20 +389,68 @@ export default function PersonalSettings({ runningVersion, onClose, onSaved, ini
                     {modelTests[name].message}
                   </p>}
                 </div>)}
-                <button className="primary-button" type="submit">{t("Save models")}</button>
+                <div className="settings-save-bar">
+                  <button className="primary-button" type="submit">{t("Save models")}</button>
+                  <small>{language === "zh-CN" ? "测试不会保存；API 密钥留空则沿用已保存密钥。" : "Testing does not save; leave API key blank to keep the saved key."}</small>
+                </div>
               </fieldset>
             </form>
-            )}
+            {(settings.llm?.enabled || settings.llm?.configured) && <div className="settings-card dream-shortcut">
+              <div className="settings-card-head">
+                <div>
+                  <strong>{language === "zh-CN" ? "定时整理（让 AI 做梦）" : "Auto-dream"}</strong>
+                  <p>{language === "zh-CN"
+                    ? "语言模型已就绪，可开启在会话静置后自动提炼新记忆。"
+                    : "Language model ready. Opt in to consolidate new memories after sessions go idle."}</p>
+                </div>
+                <div className="dream-shortcut-actions">
+                  <button type="button" role="switch" className="model-switch"
+                    aria-checked={!!settings.dream?.enabled}
+                    aria-label={language === "zh-CN" ? "开启让 AI 做梦" : "Enable auto-dream"}
+                    disabled={busy}
+                    onClick={async () => {
+                      const nextEnabled = !settings.dream?.enabled;
+                      setBusy(true); setError(""); setNotice("");
+                      try {
+                        const updated = await daemonRequest("/v1/personal/dream", {
+                          method: "PUT",
+                          body: { enabled: nextEnabled, paused: false },
+                        });
+                        setSettings(current => current ? { ...current, dream: updated.settings } : current);
+                        setNotice(nextEnabled
+                          ? (language === "zh-CN" ? "已开启定时整理（让 AI 做梦）。" : "Auto-dream enabled.")
+                          : (language === "zh-CN" ? "已关闭定时整理。" : "Auto-dream disabled."));
+                      } catch (cause) {
+                        setError(cause.message || (language === "zh-CN" ? "更新定时整理状态失败。" : "Could not update auto-dream."));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}>
+                    <span>{language === "zh-CN" ? (settings.dream?.enabled ? "已开启" : "未开启") : (settings.dream?.enabled ? "Enabled" : "Disabled")}</span>
+                    <i aria-hidden="true" />
+                  </button>
+                  <button type="button" className="text-button" onClick={() => selectTab("dream")}>
+                    {language === "zh-CN" ? "预算与详情" : "Schedule & budget"}
+                  </button>
+                </div>
+              </div>
+            </div>}
+            </>)}
+          </div>
+          <div role="tabpanel" id={id + "-panel-dream"} aria-labelledby={id + "dream"} hidden={tab !== "dream"}>
+            <DreamSettings active={tab === "dream"} onOpenModels={() => selectTab("models")}
+              onSettings={dream => setSettings(current => current ? { ...current, dream } : current)} />
           </div>
           <div role="tabpanel" id={id + "-panel-history"} aria-labelledby={id + "history"} hidden={tab !== "history"}>
-            <fieldset>
-              <legend><span className="settings-help-heading">{t("Historical annotations")}
-                <HelpTip label={t("About historical annotations")}>
-                  {t("Generates memory notes from older conversations. Notes retain a link to the original conversation when available. The task uses your language model and may incur API charges.")}
-                </HelpTip>
-              </span></legend>
-              <AnnotationActions active={tab === "history"} all />
-            </fieldset>
+            <section className="settings-card">
+              <div className="settings-card-head">
+                <div>
+                  <h4>{t("Full historical annotations")}</h4>
+                  <p>{t("Existing conversations are indexed locally. Historical annotations run when you start a job.")}</p>
+                </div>
+              </div>
+              <AnnotationActions active={tab === "history"} all compact onOpenModels={() => selectTab("models")} />
+            </section>
           </div>
           <div role="tabpanel" id={id + "-panel-sources"} aria-labelledby={id + "sources"} hidden={tab !== "sources"}>
             {tab === "sources" && <AgentSourceReport revision={sourceRevision} setup={settings} showSetup={initialTab === "mcp"}
@@ -419,7 +479,7 @@ export default function PersonalSettings({ runningVersion, onClose, onSaved, ini
           </div>
           <div role="tabpanel" id={id + "-panel-storage"} aria-labelledby={id + "storage"} hidden={tab !== "storage"}>
             {settings && (
-            <form onSubmit={(event) => save(event, "/v1/personal/data", "POST", { path: moveTo })}>
+            <form className="settings-card" onSubmit={(event) => save(event, "/v1/personal/data", "POST", { path: moveTo })}>
               <fieldset disabled={busy}>
                 <legend>{t("Local storage")}</legend>
                 <dl className="personal-storage-summary">

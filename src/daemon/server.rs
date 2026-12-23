@@ -17,7 +17,7 @@ use crate::engine::consolidator::{
 use crate::engine::graph::refresh;
 use crate::engine::graph::NeuronGraph;
 use crate::engine::preferences::PreferenceTopic;
-use crate::engine::spreading::{duplex_recall, RecallResources};
+use crate::engine::spreading::{duplex_recall, DecisionPass, RecallResources};
 use crate::hub::edge::{self, EdgeLink};
 use crate::protocol::types::*;
 use crate::quality::{omit_context, redact};
@@ -54,6 +54,7 @@ pub struct AppState {
     pub graph: Arc<RwLock<NeuronGraph>>,
     pub embedder: Arc<EmbeddingClient>,
     pub reranker: Arc<RerankerClient>,
+    pub decision: Arc<crate::embedding::decision::DecisionClient>,
     pub llm: Arc<LlmClient>,
     pub telemetry: TelemetryHub,
 }
@@ -128,6 +129,9 @@ pub(crate) async fn run_local(
         graph: graph.clone(),
         embedder: embedder.clone(),
         reranker: reranker.clone(),
+        decision: Arc::new(crate::embedding::decision::DecisionClient::new(
+            cfg.decision.clone(),
+        )),
         llm: llm.clone(),
         telemetry: TelemetryHub::default(),
     };
@@ -227,6 +231,7 @@ pub(crate) async fn run_local(
 
     info!("amem daemon listening on http://{}", addr);
     if let Some(runtime) = personal {
+        crate::personal::dream::spawn_loop(state.clone(), runtime.clone());
         let socket = listener.local_addr()?;
         let app = app
             .route(
@@ -267,6 +272,7 @@ pub(crate) async fn run_local(
             )
             .merge(crate::personal::annotations::routes())
             .merge(crate::personal::insights::routes())
+            .merge(crate::personal::dream::routes())
             .with_state(state.clone())
             .merge(crate::personal::routes(runtime.clone()))
             .layer(Extension(runtime.annotations.clone()))
@@ -442,6 +448,7 @@ pub(crate) async fn observed_recall(
         });
         return Ok((
             DuplexRecallResponse {
+                decision: None,
                 memory_hits: Vec::new(),
                 wiki_hits: Vec::new(),
                 peer_sessions: Vec::new(),
@@ -456,12 +463,14 @@ pub(crate) async fn observed_recall(
             trace_id,
         ));
     }
+    let mut decision = DecisionPass::new(state.decision.clone());
     let mut outcome = duplex_recall(
         RecallResources {
             store: &state.store,
             graph: &state.graph,
             embedder: &state.embedder,
             reranker: &state.reranker,
+            decision: &mut decision,
             cfg: &state.cfg.spreading,
         },
         req,
@@ -469,6 +478,7 @@ pub(crate) async fn observed_recall(
         |stage| observer.report(stage),
     )
     .await?;
+    let mut index_only = std::collections::HashMap::new();
     if req.include_session_excerpt {
         let plan = PassageQuery::new(&req.query);
         let workspace = req
@@ -530,7 +540,25 @@ pub(crate) async fn observed_recall(
                         .take(4)
                         .map(|(_, mut entry, turn, (adapter, path))| {
                             if let Some(index) = turn.filter(|_| mcp) {
-                                super::transcript::append_reply(&mut entry, index, &adapter, &path);
+                                let verified = super::transcript::append_reply(
+                                    &mut entry, index, &adapter, &path,
+                                );
+                                if !verified
+                                    && req.query.trim().chars().count() >= 6
+                                    && entry.rolling_digest.split_once("] ").is_some_and(
+                                        |(_, text)| {
+                                            text.trim().eq_ignore_ascii_case(req.query.trim())
+                                                || (workspace.is_some()
+                                                    && plan.dialogue_anchor(text)
+                                                    && plan.score(text) >= 4)
+                                        },
+                                    )
+                                {
+                                    index_only.insert(
+                                        entry.session_id.clone(),
+                                        (entry.rolling_digest.clone(), index as i64),
+                                    );
+                                }
                             }
                             entry
                         })
@@ -546,7 +574,17 @@ pub(crate) async fn observed_recall(
                     };
                     outcome.response.memory_hits.retain(|h| {
                         h.scope != "project"
-                            || h.triggered_by.as_slice() != ["lexical"]
+                            || !h
+                                .triggered_by
+                                .iter()
+                                .filter(|reason| {
+                                    !matches!(
+                                        reason.as_str(),
+                                        "decision:context" | "decision:conflict"
+                                    )
+                                })
+                                .map(String::as_str)
+                                .eq(["lexical"])
                             || plan.score(&h.compact_line) >= minimum
                     });
                     outcome
@@ -556,6 +594,37 @@ pub(crate) async fn observed_recall(
                 }
             }
         }
+    }
+    if decision.available() {
+        review_evidence(state, req, &mut outcome.response, &mut decision).await?;
+        outcome
+            .trace
+            .memory_hits
+            .clone_from(&outcome.response.memory_hits);
+    }
+    // Only attach unlabelled index context after model review and only if
+    // the same local source anchor survived it unchanged.
+    for entry in &mut outcome.response.session_excerpts {
+        if let Some((anchor, turn)) = index_only.get(&entry.session_id) {
+            if entry.rolling_digest != *anchor {
+                continue;
+            }
+            let Some((_, question)) = anchor.split_once("] ") else {
+                continue;
+            };
+            if let Some((number, next)) =
+                state
+                    .store
+                    .indexed_followup(&entry.session_id, *turn, question)?
+            {
+                entry.rolling_digest.push_str(&format!(
+                    "\n[turn {number}] indexed context (role unknown): {next}"
+                ));
+            }
+        }
+    }
+    if crate::engine::preferences::profile_topics(&req.query).is_none() {
+        record_recall(state, req, &outcome.response);
     }
     if super::continuation::seeks_later_evidence(&req.query) {
         if let Some(anchor) = outcome
@@ -578,12 +647,118 @@ pub(crate) async fn observed_recall(
                     .progress_tail(&anchor.memory_id, &req.query, &candidates, now_ts())?;
         }
     }
-    if req.include_session_excerpt || outcome.response.progress_tail.is_some() {
+    if req.include_session_excerpt
+        || outcome.response.decision.is_some()
+        || outcome.response.progress_tail.is_some()
+    {
         outcome.response.latency_ms = started.elapsed().as_millis() as u64;
         outcome.trace.latency_ms = outcome.response.latency_ms;
     }
     observer.finish(outcome.trace);
     Ok((outcome.response, trace_id))
+}
+
+async fn review_evidence(
+    state: &AppState,
+    req: &RecallRequest,
+    response: &mut DuplexRecallResponse,
+    decision: &mut DecisionPass,
+) -> Result<()> {
+    let mut additional = Vec::new();
+    if req.include_session_excerpt {
+        let scope = state.store.projects.scope(req.workspace_path.as_deref());
+        let plan = PassageQuery::new(&req.query);
+        // Without a workspace, only an explicitly global search may
+        // consider other sessions. Never widen a session-only request.
+        let global = req.workspace_path.is_none() && req.session_id.is_none();
+        for path in scope
+            .paths
+            .iter()
+            .map(|s| Some(s.as_str()))
+            .chain(global.then_some(None))
+        {
+            if !decision.available() || additional.len() >= 8 {
+                break;
+            }
+            if let Ok(passages) = state.store.decision_passages(&plan, path) {
+                additional.extend(
+                    passages
+                        .into_iter()
+                        .filter(|entry| {
+                            scope.allows_path(entry.workspace_path.as_deref())
+                                && super::transcript::local_source(state, &entry.session_id)
+                                    .is_some()
+                        })
+                        .take(8 - additional.len()),
+                );
+            }
+        }
+    }
+
+    response.decision = decision
+        .review(
+            &state.store,
+            req,
+            &mut response.memory_hits,
+            &mut response.session_excerpts,
+            additional,
+        )
+        .await?;
+    if let Some(review) = &response.decision {
+        if let Some(entry) = response
+            .session_excerpts
+            .iter_mut()
+            .find(|e| Some(&e.session_id) == review.session_id.as_ref())
+        {
+            if let Some((adapter, path)) = super::transcript::local_source(state, &entry.session_id)
+            {
+                match review.status {
+                    DecisionStatus::Context | DecisionStatus::Conflict => {
+                        super::transcript::expand_context(entry, &adapter, &path)
+                    }
+                    DecisionStatus::Excerpt
+                        if req.source_agent == "mcp"
+                            && !entry.rolling_digest.contains("\n[turn ") =>
+                    {
+                        if let Some(index) = entry
+                            .rolling_digest
+                            .strip_prefix("[turn ")
+                            .and_then(|s| s.split_once(']'))
+                            .and_then(|(s, _)| s.parse().ok())
+                        {
+                            super::transcript::append_reply(entry, index, &adapter, &path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        state
+            .store
+            .exclude_changed_targets(&mut response.memory_hits)?;
+    }
+    Ok(())
+}
+
+fn record_recall(state: &AppState, req: &RecallRequest, response: &DuplexRecallResponse) {
+    let log_targets: Vec<(String, String)> = response
+        .memory_hits
+        .iter()
+        .map(|hit| ("memory".to_string(), hit.memory_id.clone()))
+        .chain(
+            response
+                .wiki_hits
+                .iter()
+                .map(|hit| ("wiki".to_string(), hit.wiki_id.clone())),
+        )
+        .collect();
+    if !log_targets.is_empty() {
+        let _ = state.store.record_recall_logs(
+            &log_targets,
+            &req.source_agent,
+            req.session_id.as_deref(),
+        );
+    }
 }
 
 fn recall_session_excerpts(

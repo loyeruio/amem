@@ -394,6 +394,23 @@ pub(crate) fn history_turns(text: &str) -> impl Iterator<Item = &str> {
         .filter(|turn| !turn.is_empty())
 }
 
+/// Only an explicit progress acknowledgement can bridge two indexed turns.
+/// Ingestion still uses its original noise policy.
+pub(crate) fn is_lookup_progress(text: &str) -> bool {
+    let text = text.trim();
+    let prefix = text
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !text.ends_with(['?', '？'])
+        && (is_transient_narration(&prefix, text)
+            || (text.chars().take(161).count() <= 160
+                && ["我先查", "我先看", "我先核对", "I'll check"]
+                    .iter()
+                    .any(|s| text.starts_with(s))))
+}
+
 fn is_transient_narration(prefix: &str, text: &str) -> bool {
     if text.chars().take(181).count() > 180 {
         return false;

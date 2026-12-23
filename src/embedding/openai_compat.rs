@@ -339,7 +339,7 @@ struct ChatChoiceMsg {
     content: String,
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub(crate) struct LlmUsage {
     requests: u64,
     input_tokens: Option<u64>,

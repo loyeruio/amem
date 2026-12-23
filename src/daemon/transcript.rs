@@ -98,39 +98,116 @@ pub(crate) fn load_visible(
 }
 
 // FTS indexes text, not roles. Only expand verified local questions. Avoid
-// decoding a large log or an archive on every lookup; session_read remains available.
+// decoding large logs on every lookup. session_read remains available.
 pub(crate) fn append_reply(
     entry: &mut SessionSummary,
     index: usize,
     adapter: &str,
     path: &std::path::Path,
-) {
-    const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
-    if path
-        .extension()
-        .is_some_and(|ext| ext == "zst" || ext == "zstd")
-        || !path
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
-    {
-        return;
-    }
-    let Ok(turns) = load_visible(adapter, path, &entry.session_id) else {
-        return;
-    };
+) -> bool {
     let Some((_, text)) = entry.rolling_digest.split_once("] ") else {
-        return;
+        return false;
+    };
+    let Some(turns) = small_source(entry, adapter, path) else {
+        return false;
     };
     if let Some(answer) = adjacent_reply(&turns, index, text) {
         let visible = crate::quality::answer_text(text);
         entry.rolling_digest = format!("[turn {index}] {visible}{answer}");
     }
+    // A readable source is authoritative, including when the next turn is a user.
+    true
+}
+
+fn small_source(
+    entry: &SessionSummary,
+    adapter: &str,
+    path: &std::path::Path,
+) -> Option<Vec<TranscriptTurn>> {
+    const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+    if path
+        .extension()
+        .is_some_and(|ext| ext == "zst" || ext == "zstd")
+    {
+        return (adapter == "codex")
+            .then(|| adapters::small_codex_archive(path, &entry.session_id, MAX_SOURCE_BYTES))
+            .flatten();
+    }
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
+    {
+        return None;
+    }
+    load_visible(adapter, path, &entry.session_id).ok()
+}
+
+// Only a local, verifiable turn can expand. The extra context never goes
+// back to the decision service and never jumps to another session.
+pub(crate) fn expand_context(entry: &mut SessionSummary, adapter: &str, path: &std::path::Path) {
+    if !entry.rolling_digest.starts_with("[turn ") {
+        return;
+    }
+    if let Some(turns) = small_source(entry, adapter, path) {
+        if let Some(expanded) = verified_context(&entry.rolling_digest, &turns) {
+            entry.rolling_digest = expanded;
+        }
+    }
+}
+
+fn verified_context(digest: &str, turns: &[TranscriptTurn]) -> Option<String> {
+    let (num, text) = digest.strip_prefix("[turn ")?.split_once("] ")?;
+    let index = num.parse::<usize>().ok()?;
+    let dialogue = turns.iter().filter(|t| is_dialogue(t)).collect::<Vec<_>>();
+    let i = dialogue.iter().position(|t| t.turn_index == index)?;
+    let anchor = dialogue[i];
+    let excerpt = text.split("\n[turn ").next()?.trim();
+    if excerpt.is_empty() || !crate::quality::redact(&anchor.text).contains(excerpt) {
+        return None;
+    }
+    // Stay within the exchange. Do not attach the next user's unrelated task.
+    let mut lines = Vec::new();
+    let start = if anchor.role == "assistant" {
+        i.saturating_sub(1)
+    } else {
+        i
+    };
+    for turn in &dialogue[start..(i + 3).min(dialogue.len())] {
+        if turn.turn_index == index {
+            lines.push(digest.to_owned());
+            continue;
+        }
+        if turn.turn_index > index && turn.role != "assistant" {
+            break;
+        }
+        if turn.role == "agent_handoff" || digest.contains(&format!("[turn {}]", turn.turn_index)) {
+            continue;
+        }
+        if let Some(summary) = crate::quality::session_digest(&turn.text) {
+            let snippet = crate::quality::redact(&summary)
+                .chars()
+                .take(160)
+                .collect::<String>();
+            lines.push(format!(
+                "[turn {}] {}: {snippet}",
+                turn.turn_index, turn.role
+            ));
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 fn adjacent_reply(turns: &[TranscriptTurn], index: usize, excerpt: &str) -> Option<String> {
     let mut dialogue = turns.iter().filter(|turn| is_dialogue(turn));
     let anchor = dialogue.find(|turn| turn.turn_index == index)?;
-    if anchor.role != "user"
+    // Some clients split a short progress message from the final response.
+    // A continuation is valid only within the same uninterrupted assistant block.
+    let progress = anchor.role == "assistant"
+        && anchor.text.chars().count() <= 160
+        && ["我先", "先看", "我会", "正在", "I'll ", "Let me "]
+            .iter()
+            .any(|cue| anchor.text.contains(cue));
+    if !(anchor.role == "user" || progress)
         || excerpt.is_empty()
         || !crate::quality::redact(&anchor.text).contains(excerpt)
     {
@@ -443,6 +520,18 @@ mod tests {
     }
 
     #[test]
+    fn progress_can_continue_but_not_cross_a_new_question() {
+        let mut turns = dialogue(&["我先核对一下", "这是结论", "下一个问题", "另一个答案"]);
+        for i in [0, 1, 3] {
+            turns[i].role = "assistant".into();
+        }
+        let result = adjacent_reply(&turns, 1, "我先核对一下").unwrap();
+        assert!(result.contains("这是结论"));
+        assert!(!result.contains("另一个答案"));
+        assert!(adjacent_reply(&turns, 1, "错误锚点").is_none());
+    }
+
+    #[test]
     fn wrappers_do_not_shift_signatures_or_leak_into_visible_offsets() {
         let mut turn = dialogue(&["<user_query>第七步</user_query>"]).remove(0);
         turn.role = "user".into();
@@ -455,6 +544,28 @@ mod tests {
         );
         turn.role = "assistant".into();
         assert_eq!(visible_message(&turn), turn.text);
+    }
+
+    #[test]
+    fn decision_context_stays_in_the_verified_exchange() {
+        let mut turns = dialogue(&[
+            "能查到记录吗",
+            "正在核对",
+            "只保留前一年的记录",
+            "无关任务",
+            "别的回答",
+        ]);
+        for i in [1, 2, 4] {
+            turns[i].role = "assistant".into();
+        }
+        let around = verified_context("[turn 2] 正在核对", &turns).unwrap();
+        assert!(around.contains("能查到记录吗") && around.contains("只保留前一年的记录"));
+        assert!(!around.contains("无关任务"));
+        let digest = "[turn 1] 能查到记录吗\n[turn 2] assistant: 正在核对";
+        let expanded = verified_context(digest, &turns).unwrap();
+        assert_eq!(expanded.matches("[turn 2]").count(), 1);
+        assert!(verified_context("[turn 1] 其他内容", &turns).is_none());
+        assert!(verified_context("unindexed", &turns).is_none());
     }
 
     fn dialogue(text: &[&str]) -> Vec<TranscriptTurn> {

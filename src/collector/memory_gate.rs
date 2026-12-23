@@ -6,7 +6,9 @@ use crate::storage::sqlite::{
 use anyhow::Result;
 use regex::Regex;
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -19,6 +21,29 @@ pub(super) struct Draft<'a> {
     pub fact: &'a str,
     pub source: &'a str,
     pub quote: &'a str,
+}
+
+// A caller may request the IDs committed by this task. Concurrent collectors
+// and duplicate writes cannot be attributed to it by time or session alone.
+tokio::task_local! {
+    static INSERTIONS: RefCell<Vec<String>>;
+}
+
+pub(crate) async fn with_insertions<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+    INSERTIONS
+        .scope(RefCell::default(), async {
+            let result = work.await;
+            (result, INSERTIONS.with(RefCell::take))
+        })
+        .await
+}
+
+fn count_insert(outcome: InsertMemoryOutcome) -> usize {
+    if outcome.deduplicated {
+        return 0;
+    }
+    let _ = INSERTIONS.try_with(|ids| ids.borrow_mut().push(outcome.memory_id));
+    1
 }
 
 pub(super) async fn write_batch(
@@ -54,8 +79,8 @@ pub(super) async fn write_batch(
                 allowed,
             )
             .await?;
-            anyhow::ensure!(outcome.is_some(), "passive capture paused");
-            inserted += usize::from(outcome.is_some_and(|item| !item.deduplicated));
+            inserted +=
+                count_insert(outcome.ok_or_else(|| anyhow::anyhow!("passive capture paused"))?);
         }
         return Ok(inserted);
     }
@@ -145,7 +170,7 @@ pub(super) async fn write_batch(
             vector.as_deref().map(|v| (model.as_str(), v)),
             action,
         )?;
-        inserted += usize::from(!outcome.deduplicated);
+        inserted += count_insert(outcome);
     }
     Ok(inserted)
 }

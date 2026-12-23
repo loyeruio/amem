@@ -1,15 +1,33 @@
 use std::{env, fs, io, path::PathBuf};
 
 fn main() -> io::Result<()> {
+    println!("cargo:rerun-if-env-changed=AMEM_DEV_BASE");
     println!("cargo:rerun-if-env-changed=AMEM_PREVIEW_ID");
-    let mut display = env!("CARGO_PKG_VERSION").to_owned();
-    if let Ok(id) = env::var("AMEM_PREVIEW_ID") {
-        assert!(
-            !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
-            "invalid AMEM_PREVIEW_ID"
-        );
-        display.push_str(&format!("+dev.{id}"));
-    }
+    // Only the local build command resolves npm's latest release. Cargo builds
+    // stay offline and release jobs keep the manifest version unchanged.
+    let release = env!("CARGO_PKG_VERSION");
+    let base = env::var("AMEM_DEV_BASE")
+        .ok()
+        .or_else(|| env::var_os("AMEM_PREVIEW_ID").map(|_| release.to_owned()));
+    let display = match base {
+        None => release.to_owned(),
+        Some(base) => {
+            let parts: Vec<u32> = base
+                .split('.')
+                .map(|s| s.parse().expect("invalid AMEM_DEV_BASE"))
+                .collect();
+            let [major, minor, patch] = parts[..] else {
+                panic!("invalid AMEM_DEV_BASE")
+            };
+            assert_eq!(
+                base,
+                format!("{major}.{minor}.{patch}"),
+                "invalid AMEM_DEV_BASE"
+            );
+            let next = patch.checked_add(1).expect("dev patch overflow");
+            format!("{major}.{minor}.{next}+dev")
+        }
+    };
     println!("cargo:rustc-env=AMEM_DISPLAY_VERSION={display}");
     let dir = PathBuf::from("harness/pi/ui/dist");
     println!("cargo:rerun-if-changed={}", dir.display());

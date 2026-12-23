@@ -145,7 +145,7 @@ fn npm_runtime(executable: PathBuf) -> Result<PathBuf> {
     fs::create_dir_all(&directory)?;
     let target = directory.join(format!(
         "amem-{}-{}.exe",
-        env!("CARGO_PKG_VERSION"),
+        env!("AMEM_DISPLAY_VERSION"),
         &digest[..16]
     ));
     if !target.is_file() {

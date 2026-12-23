@@ -21,6 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+mod decision;
+pub(crate) use decision::DecisionPass;
+
 const MAX_TRACE_SEEDS: usize = 40;
 const MAX_TRACE_EDGES_PER_HOP: usize = 120;
 const DEEP_SEARCH_BUDGET: Duration = Duration::from_millis(1800);
@@ -454,6 +457,7 @@ pub(crate) struct RecallResources<'a> {
     pub graph: &'a Arc<RwLock<NeuronGraph>>,
     pub embedder: &'a EmbeddingClient,
     pub reranker: &'a RerankerClient,
+    pub decision: &'a mut DecisionPass,
     pub cfg: &'a SpreadingConfig,
 }
 
@@ -468,6 +472,7 @@ pub(crate) async fn duplex_recall(
         graph,
         embedder,
         reranker,
+        decision,
         cfg,
     } = resources;
     let start = Instant::now();
@@ -520,6 +525,7 @@ pub(crate) async fn duplex_recall(
         return Ok(DuplexRecallOutcome {
             trace,
             response: DuplexRecallResponse {
+                decision: None,
                 memory_hits,
                 wiki_hits: Vec::new(),
                 peer_sessions: Vec::new(),
@@ -749,6 +755,10 @@ pub(crate) async fn duplex_recall(
 
     // Confidence in one result does not imply coverage of a multi-result
     // request. Keep lookup, expansion and the final response budget separate.
+    if !is_keyword && anchors.is_empty() && raw_identifier.is_none() && handoff_memories.is_empty()
+    {
+        decision.allow(req, model_deadline);
+    }
     let needs_semantics = !req.local_only
         && !local_confident
         && anchors.is_empty()
@@ -1117,6 +1127,17 @@ pub(crate) async fn duplex_recall(
             mem_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         }
         wiki_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Snapshot only eligible local candidates, before truncation. Neither the
+        // normal result set nor the reranker's inputs change when judgment fails.
+        let alternatives = if decision.available() {
+            mem_scored
+                .iter()
+                .take(crate::embedding::decision::MAX_CANDIDATES)
+                .copied()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         mem_scored.truncate(req.top_k.saturating_mul(reranker.candidate_multiplier()));
         wiki_scored.truncate(
             req.wiki_top_k
@@ -1141,26 +1162,25 @@ pub(crate) async fn duplex_recall(
             }
         }
 
-        let memory_hits: Vec<MemoryHit> = mem_scored
-            .into_iter()
-            .map(|(idx, score)| {
-                let m = &g.mem_meta[idx as usize];
-                MemoryHit {
-                    memory_id: m.id.clone(),
-                    score,
-                    compact_code: m.compact_code.clone(),
-                    compact_line: m.compact_line.clone(),
-                    scope: m.scope.clone(),
-                    source_agent: m.source_agent.clone(),
-                    source_session_id: m.source_session_id.clone(),
-                    workspace_path: m.workspace_path.clone(),
-                    triggered_by: trace
-                        .get(&NodeRef::Memory(idx))
-                        .cloned()
-                        .unwrap_or_default(),
-                }
-            })
-            .collect();
+        let make_hit = |(idx, score): (u32, f32)| {
+            let m = &g.mem_meta[idx as usize];
+            MemoryHit {
+                memory_id: m.id.clone(),
+                score,
+                compact_code: m.compact_code.clone(),
+                compact_line: m.compact_line.clone(),
+                scope: m.scope.clone(),
+                source_agent: m.source_agent.clone(),
+                source_session_id: m.source_session_id.clone(),
+                workspace_path: m.workspace_path.clone(),
+                triggered_by: trace
+                    .get(&NodeRef::Memory(idx))
+                    .cloned()
+                    .unwrap_or_default(),
+            }
+        };
+        let memory_hits: Vec<MemoryHit> = mem_scored.into_iter().map(make_hit).collect();
+        let alternatives: Vec<MemoryHit> = alternatives.into_iter().map(make_hit).collect();
 
         let wiki_hits: Vec<WikiHit> = wiki_scored
             .into_iter()
@@ -1178,10 +1198,10 @@ pub(crate) async fn duplex_recall(
             })
             .collect();
 
-        (memory_hits, wiki_hits, seeds, waves)
+        (memory_hits, wiki_hits, seeds, waves, alternatives)
     };
 
-    let (mut memory_hits, mut wiki_hits, seeds, waves) = coarse_hits;
+    let (mut memory_hits, mut wiki_hits, seeds, waves, alternatives) = coarse_hits;
     let coarse_memory_hits = memory_hits.clone();
     let coarse_wiki_hits = wiki_hits.clone();
     let has_candidates = !memory_hits.is_empty() || !wiki_hits.is_empty();
@@ -1245,6 +1265,9 @@ pub(crate) async fn duplex_recall(
         &memory_hits,
         &wiki_hits,
     );
+    if decision.available() && preferences.len() < req.top_k {
+        decision.stage(alternatives);
+    }
     memory_hits.splice(0..0, preferences);
     memory_hits.truncate(req.top_k);
     if let Some(path) = req
@@ -1259,20 +1282,6 @@ pub(crate) async fn duplex_recall(
     }
     store.exclude_changed_targets(&mut memory_hits)?;
     wiki_hits.truncate(req.wiki_top_k);
-
-    let log_targets: Vec<(String, String)> = memory_hits
-        .iter()
-        .map(|hit| ("memory".to_string(), hit.memory_id.clone()))
-        .chain(
-            wiki_hits
-                .iter()
-                .map(|hit| ("wiki".to_string(), hit.wiki_id.clone())),
-        )
-        .collect();
-    if !log_targets.is_empty() {
-        let _ =
-            store.record_recall_logs(&log_targets, &req.source_agent, req.session_id.as_deref());
-    }
 
     let peer_sessions = store
         .list_sessions(req.workspace_path.as_deref(), req.session_id.as_deref(), 3)
@@ -1304,6 +1313,7 @@ pub(crate) async fn duplex_recall(
     };
     Ok(DuplexRecallOutcome {
         response: DuplexRecallResponse {
+            decision: None,
             memory_hits,
             wiki_hits,
             peer_sessions,
@@ -1528,6 +1538,9 @@ mod tests {
                     graph: &graph,
                     embedder: &embedding,
                     reranker: &reranking,
+                    decision: &mut DecisionPass::new(Arc::new(
+                        crate::embedding::decision::DecisionClient::new(Default::default()),
+                    )),
                     cfg: &config,
                 },
                 &req,

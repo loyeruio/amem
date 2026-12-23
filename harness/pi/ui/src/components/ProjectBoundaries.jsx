@@ -19,7 +19,7 @@ function DeviceSync({ settings, busy, save }) {
       .then(setStatus).catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [settings, revision]);
-  return <section className="device-sync">
+  return <section className="settings-card device-sync">
     <h3><Network size={17}/>{t("My devices")}
       {status && <small data-enabled={status.enabled}>{t(!status.paired ? "Local only" : status.enabled ? "Sync enabled" : "Sync paused")}</small>}
     </h3>
@@ -29,9 +29,7 @@ function DeviceSync({ settings, busy, save }) {
       <dl>{[[t("Destination"), status.hub], [t("Account"), status.account], [t("Device ID"), status.machine],
         [t("Pending events"), status.pending + (status.more ? "+" : "")]].map(([label, value]) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      <p>{t("Sync covers this library, including session titles and summaries, folder names, memory text, keywords and updates. These can contain private details.")}</p>
-      <p>{t("Original log files, project groups and personal impressions stay here. This does not publish to a team.")}</p>
-      <p>{t("Pausing queues new events locally. It does not stop collection or separately configured model calls.")}</p>
+      <p>{t("Sync covers this library, including session titles and summaries, folder names, memory text, keywords and updates. Original logs, project groups and personal impressions stay local.")}</p>
       {!status.enabled && <p>{t("Enabling sync sends queued and future events and can load account model defaults.")}</p>}
       <div className="personal-settings-actions">
         {status.enabled || confirm ? <button type="button" className={status.enabled ? "secondary-button" : "primary-button"} disabled={busy}
@@ -70,11 +68,10 @@ export default function ProjectBoundaries({ settings, busy, save }) {
   const change = (i, patch) => setProjects(old => old.map((p, n) => i === n ? { ...p, ...patch } : p));
   const dirty = JSON.stringify(projects) !== JSON.stringify(settings.projects);
   return <div className="project-boundaries">
-    <form onSubmit={e => save(e, "/v1/personal/projects", "PUT", { projects })}>
+    <form className="settings-card" onSubmit={e => save(e, "/v1/personal/projects", "PUT", { projects })}>
       <fieldset disabled={busy}>
-        <h3><Folder size={17}/>{t("Project folders")}</h3>
-        <p>{t("Link folders, repositories or worktrees so Agents can find project memories across them. Same-name folders stay separate by default.")}</p>
-        <p>{t("Use exact working directories. Removing a link keeps the original records. These groups only affect local lookups.")}</p>
+        <h3><Folder size={16}/>{t("Project folders")}</h3>
+        <p>{t("Link folders, repositories or worktrees so Agents can find project memories across them. Only affects local lookups; unlinking keeps original records.")}</p>
         <datalist id={list}>{recent.map(path => <option key={path} value={path}/>)}</datalist>
         {projects.map((project, index) => <div className="folder-set" key={project.id || index}>
           <div><label>{t("Project name")}<input required maxLength={64} value={project.name} onChange={e => change(index, {name:e.target.value})}/></label>

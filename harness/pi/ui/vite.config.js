@@ -6,9 +6,18 @@ const cargoManifest = readFileSync(new URL("../../../Cargo.toml", import.meta.ur
 const releaseVersion = cargoManifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 if (!releaseVersion) throw new Error("Could not find the Amem version in Cargo.toml");
 
-const preview = process.env.AMEM_PREVIEW_ID;
-if (preview !== undefined && !/^[a-zA-Z0-9]{1,20}$/.test(preview)) throw new Error("Invalid AMEM_PREVIEW_ID");
-const displayVersion = preview ? releaseVersion + "+dev." + preview : releaseVersion;
+const base = process.env.AMEM_DEV_BASE ??
+  (process.env.AMEM_PREVIEW_ID === undefined ? undefined : releaseVersion);
+let displayVersion = releaseVersion;
+if (base !== undefined) {
+  const parts = base.split(".").map(Number);
+  if (parts.length !== 3 || parts.join(".") !== base ||
+      parts.some(n => !Number.isInteger(n) || n < 0 || n > 0xffffffff) || parts[2] === 0xffffffff) {
+    throw new Error("Invalid AMEM_DEV_BASE");
+  }
+  const [major, minor, patch] = parts;
+  displayVersion = [major, minor, patch + 1].join(".") + "+dev";
+}
 
 export default defineConfig({
   plugins: [react()],

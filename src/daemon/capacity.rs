@@ -33,6 +33,9 @@ fn state(path: &Path) -> AppState {
         embedder,
         llm: Arc::new(LlmClient::new(cfg.llm.clone())),
         reranker: Arc::new(RerankerClient::new(cfg.reranker.clone())),
+        decision: Arc::new(crate::embedding::decision::DecisionClient::new(
+            cfg.decision.clone(),
+        )),
         cfg,
         telemetry: TelemetryHub::default(),
     }

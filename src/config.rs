@@ -97,6 +97,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub reranker: RerankerConfig,
     #[serde(default)]
+    pub decision: DecisionConfig,
+    #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
     pub storage: StorageConfig,
@@ -615,6 +617,7 @@ impl AppConfig {
     pub fn validate(&self) -> Result<()> {
         self.embedding.validate()?;
         self.reranker.validate()?;
+        self.decision.validate()?;
         self.llm.validate()?;
         Ok(())
     }
@@ -646,6 +649,53 @@ impl EmbeddingConfig {
         }
         if !self.synonym_threshold.is_finite() || !(-1.0..=1.0).contains(&self.synonym_threshold) {
             bail!("embedding.synonym_threshold must be finite and in -1..=1");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecisionConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<ApiKey>,
+    pub api_key_env: String,
+    pub timeout_ms: u64,
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            model: "decision-model".into(),
+            api_key: None,
+            api_key_env: "AMEM_DECISION_API_KEY".into(),
+            timeout_ms: 1500,
+        }
+    }
+}
+
+impl DecisionConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        validate_model_endpoint("decision", true, &self.model, &self.base_url)?;
+        let url = Url::parse(self.base_url.trim())?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if (url.scheme() != "https" && !local)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("decision.base_url requires HTTPS or loopback HTTP without credentials, query or fragment");
+        }
+        if self.model != "decision-model" || !(1..=12000).contains(&self.timeout_ms) {
+            bail!("decision.model must be decision-model and decision.timeout_ms must be in 1..=12000");
         }
         Ok(())
     }

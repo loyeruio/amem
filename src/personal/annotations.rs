@@ -45,6 +45,12 @@ use std::{
 #[derive(Clone, Default)]
 pub(crate) struct Jobs(Arc<Mutex<Job>>);
 
+impl Jobs {
+    pub(super) fn is_running(&self) -> Option<bool> {
+        self.0.lock().ok().map(|job| job.status.running)
+    }
+}
+
 #[derive(Default)]
 struct Job {
     status: Progress,
@@ -367,20 +373,10 @@ async fn start_annotation(
                 .unwrap_or(usize::MAX)
         });
     }
-    let mut config = state.cfg.clone();
-    let extraction = config
-        .collector
-        .extraction_llm
-        .get_or_insert_with(|| config.llm.clone());
-    extraction.timeout_ms = extraction.timeout_ms.max(90_000);
-    let model = LlmClient::for_confirmed_extraction(&config)
-        .ok()
-        .filter(LlmClient::can_extract_sessions)
-        .ok_or((
-            StatusCode::PRECONDITION_FAILED,
-            "Enable a local or HTTPS language model first",
-        ))?
-        .with_prompts(PromptSource::new(state.llm.prompt_source().read()));
+    let model = build_extraction_model(&state).ok_or((
+        StatusCode::PRECONDITION_FAILED,
+        "Enable a local or HTTPS language model first",
+    ))?;
     let budget = input_budget(request.max_input_tokens_budget, DEFAULT_INPUT_BUDGET)?;
     let (sessions, model): (Vec<_>, _) = if let Some(sample) = sample {
         let worker = state.clone();
@@ -475,14 +471,67 @@ async fn start_annotation(
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": true }))))
 }
 
-fn checkpoint_path(session_id: &str, revision: Option<&str>) -> std::path::PathBuf {
+pub(super) fn build_extraction_model(state: &AppState) -> Option<LlmClient> {
+    let mut config = state.cfg.clone();
+    let extraction = config
+        .collector
+        .extraction_llm
+        .get_or_insert_with(|| config.llm.clone());
+    extraction.timeout_ms = extraction.timeout_ms.max(90_000);
+    LlmClient::for_confirmed_extraction(&config)
+        .ok()
+        .filter(LlmClient::can_extract_sessions)
+        .map(|model| model.with_prompts(PromptSource::new(state.llm.prompt_source().read())))
+}
+
+pub(super) fn checkpoint_path_in(
+    root: &Path,
+    session_id: &str,
+    revision: Option<&str>,
+) -> std::path::PathBuf {
     let key = revision.map_or_else(
         || sha256_hex(session_id),
         |revision| sha256_hex(&format!("{revision}:{session_id}")),
     );
-    data_dir()
-        .join("annotation-checkpoints")
+    root.join("annotation-checkpoints")
         .join(format!("{key}.json"))
+}
+
+fn checkpoint_path(session_id: &str, revision: Option<&str>) -> std::path::PathBuf {
+    checkpoint_path_in(&data_dir(), session_id, revision)
+}
+
+pub(super) fn has_pending_turns_in(
+    state: &AppState,
+    session: &SessionSummary,
+    prompt: &str,
+    revision: Option<&str>,
+    checkpoint_root: Option<&Path>,
+) -> Option<(usize, u64, u64)> {
+    let (adapter, path) = local_source(state, &session.session_id)?;
+    let mut turns = adapters::read_transcript(&adapter, &path, &session.session_id).ok()?;
+    turns.retain(|turn| matches!(turn.role.as_str(), "user" | "assistant"));
+    let checkpoint = checkpoint_path_in(
+        checkpoint_root.unwrap_or(&data_dir()),
+        &session.session_id,
+        revision,
+    );
+    let (processed, _) = resume_at(&checkpoint, &turns).unwrap_or_default();
+    if processed >= turns.len() {
+        return None;
+    }
+    let mut requests = 0u64;
+    let mut tokens = 0u64;
+    for batch in turns[processed..].chunks(MAX_CHUNKS) {
+        let (batch_requests, batch_tokens, _) =
+            estimate_extraction(prompt, &extraction_window(session, batch));
+        requests += batch_requests;
+        tokens = tokens.saturating_add(batch_tokens);
+    }
+    if requests == 0 {
+        return None;
+    }
+    Some((turns.len() - processed, requests, tokens))
 }
 
 fn extraction_window(session: &SessionSummary, batch: &[TranscriptTurn]) -> Window {
@@ -548,13 +597,18 @@ fn estimate_annotations(
     estimate
 }
 
-async fn stop(Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
-    let mut job = jobs.0.lock().map_err(|_| unavailable())?;
+pub(super) fn request_stop(jobs: &Jobs) -> Option<bool> {
+    let mut job = jobs.0.lock().ok()?;
     if let Some(flag) = &job.keep_running {
         flag.store(false, Ordering::Relaxed);
         job.status.stopping = true;
     }
-    Ok(Json(json!({ "stopping": job.status.stopping })))
+    Some(job.status.stopping)
+}
+
+async fn stop(Extension(jobs): Extension<Jobs>) -> Api<Json<Value>> {
+    let stopping = request_stop(&jobs).ok_or_else(unavailable)?;
+    Ok(Json(json!({ "stopping": stopping })))
 }
 
 fn check_target(state: &AppState, target: &SessionOrganizationTarget) -> Api<()> {
@@ -768,6 +822,179 @@ async fn run_session_wiki(state: AppState, jobs: Jobs, session_id: String) {
     job.status.memories = notes;
     job.status.outcome = Some(outcome);
     job.status.usage = task_llm_usage();
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct DreamSource {
+    pub session_id: String,
+    pub inserted: Vec<String>,
+    pub completed: bool,
+}
+
+pub(super) struct DreamBatchResult {
+    pub sources: Vec<DreamSource>,
+    pub outcome: &'static str,
+    pub error_code: Option<&'static str>,
+    pub sessions_completed: usize,
+    pub memories_added: usize,
+    pub wikis_updated: usize,
+    pub usage: Option<LlmUsage>,
+}
+
+pub(super) async fn run_dream_sessions(
+    state: AppState,
+    model: LlmClient,
+    jobs: Jobs,
+    sessions: Vec<SessionSummary>,
+    budget: u64,
+    organize_wiki: bool,
+    checkpoint_root: Option<&Path>,
+) -> Option<DreamBatchResult> {
+    let keep_running = Arc::new(AtomicBool::new(true));
+    {
+        let mut job = jobs.0.lock().expect("annotation lock");
+        if job.status.running {
+            return None;
+        }
+        job.status = Progress {
+            action: SessionOrganizationAction::Annotations,
+            running: true,
+            total: sessions.len(),
+            ..Progress::default()
+        };
+        job.keep_running = Some(keep_running.clone());
+    }
+    let root = checkpoint_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(data_dir);
+    let revision = model.prompt_source().read().annotation_revision();
+    let result = with_llm_budget(Some(budget), async {
+        let mut outcome = "completed";
+        let mut error_code = None;
+        let mut sessions_completed = 0usize;
+        let mut wikis_updated = 0usize;
+        let mut sources = Vec::new();
+        for session in sessions {
+            if !keep_running.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some((adapter, path)) = local_source(&state, &session.session_id) else {
+                jobs.0.lock().expect("annotation lock").status.skipped += 1;
+                continue;
+            };
+            let id = session.session_id.clone();
+            let turns =
+                tokio::task::spawn_blocking(move || adapters::read_transcript(&adapter, &path, &id))
+                    .await;
+            let Ok(Ok(mut turns)) = turns else {
+                jobs.0.lock().expect("annotation lock").status.skipped += 1;
+                continue;
+            };
+            turns.retain(|turn| matches!(turn.role.as_str(), "user" | "assistant"));
+            if turns.is_empty() {
+                jobs.0.lock().expect("annotation lock").status.skipped += 1;
+                continue;
+            }
+            let before_memories = jobs.0.lock().expect("annotation lock").status.memories;
+            let checkpoint = checkpoint_path_in(&root, &session.session_id, revision.as_deref());
+            let (result, inserted) = crate::collector::memory_gate::with_insertions(annotate_session(
+                &state,
+                &model,
+                &jobs,
+                &keep_running,
+                AnnotationSource {
+                    session: &session,
+                    turns: &turns,
+                    checkpoint: &checkpoint,
+                    scope: None,
+                },
+            )).await;
+            sources.push(DreamSource {
+                session_id: session.session_id.clone(),
+                inserted,
+                completed: result.is_ok() && keep_running.load(Ordering::Relaxed),
+            });
+            if let Err(error) = result {
+                if keep_running.load(Ordering::Relaxed) {
+                    tracing::warn!(%error, "dream annotation stopped");
+                    if error.to_string().contains(INPUT_BUDGET_REACHED) {
+                        outcome = "budget_paused";
+                    } else {
+                        outcome = "failed";
+                        error_code = Some(annotation_error_code(&error));
+                    }
+                }
+                break;
+            }
+            sessions_completed += 1;
+            jobs.0.lock().expect("annotation lock").status.completed += 1;
+            state.telemetry.publish(
+                "session_updated",
+                serde_json::json!({ "session_id": session.session_id }),
+            );
+            let after_memories = jobs.0.lock().expect("annotation lock").status.memories;
+            if organize_wiki
+                && after_memories > before_memories
+                && !input_budget_denied()
+                && keep_running.load(Ordering::Relaxed)
+            {
+                let wiki_model = if state.llm.is_configured() {
+                    state.llm.as_ref()
+                } else {
+                    &model
+                };
+                match organize_session_wiki(&state.cfg, &state.store, wiki_model, &session.session_id)
+                    .await
+                {
+                    Ok(wiki) if wiki.outcome == "completed" => {
+                        wikis_updated += 1;
+                        state
+                            .telemetry
+                            .publish("wiki_distilled", json!({ "session_id": session.session_id }));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.to_string().contains(INPUT_BUDGET_REACHED) => {
+                        outcome = "budget_paused";
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, session_id = %session.session_id, "dream wiki update skipped");
+                    }
+                }
+            }
+        }
+        if !keep_running.load(Ordering::Relaxed) {
+            outcome = "stopped";
+        }
+        // Include completed writes even if a later chunk failed or was stopped.
+        let memories_added = sources.iter().map(|source| source.inserted.len()).sum::<usize>();
+        if memories_added > 0 || wikis_updated > 0 {
+            if let Err(error) = reload_graph_async(&state).await {
+                tracing::warn!(%error, "Graph refresh deferred to next read");
+            }
+        }
+        let usage = task_llm_usage();
+        let mut job = jobs.0.lock().expect("annotation lock");
+        job.keep_running = None;
+        job.status.running = false;
+        job.status.stopping = false;
+        job.status.outcome = Some(outcome);
+        job.status.usage = usage;
+        if outcome == "failed" {
+            job.status.error_code = error_code;
+        }
+        DreamBatchResult {
+            sources,
+            outcome,
+            error_code,
+            sessions_completed,
+            memories_added,
+            wikis_updated,
+            usage,
+        }
+    })
+    .await;
+    Some(result)
 }
 
 async fn run(

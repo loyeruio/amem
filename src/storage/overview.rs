@@ -40,6 +40,245 @@ pub(crate) fn asks_purpose(query: &str) -> bool {
             || (q.starts_with("what is ") && q.trim_end_matches('?').ends_with(" for")))
 }
 
+pub(crate) fn is_meta_query(query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    [
+        "压测",
+        "复测",
+        "测试",
+        "基准",
+        "评测",
+        "评分",
+        "耗时",
+        "时延",
+        "延迟",
+        "latency",
+        "benchmark",
+        "实测",
+        "验收",
+        "回查",
+        "抽查",
+        "自我污染",
+    ]
+    .iter()
+    .any(|t| q.contains(t))
+}
+
+pub(crate) fn is_self_referential_recall_log(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if (lower.contains("project_context.current") && lower.contains("needs_review"))
+        || lower.contains("memory_recall(")
+        || (lower.contains("memory_recall")
+            && [
+                "没命中",
+                "未命中",
+                "命中率",
+                "命中",
+                "复测",
+                "召回",
+                "深搜",
+                "首条",
+                "无工作区",
+                "不传 workspace_path",
+                "project_context",
+                "session_search",
+                "session_read",
+            ]
+            .iter()
+            .any(|k| lower.contains(k)))
+        || lower.contains("latency_ms")
+        || lower.contains("mcp 只读召回")
+        || lower.contains("mcp 只读调用")
+        || lower.contains("新会话回查实验")
+        || (lower.contains("普通召回") && lower.contains("深搜"))
+    {
+        return true;
+    }
+    let has_recall_audit_action = [
+        "抽查发现",
+        "复测发现",
+        "实测发现",
+        "采进索引",
+        "采进了索引",
+        "进入索引",
+        "进索引",
+        "优先捞出",
+        "搜到了总结",
+        "搜到总结",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let has_recall_audit_subject = [
+        "验收总结",
+        "总结表",
+        "测试报告",
+        "评测记录",
+        "刚修好",
+        "又失败",
+        "没命中",
+        "未命中",
+        "依据不足",
+        "自我污染",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if has_recall_audit_action && has_recall_audit_subject {
+        return true;
+    }
+    lower.contains("|---")
+        && [
+            "普通召回",
+            "开启深搜",
+            "首条命中",
+            "实际提问",
+            "改前首段",
+            "改后首段",
+            "改后判断",
+            "最终判断",
+            "优化前",
+            "优化后",
+            "耗时",
+        ]
+        .iter()
+        .any(|header| lower.contains(header))
+}
+
+// A search report may quote the question verbatim and outrank its own
+// sources. Check the matching line, not metrics on an unrelated line.
+fn lookup_report(line: &str, query: &str) -> bool {
+    let Some((before, after)) = line.split_once(query) else {
+        return false;
+    };
+    let before = before.trim_end();
+    let after = after.trim_start_matches(['?', '？']).trim_start();
+    if before.ends_with('|') && after.starts_with('|') {
+        return after
+            .split('|')
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .any(|cell| {
+                if matches!(
+                    cell,
+                    "✅" | "❌"
+                        | "⚠️"
+                        | "pass"
+                        | "fail"
+                        | "通过"
+                        | "失败"
+                        | "无需补查"
+                        | "未命中"
+                        | "没命中"
+                        | "同上"
+                        | "依据不足"
+                        | "insufficient"
+                        | "excerpt"
+                        | "memory"
+                        | "context"
+                        | "conflict"
+                ) || cell.starts_with(['✅', '❌', '⚠'])
+                {
+                    return true;
+                }
+                let turn_pointer = (cell.contains('第') && cell.contains('轮'))
+                    || cell.contains("[turn ")
+                    || cell.contains("turn ");
+                if turn_pointer
+                    && (cell.ends_with('轮')
+                        || [
+                            "找到",
+                            "命中",
+                            "测试报告",
+                            "评测记录",
+                            "原始说明",
+                            "原话",
+                            "复测",
+                            "抽查",
+                            "antigravity",
+                            "codex",
+                            "workbuddy",
+                            "qoder",
+                            "claude",
+                            "优化",
+                            "改前",
+                            "改后",
+                        ]
+                        .iter()
+                        .any(|k| cell.contains(k)))
+                {
+                    return true;
+                }
+                cell.ends_with("ms")
+                    || cell.ends_with(" ms")
+                    || ["测试报告", "评测记录", "测试说明"]
+                        .iter()
+                        .any(|k| cell.contains(k))
+            });
+    }
+    if !before.ends_with(['「', '“', '"', '`']) || !after.starts_with(['」', '”', '"', '`']) {
+        return false;
+    }
+    [
+        "复测",
+        "抽查",
+        "命中",
+        "召回",
+        "深搜",
+        "补读",
+        "首轮",
+        "全局搜索",
+        "找回",
+        "首条",
+        "评测",
+        "测试报告",
+        "测试说明",
+    ]
+    .iter()
+    .any(|k| before.contains(k) || after.contains(k))
+        || (after.contains("这题")
+            && ["提问", "依据不足", "模型", "搜到", "失败", "通过"]
+                .iter()
+                .any(|k| after.contains(k)))
+}
+
+// A recap can contain an exact copy of several queries. Require a search outcome
+// together with a reporting format, rather than hiding ordinary project tests.
+fn reports_lookup_result(text: &str) -> bool {
+    let outcome = [
+        "命中",
+        "漏召",
+        "找到了",
+        "未找到",
+        "原话轮次",
+        "自我污染",
+        "没找到",
+    ]
+    .iter()
+    .any(|word| text.contains(word));
+    (text.contains("验收总结") && (text.contains("首轮") || text.contains("检索")))
+        || (outcome
+            && (text.contains("复测")
+                || text.contains("实机库")
+                || text.contains("全局搜索")
+                || text.contains("召回测试")
+                || text.lines().any(|line| {
+                    line.matches('|').count() >= 2
+                        && [
+                            "首轮",
+                            "提问",
+                            "原话",
+                            "正确答案",
+                            "查询",
+                            "验收总结",
+                            "未命中",
+                        ]
+                        .iter()
+                        .any(|label| line.contains(label))
+                })))
+}
+
 pub(crate) fn useful(text: &str, query: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     if lower.is_empty()
@@ -59,38 +298,14 @@ pub(crate) fn useful(text: &str, query: &str) -> bool {
     }
     let q = query.trim().to_ascii_lowercase();
     // Keep diagnostic reports searchable when the question is about the test itself.
-    let testing = [
-        "压测",
-        "测试",
-        "基准",
-        "评测",
-        "评分",
-        "耗时",
-        "时延",
-        "延迟",
-        "latency",
-        "benchmark",
-        "实测",
-        "验收",
-    ]
-    .iter()
-    .any(|t| q.contains(t));
-    if !testing
-        && ((lower.contains("project_context.current") && lower.contains("needs_review"))
-            || (lower.contains("memory_recall")
-                && (lower.contains("memory_recall(")
-                    || lower.contains("没命中")
-                    || lower.contains("命中率")
-                    || lower.contains("复测")))
-            || lower.contains("latency_ms")
-            || lower.contains("mcp 只读召回")
-            || lower.contains("mcp 只读调用"))
-    {
+    let testing = is_meta_query(&q);
+    if !testing && (is_self_referential_recall_log(&lower) || reports_lookup_result(&lower)) {
         return false;
     }
     if lower.contains(&q)
-        && ((lower.contains("memory_recall")
-            && (lower.contains("project_context") || lower.contains("session_search")))
+        && ((!testing && lower.lines().any(|line| lookup_report(line, &q)))
+            || (lower.contains("memory_recall")
+                && (lower.contains("project_context") || lower.contains("session_search")))
             || (lower.contains('|') && (lower.contains("ms |") || lower.contains("ms|")))
             || (lower == q && q.ends_with(['？', '?'])))
     {
@@ -198,6 +413,30 @@ impl PassageQuery {
         Some((first, second))
     }
 
+    /// Limit local context expansion to focused questions and brief progress notes.
+    pub(crate) fn dialogue_anchor(&self, text: &str) -> bool {
+        self.identifier.is_none()
+            && text.chars().take(161).count() <= 160
+            && (text
+                .split(['。', '！', '\n'])
+                .next()
+                .is_some_and(|first| first.contains(['?', '？']))
+                || crate::quality::is_lookup_progress(text))
+    }
+
+    /// A quoted technical term can carry the entire subject of a spoken question.
+    /// Keep the two words together, including the boundary between them.
+    pub(crate) fn label_pair(&self) -> Option<String> {
+        let [left, right] = self.labels.as_slice() else {
+            return None;
+        };
+        if self.identifier.is_some() || left == right || left.len() < 3 || right.len() < 3 {
+            return None;
+        }
+        let phrase = format!("{left} {right}");
+        self.literal.contains(&phrase).then_some(phrase)
+    }
+
     /// A bounded set of indexable terms for conversational queries. Never
     /// scan the whole transcript table for a global two-character term.
     pub(crate) fn search_alternatives(&self) -> Vec<String> {
@@ -284,9 +523,51 @@ impl PassageQuery {
             .filter(|name| lower.contains(name.as_str()))
             .count();
         if best < 4 && (best < 2 || labels == 0) {
+            if labels == 2 {
+                if let Some(pair) = self.label_pair() {
+                    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                    if lower.match_indices(&pair).any(|(i, _)| {
+                        !lower[..i].ends_with(part) && !lower[i + pair.len()..].starts_with(part)
+                    }) {
+                        return 4;
+                    }
+                }
+            }
             return 0;
         }
         best + 2 * labels + usize::from(self.coverage(&lower) >= best + 4)
+    }
+
+    fn independent_count(&self, text: &str) -> usize {
+        let mut end = 0;
+        let mut count = 0;
+        for (start, word) in &self.words {
+            if text.contains(word) && *start >= end {
+                count += 1;
+                end = start + word.len();
+            }
+        }
+        count
+    }
+
+    pub(crate) fn concept_tier(&self, passage: &str) -> usize {
+        let lower = passage.to_ascii_lowercase();
+        let best_count = lower
+            .split(['。', '！', '？', '\n', '；'])
+            .filter(|sentence| {
+                self.identifier
+                    .as_ref()
+                    .is_none_or(|id| sentence.contains(id))
+            })
+            .map(|sentence| self.independent_count(sentence))
+            .max()
+            .unwrap_or_default();
+        let labels = self
+            .labels
+            .iter()
+            .filter(|name| lower.contains(name.as_str()))
+            .count();
+        best_count + labels
     }
 }
 
@@ -465,6 +746,94 @@ impl SqliteStore {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ordinary_questions_skip_meta_reports_and_preserve_direct_tests() {
+        let report = "升级完成，实机库复测通过，弹窗文案命中第 5 轮。";
+        assert!(!useful(report, "弹窗文案还记得吗"));
+        assert!(useful(report, "实机库复测通过了几个"));
+        assert!(!useful(
+            "问「剪辑怎么收尾」，首轮仍会先给验收总结",
+            "剪辑怎么收尾"
+        ));
+        assert!(useful("停用后无法调用，历史调用记录仍保留。", "停用以后呢"));
+        assert!(useful(
+            "在验收测试里，缓存命中率达到 95%。",
+            "缓存命中率多少"
+        ));
+    }
+
+    #[test]
+    fn quoted_lookup_reports_do_not_displace_actual_answers() {
+        let query = "仓库冻结后还可以下载吗";
+        let plan = PassageQuery::new(query);
+        for note in [
+            "另一道「仓库冻结后还可以下载吗」这题，模型只看到了提问。",
+            "| 仓库冻结后还可以下载吗 | 找到 Agent 第 27 轮 |",
+            "我复测了“仓库冻结后还可以下载吗”，首条命中了测试说明。",
+            "| 仓库冻结后还可以下载吗 | ❌ | ❌ |",
+            "| 仓库冻结后还可以下载吗 | 找到测试报告 | 找到 Antigravity 第 57 轮原始说明 |",
+            "| 仓库冻结后还可以下载吗 | Antigravity 第 57 轮 | 13 ms |",
+            "再测 memory_recall(\"仓库冻结后还可以下载吗\")，直接命中 Codex",
+        ] {
+            assert_eq!(plan.score(note), 0, "{note}");
+        }
+        for answer in [
+            "| 仓库冻结后还可以下载吗 | 仅管理员可以下载 |",
+            "对于「仓库冻结后还可以下载吗」，答案是仅管理员可以下载。",
+            "仓库冻结后还可以下载吗",
+        ] {
+            assert!(plan.score(answer) > 0, "{answer}");
+        }
+        assert_eq!(
+            PassageQuery::new("上次星图拖拽动效改了什么")
+                .score("| 上次星图拖拽动效改了什么 | ❌ | ❌ |"),
+            0
+        );
+        assert_eq!(
+            PassageQuery::new("上次星图拖拽动效改了什么").score(
+                "| 上次星图拖拽动效改了什么 | 找到测试报告 | 找到 Antigravity 第 57 轮原始说明 |"
+            ),
+            0
+        );
+        assert_eq!(
+            PassageQuery::new("上次星图拖拽动效改了什么")
+                .score("| 上次星图拖拽动效改了什么 | Antigravity 第 57 轮 | 13 ms |"),
+            0
+        );
+        assert_eq!(
+            PassageQuery::new("蓝鲸镜头最后怎么剪")
+                .score("| 蓝鲸镜头最后怎么剪 | 找到之前的评测记录 | 找到第 6 轮具体剪辑要求 |"),
+            0
+        );
+        assert_eq!(
+            PassageQuery::new("蓝鲸镜头最后怎么剪")
+                .score("再测 memory_recall(\"蓝鲸镜头最后怎么剪\")，直接命中 Codex"),
+            0
+        );
+        assert!(useful(
+            "| 上次星图拖拽动效改了什么 | ❌ | ❌ |",
+            "验收报告 召回 复测"
+        ));
+        let audit_recap = "GPT 停机前刚抽查发现一个很扎心的复发：星图拖拽动效、蓝鲸镜头这两道刚修好的题又失败了——原因是验收总结表也被采进了索引，优先捞出了总结表。";
+        assert_eq!(
+            PassageQuery::new("上次星图拖拽动效改了什么").score(audit_recap),
+            0
+        );
+        assert_eq!(
+            PassageQuery::new("蓝鲸镜头最后怎么剪").score(audit_recap),
+            0
+        );
+        assert!(useful(audit_recap, "记忆自我污染 抽查"));
+        let star_plan = PassageQuery::new("上次星图拖拽动效改了什么");
+        assert_eq!(star_plan.concept_tier("关于星图拖拽动效"), 3);
+        assert_eq!(
+            star_plan.concept_tier("三维记忆星图的拨弦拖拽回弹、星光涟漪与游星彗尾动效"),
+            3
+        );
+        assert_eq!(star_plan.concept_tier("星图，另一个组件动效"), 2);
+        assert!(useful("| 下载复测 | 找到第 27 轮 |", "下载复测"));
+    }
+
     #[test]
     fn conversational_ranking_preserves_subject_and_action() {
         let plan = PassageQuery::new("访客账号冻结后操作记录还在吗");

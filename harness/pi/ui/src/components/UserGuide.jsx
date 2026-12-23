@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { daemonRequest } from "../api.js";
 import { useT } from "../i18n/index.js";
 import { ArrowUpRight, BookOpen, Folder, History, Layers2, Network, Settings2, Sparkles, Terminal } from "../icons.js";
+import ModelChoices from "./ModelChoices.jsx";
 import { guides } from "../i18n/guide.js";
 import { McpSetup } from "./AgentSourceReport.jsx";
 import OptionMenu from "./OptionMenu.jsx";
@@ -64,6 +65,12 @@ export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, o
         <div className="guide-tools">
           <OptionMenu label={guide.contents} value={topic} onChange={setTopic} icon={Layers2}
             options={guide.sections.map(({ id, menu }, i) => ({ value: id, label: menu, meta: i + 1 }))} />
+          <button type="button" className="secondary-button guide-compare"
+            data-active={topic === "model-options"}
+            onClick={() => setTopic(topic === "model-options" ? guide.sections[0].id : "model-options")}>
+            {topic === "model-options" ? <BookOpen size={15} aria-hidden="true" /> : <Settings2 size={15} aria-hidden="true" />}
+            {topic === "model-options" ? guide.overview : zh ? "模型怎么选" : "Compare models"}
+          </button>
           <button type="button" className="secondary-button guide-mcp"
             onClick={() => setTopic(topic === "mcp" ? guide.sections[0].id : "mcp")}>
             {topic === "mcp" ? <BookOpen size={15} aria-hidden="true" /> : <Terminal size={15} aria-hidden="true" />}
@@ -98,6 +105,7 @@ export default function UserGuide({ onOpenSessions, onOpenReview, onOpenGraph, o
           </div>
           <h2>{title}</h2>
           <p className="guide-lead">{lead}</p>
+          {id === "model-options" && <ModelChoices />}
           {entries && <dl className="guide-entries">
             {entries.map(([label, detail]) => <div key={label}>
               <dt>{label}</dt>

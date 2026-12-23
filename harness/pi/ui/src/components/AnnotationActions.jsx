@@ -13,7 +13,7 @@ const failureMessages = {
   model_http: "The language model returned an error. Check its address and model name in Settings.",
 };
 
-export default function AnnotationActions({ active = true, sessionId, available = true, all = false, review = false, onDismiss, onOpenModels }) {
+export default function AnnotationActions({ active = true, sessionId, available = true, all = false, compact = false, review = false, onDismiss, onOpenModels }) {
   const { t } = useT();
   const [status, setStatus] = useState(null);
   const [confirming, setConfirming] = useState(review);
@@ -65,7 +65,7 @@ export default function AnnotationActions({ active = true, sessionId, available 
   const belongsHere = status?.action !== "wiki" && status?.total > 0 && (all || status.session_id === sessionId);
   const failure = status?.outcome === "failed" && failureMessages[status.error_code];
   return <div className="annotation-actions" data-scope={all ? "all" : "session"}>
-    {all && <p>{t("Existing conversations are indexed locally. Historical annotations run when you start a job.")}</p>}
+    {all && !compact && <p>{t("Existing conversations are indexed locally. Historical annotations run when you start a job.")}</p>}
     {belongsHere && (status.running || status.outcome) && <div className="annotation-job-state" role="status">
       {all && status.session_id && <span>{t("One conversation")}</span>}
       <strong>{t(status.running ? (status.stopping ? "Stopping after the current batch…" : "Annotating…") : ({

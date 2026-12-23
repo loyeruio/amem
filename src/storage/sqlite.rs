@@ -554,6 +554,51 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Resolve only active, model-extracted facts still belonging to this source.
+    /// The history file itself never stores copies of notes, quotes or titles.
+    pub(crate) fn consolidation_preview(
+        &self,
+        session: &str,
+        ids: &[String],
+    ) -> Result<Option<serde_json::Value>> {
+        let conn = self.conn.lock().expect("sqlite lock poisoned");
+        let Some((agent, title)) = conn
+            .query_row(
+                "SELECT agent_product,substr(mission,1,256) FROM sessions WHERE session_id=?1",
+                [session],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT raw_content FROM memories WHERE id=?1 AND source_session_id=?2
+             AND ingest_mode='passive' AND status='active' AND COALESCE(valid_from,created_at)<=?3 AND (valid_to IS NULL OR valid_to>?3)",
+        )?;
+        let mut facts = Vec::new();
+        for id in ids.iter().take(6) {
+            let raw = stmt
+                .query_row(params![id, session, now_ts()], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .flatten();
+            if let Some((fact, quote)) = raw
+                .as_deref()
+                .and_then(|raw| raw.split_once(EXTRACTED_EVIDENCE_MARKER))
+            {
+                facts.push(serde_json::json!({
+                    "fact": crate::quality::redact(fact).chars().take(240).collect::<String>(),
+                    "quote": crate::quality::redact(quote).chars().take(240).collect::<String>(),
+                }));
+            }
+        }
+        Ok(Some(
+            serde_json::json!({"agent":agent, "title":crate::quality::redact(&crate::quality::mission_text(&title)).chars().take(72).collect::<String>(), "facts":facts}),
+        ))
+    }
+
     pub fn get_session_detail(&self, session_id: &str) -> Result<Option<SessionDetailResponse>> {
         let conn = self.conn.lock().expect("sqlite lock poisoned");
         let session = conn

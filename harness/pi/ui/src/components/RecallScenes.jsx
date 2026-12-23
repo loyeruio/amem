@@ -24,27 +24,45 @@ function groupScenes(result) {
   for (const session of [...(result.session_excerpts ?? []), ...(result.continuity_sessions ?? [])]) {
     const id = session.session_id;
     if (!sessions.has(id)) sessions.set(id, { id, hits: [] });
-    sessions.get(id).session = session;
+    sessions.get(id).session ??= session;
   }
-  return { scenes: [...sessions.values()], notes, wiki: result.wiki_hits };
+  const scenes = [...sessions.values()];
+  const selected = result.decision?.status === "excerpt" && sessions.get(result.decision.session_id);
+  if (selected) {
+    selected.selectedExcerpt = true;
+    scenes.splice(scenes.indexOf(selected), 1);
+    scenes.unshift(selected);
+  }
+  return { scenes, notes, wiki: result.wiki_hits };
+}
+
+function DecisionHint({ hits }) {
+  const { t } = useT();
+  const reason = hits.flatMap((hit) => hit.triggered_by ?? []).find((tag) => tag.startsWith("decision:"));
+  const label = {
+    "decision:supported": "Selected evidence",
+    "decision:context": "Check the surrounding conversation",
+    "decision:conflict": "Possible conflict · check the sources",
+  }[reason];
+  return label && <small className="decision-hint">{t(label)}</small>;
 }
 
 function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = true }) {
   const { t, language } = useT();
   const [indexed, setIndexed] = useState(null);
   const [context, setContext] = useState(null);
-  const memoryId = scene.hits[0]?.memory_id;
+  const memoryId = scene.selectedExcerpt ? undefined : scene.hits[0]?.memory_id;
   const id = encodeURIComponent(scene.id);
   useEffect(() => {
-    if (!open || indexed !== null) return;
+    if (!open || scene.selectedExcerpt || indexed !== null) return;
     const controller = new AbortController();
     daemonRequest("/v1/memory/chain/" + id, { signal: controller.signal })
       .then(({ session }) => { if (!controller.signal.aborted) setIndexed(session); })
       .catch(() => { if (!controller.signal.aborted) setIndexed(false); });
     return () => controller.abort();
-  }, [open, indexed, id]);
+  }, [open, indexed, id, scene.selectedExcerpt]);
   useEffect(() => {
-    if (!open || context !== null) return;
+    if (!open || scene.selectedExcerpt || context !== null) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ q: query });
     if (memoryId) params.set("memory_id", memoryId);
@@ -52,9 +70,9 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
       .then((result) => { if (!controller.signal.aborted) setContext(result); })
       .catch(() => { if (!controller.signal.aborted) setContext(false); });
     return () => controller.abort();
-  }, [open, context, id, memoryId, query]);
+  }, [open, context, id, memoryId, query, scene.selectedExcerpt]);
 
-  const session = indexed || scene.session;
+  const session = scene.selectedExcerpt ? scene.session : indexed || scene.session;
   const evidence = [...new Set(scene.hits.map((hit) => previewText(memoryLabel(hit.compact_line))))];
   const product = session?.agent_product ?? scene.hits[0]?.source_agent;
   const mission = session?.mission?.trim() && previewText(memoryLabel(displayUserQuery(product, session.mission)));
@@ -62,15 +80,17 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
   const agent = harnessStyle(product);
   const path = session?.workspace_path ?? scene.hits[0]?.workspace_path;
   const project = session?.project_label || path?.split(/[\\/]/).filter(Boolean).at(-1);
-  const title = previewText(displayUserQuery(product, session?.native_title)) || evidence[0] || mission ||
+  const title = (scene.selectedExcerpt && t("Selected conversation excerpt")) ||
+    previewText(displayUserQuery(product, session?.native_title)) || evidence[0] || mission ||
     t("{0} conversation", [agent?.label ?? "Amem"]);
-  const hasAnchor = Number.isInteger(context?.anchor_turn);
-  const turns = hasAnchor ? context.turns : [];
-  const sourceDate = turns.find((turn) => turn.turn_index === context.anchor_turn)?.timestamp;
+  const anchor = scene.selectedExcerpt ? Number(session?.rolling_digest?.match(/^\[turn (\d+)\]/)?.[1]) : context?.anchor_turn;
+  const hasAnchor = Number.isInteger(anchor);
+  const turns = hasAnchor && !scene.selectedExcerpt ? context.turns : [];
+  const sourceDate = turns.find((turn) => turn.turn_index === anchor)?.timestamp;
   const date = sourceDate || session?.last_active_at;
   return <article className="recall-scene" data-open={open}>
     <button type="button" className="recall-scene-heading" onClick={onToggle} aria-expanded={open}>
-      <span className="recall-scene-meta">{agent?.label}{project && <> · {project}</>}</span>
+      <span className="recall-scene-meta">{agent?.label}{project && <> · {project}</>}<DecisionHint hits={scene.hits} /></span>
       <strong>{title}</strong>
       <ChevronDown size={15} aria-hidden="true" />
     </button>
@@ -78,7 +98,16 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
       {date > 0 && <p className="recall-scene-date">{t(sourceDate ? "Message from {0}" : "Last active {0}", [
         new Intl.DateTimeFormat(language, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date * 1000),
       ])}</p>}
-      {turns.length > 0 ? <section className="recall-excerpt">
+      {scene.selectedExcerpt ? <section className="recall-excerpt" data-decision="excerpt">
+        {session.rolling_digest.split(/\n(?=\[turn \d+\])/).map((line, index) => {
+          const match = /^\[turn (\d+)\]\s*(?:(assistant|user):\s*)?/.exec(line);
+          const text = displayUserQuery(product, line.slice(match?.[0].length ?? 0), match?.[2]);
+          return <div key={index} className="recall-excerpt-turn" data-anchor={index === 0}>
+            {match && <span>{t("Turn {0}", [match[1]])}{match[2] && <> · {t(roles[match[2]])}</>}</span>}
+            <p>{previewText(text)}</p>
+          </div>;
+        })}
+      </section> : turns.length > 0 ? <section className="recall-excerpt">
         <h3>{t("From the original conversation")}</h3>
         {turns.map((turn) => <div className="recall-excerpt-turn" key={turn.turn_index} data-anchor={turn.turn_index === context.anchor_turn}>
           <span>{t(roles[turn.role])}{turn.turn_index === context.anchor_turn && <> · {t(context.matched_by === "evidence" ? "Source message" : "Keyword match")}</>}</span>
@@ -96,7 +125,7 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
         <ul>{evidence.slice(0, 3).map((line) => <li key={line}>{line}</li>)}</ul>
       </section>}
       <button type="button" className="recall-scene-link" onClick={() => onOpenSource({
-        sessionId: scene.id, memoryId, turnIndex: hasAnchor ? context.anchor_turn : undefined,
+        sessionId: scene.id, memoryId, turnIndex: hasAnchor ? anchor : undefined,
       })}>{t(hasAnchor ? "Open at this message" : "View conversation")}<ArrowUpRight size={14} /></button>
     </div>}
   </article>;
@@ -170,6 +199,23 @@ export function StarContext({ node, graph, onClose, onOpenSource, onContentChang
   </section>;
 }
 
+function DecisionSummary({ review }) {
+  const { t } = useT();
+  const label = {
+    excerpt: "Direct conversation match",
+    memory: "Matching memory found",
+    context: "Check the surrounding conversation",
+    conflict: "Possible conflict · check the sources",
+    insufficient: "No clear answer · original order kept",
+    unavailable: "Decision model unavailable · original order kept",
+  }[review?.status];
+  if (!label) return null;
+  return <div className="decision-summary" role="status">
+    <span>{t(label)}</span>
+    <small>{t("Decision model · {0} candidates · {1} ms", [review.candidates, review.elapsed_ms])}</small>
+  </div>;
+}
+
 export default function RecallScenes({ request, running, failed, onOpenSource, onContentChange }) {
   const { t } = useT();
   const [expanded, setExpanded] = useState(undefined);
@@ -184,17 +230,19 @@ export default function RecallScenes({ request, running, failed, onOpenSource, o
   const { scenes, notes, wiki } = groups;
   const active = expanded === undefined ? scenes[0]?.id : expanded;
   if (!scenes.length && !notes.length && !wiki.length) return <div className="recall-scenes-empty" role="status">
+    <DecisionSummary review={result.decision} />
     <p>{t("No saved context for “{0}”.", [request.query])}</p>
     <small>{t("Try a synonym or add a project name.")}</small>
   </div>;
   return <div className="recall-scenes">
+    <DecisionSummary review={result.decision} />
     {scenes.length > 0 && <h2>{t("Conversations matching “{0}”", [request.query])}</h2>}
     {scenes.map((scene) => <RecallScene key={scene.id} scene={scene} query={request.query} open={active === scene.id}
       onToggle={() => setExpanded(active === scene.id ? null : scene.id)} onOpenSource={onOpenSource} />)}
     {notes.length > 0 && <section className="recall-scene-secondary">
       <h2>{t("Other saved memories")}</h2>
       {notes.map((note) => <div className="content-actions-heading" key={note.memory_id}>
-        <p>{previewText(memoryLabel(note.compact_line))}</p><ContentActions kind="memory" id={note.memory_id} title={memoryLabel(note.compact_line)} onChange={onContentChange} />
+        <p>{previewText(memoryLabel(note.compact_line))}<DecisionHint hits={[note]} /></p><ContentActions kind="memory" id={note.memory_id} title={memoryLabel(note.compact_line)} onChange={onContentChange} />
       </div>)}
     </section>}
     {wiki.length > 0 && <section className="recall-scene-secondary">

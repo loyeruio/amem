@@ -97,6 +97,7 @@ impl Boundaries {
         record!(llm);
         record!(embedding);
         record!(reranker);
+        record!(decision);
         result
     }
 
@@ -207,7 +208,11 @@ mod tests {
                 dimensions: None,
                 request_dimensions: None,
             });
+            cfg.decision.base_url.clone_from(&cfg.llm.base_url);
+            cfg.decision.api_key = Some(ApiKey::from("previous-decision"));
+            settings.models.decision.clone_from(&settings.models.llm);
             settings.apply(&mut cfg);
+            assert!(cfg.decision.api_key.is_none() && cfg.decision.api_key_env.is_empty());
             assert!(cfg.llm.api_key.is_none() && cfg.llm.api_key_env.is_empty());
         }
         assert!(!valid_target("https://user:password@service.test"));

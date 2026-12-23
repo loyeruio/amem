@@ -533,3 +533,26 @@
 .first-map button.start { padding: 8px 12px; border-radius: 10px; background: #cfdef6; color: #12264a; font-weight: 600; }
 .first-map button:hover { text-decoration: underline; }
 @media (max-width: 720px) { .first-map { bottom: 102px; max-height: calc(100% - 225px); } }
+
+.decision-summary {
+  display: grid;
+  gap: 3px;
+  padding: 2px 0 2px 10px;
+  border-inline-start: 2px solid var(--accent);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.decision-summary small {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+.recall-scenes .decision-hint {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--accent);
+  white-space: normal;
+}

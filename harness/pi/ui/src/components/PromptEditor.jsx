@@ -48,21 +48,27 @@ export default function PromptEditor({ initial, defaults, limit }) {
 
   return <form onSubmit={save} className="personal-prompt-form">
     <fieldset disabled={saving}>
-      <legend>{t("Writing prompts")}</legend>
-      <p>{t("Saved prompts apply to future runs. Existing notes and sources stay available.")}</p>
-      <SegmentedControl label={t("Prompt type")} value={active} items={Object.entries(sections).map(([value, [name]]) => ({ value, label: t(name) }))}
-        onChange={setActive} />
-      <label className="personal-prompt-label">
-        <span>{t(description)}</span>
-        <textarea aria-label={t(label)} value={draft[active]} maxLength={limit} rows={5}
-          onChange={(event) => edit(event.target.value)} />
-      </label>
-      <div className="personal-settings-actions">
-        <button className="primary-button" type="submit" disabled={saving || !Object.keys(changed).length}>{t("Save prompts")}</button>
-        <button className="text-button" type="button" disabled={draft[active] === defaults[active]}
-          onClick={() => edit(defaults[active])}>{t("Restore default for this prompt")}</button>
+      <div className="settings-page-head">
+        <div>
+          <h3>{t("Writing prompts")}</h3>
+          <p>{t("Saved prompts apply to future runs. Existing notes and sources stay available.")}</p>
+        </div>
       </div>
-      {notice && <p role={error ? "alert" : "status"} className={error ? "error-banner" : undefined}>{notice}</p>}
+      <div className="settings-card">
+        <SegmentedControl label={t("Prompt type")} value={active} items={Object.entries(sections).map(([value, [name]]) => ({ value, label: t(name) }))}
+          onChange={setActive} />
+        <label className="personal-prompt-label">
+          <span>{t(description)}</span>
+          <textarea aria-label={t(label)} value={draft[active]} maxLength={limit} rows={6}
+            onChange={(event) => edit(event.target.value)} />
+        </label>
+        <div className="personal-settings-actions">
+          <button className="primary-button" type="submit" disabled={saving || !Object.keys(changed).length}>{t("Save prompts")}</button>
+          <button className="text-button" type="button" disabled={draft[active] === defaults[active]}
+            onClick={() => edit(defaults[active])}>{t("Restore default for this prompt")}</button>
+        </div>
+        {notice && <p role={error ? "alert" : "status"} className={error ? "error-banner" : undefined}>{notice}</p>}
+      </div>
     </fieldset>
   </form>;
 }

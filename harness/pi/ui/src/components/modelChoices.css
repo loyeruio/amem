@@ -1,0 +1,37 @@
+.guide-tools .guide-compare[data-active="true"] { background: var(--accent-pale); color: var(--accent); border-color: var(--accent); }
+@container (max-width: 480px) {
+  .user-guide .guide-tools { flex-wrap: wrap; gap: 6px; }
+  .user-guide .guide-tools .option-menu { flex: 1 1 100%; max-width: none; }
+  .user-guide .guide-tools button.secondary-button { flex: 1; }
+}
+.model-choices { container-type: inline-size; color: var(--ink); font-size: 14px; line-height: 1.6; }
+.model-choices .model-question {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; padding: 11px 14px;
+  color: var(--accent); background: var(--accent-pale); border-radius: 12px;
+}
+.model-question span { font-size: .9em; }
+.model-question strong { font-weight: 600; color: var(--ink); }
+.model-choices dl { margin: 5px 0 0; }
+.model-choices dl > div {
+  display: grid; grid-template-columns: minmax(140px, 26%) 1fr; gap: 4px 15px;
+  align-items: baseline; padding: 13px 4px; border-bottom: 1px solid var(--line);
+}
+.model-choices dt { display: flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 600; }
+.model-choices dt svg { flex: none; }
+.model-choices dd { display: grid; gap: 2px; margin: 0; }
+.model-choices dd strong { font-weight: 600; }
+.model-choices dd span, .model-disclosure { color: var(--muted); }
+.model-disclosure { font-size: .93em; padding: 12px 0; }
+.model-compare { padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.model-compare summary { color: var(--accent); font-size: 13px; font-weight: 600; cursor: pointer; }
+.model-compare .model-choices { margin-top: 10px; font-size: 13px; }
+.model-compare .model-disclosure { padding-bottom: 0; }
+@container (max-width: 470px) {
+  .model-choices dl > div { grid-template-columns: 1fr; padding-block: 10px; }
+  .model-choices dd { padding-inline-start: 25px; }
+  .model-choices dd strong { display: none; }
+  .model-question strong { flex-basis: 100%; }
+}
+.decision-notice { grid-column: 1 / -1; font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
+.decision-notice a { color: var(--accent); text-underline-offset: 3px; }
+.personal-model input[readonly] { color: var(--muted); }

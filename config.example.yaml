@@ -42,6 +42,15 @@ embedding:
   timeout_ms: 2000
   synonym_threshold: 0.86
 
+# Optional System One evidence checks for deep recall. Use your own regional
+# Model Studio workspace URL ending in /compatible-mode/v1.
+decision:
+  enabled: false
+  model: "decision-model"
+  base_url: ""
+  api_key_env: "AMEM_DECISION_API_KEY"
+  timeout_ms: 1500
+
 reranker:
   enabled: false
   model: "Qwen/Qwen3-VL-Reranker-8B"

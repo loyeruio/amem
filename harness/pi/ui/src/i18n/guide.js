@@ -97,27 +97,9 @@ export const guides = {
       },
       {
         id: "model-options",
-        menu: "选不选模型",
-        title: "我需要再配一个模型吗？",
-        lead: "查会话、写批注、让 Agent 找出处，都可以先不配。",
-        entries: [
-          [
-            "直接用现有 Agent",
-            "通过 MCP 查旧对话、起草批注和 Wiki。用的是 Agent 自己的模型。"
-          ],
-          [
-            "想让 Amem 一键整理",
-            "语言模型能提炼会话、整理 Wiki 和生成印象。使用云端模型会发送所选文本，可能计费。"
-          ],
-          [
-            "记不住原词",
-            "向量模型能按含义找记忆。向量维度按模型实际输出填写。"
-          ],
-          [
-            "结果太多",
-            "重排模型可把更相关的候选结果往前放。"
-          ]
-        ]
+        menu: "模型怎么选",
+        title: "我需要配置哪些模型？",
+        lead: "查原话可以直接开始。想整理、换个说法找，或核对证据，再按需选配。",
       },
       {
         id: "models",
@@ -242,27 +224,9 @@ export const guides = {
       },
       {
         id: "model-options",
-        menu: "Model choices",
-        title: "Do I need another model?",
-        lead: "Reading, writing notes and asking an agent to find a source all work without an Amem model.",
-        entries: [
-          [
-            "Use your agent",
-            "Connect via MCP to find conversations and draft notes or Wiki pages with the agent’s own model."
-          ],
-          [
-            "Organize in Amem",
-            "A language model can generate notes, Wiki pages and impressions. Hosted models receive selected text and may charge you."
-          ],
-          [
-            "Search by meaning",
-            "An embedding model matches related wording. Use its actual output dimensions."
-          ],
-          [
-            "Sort many matches",
-            "An optional reranker can bring more relevant results to the top."
-          ]
-        ]
+        menu: "Compare models",
+        title: "Which models do I need?",
+        lead: "Start with local search. Add models for summaries, related wording or evidence checks as needed.",
       },
       {
         id: "models",

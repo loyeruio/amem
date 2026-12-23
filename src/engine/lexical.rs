@@ -583,6 +583,17 @@ pub(crate) fn index_body(text: &str, workspace: Option<&str>) -> String {
     result
 }
 
+// A short A-not-A question (留没留, 支持不支持) is not a literal search term.
+// Only called for short runs of Han characters, never technical identifiers.
+fn is_choice_question(term: &str) -> bool {
+    let chars: Vec<_> = term.chars().collect();
+    [1, 2].into_iter().any(|width| {
+        chars
+            .windows(width * 2 + 1)
+            .any(|part| matches!(part[width], '没' | '不') && part[..width] == part[width + 1..])
+    })
+}
+
 pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
     let query = question_body(query)
         .trim()
@@ -634,11 +645,11 @@ pub(crate) fn keyword_terms(query: &str) -> Option<Vec<String>> {
                     // a space. Requiring that whole clause loses the answer.
                     && ![
                         "如何", "怎么", "怎样", "什么", "何时", "为何", "哪些", "哪个",
-                        "哪条", "哪里", "是否", "能否", "能不能", "有没有", "是不是",
-                        "帮我", "请问",
+                        "哪条", "哪里", "是否", "能否", "帮我", "请问",
                     ]
                     .iter()
                     .any(|marker| term.contains(marker))
+                    && !is_choice_question(term)
                     && !term.ends_with(['吗', '呢', '嘛'])
             } else {
                 let length = if term.bytes().all(|ch| ch.is_ascii_digit()) {
@@ -1760,6 +1771,23 @@ mod tests {
         assert!(hits[0].confident);
         let weak_hits = index.search(query, None, |node, _| (node == weak).then_some(true));
         assert!(weak_hits.iter().all(|hit| !hit.confident));
+    }
+
+    #[test]
+    fn spoken_choices_do_not_turn_into_literal_filters() {
+        for query in [
+            "以前那个 old-prod 后来到底留没留",
+            "项目A 支持不支持",
+            "令牌停没停？",
+            "主机能不能连接",
+            "有没有开关",
+            "是不是同一张表",
+        ] {
+            assert!(keyword_terms(query).is_none(), "{query}");
+        }
+        for literal in ["old-prod 保留", "不支持", "没启用", "config.json"] {
+            assert!(keyword_terms(literal).is_some(), "{literal}");
+        }
     }
 
     #[test]

@@ -226,6 +226,7 @@ pub(super) fn recall(
     };
     Ok(Some(DuplexRecallOutcome {
         response: DuplexRecallResponse {
+            decision: None,
             session_excerpts: Vec::new(),
             progress_tail: None,
             memory_hits,

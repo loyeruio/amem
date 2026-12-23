@@ -319,8 +319,30 @@ pub struct ProgressTail {
     pub records: Vec<ProgressRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStatus {
+    Memory,
+    Excerpt,
+    Context,
+    Conflict,
+    Insufficient,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionReview {
+    pub status: DecisionStatus,
+    pub candidates: usize,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DuplexRecallResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionReview>,
     pub memory_hits: Vec<MemoryHit>,
     pub wiki_hits: Vec<WikiHit>,
     pub peer_sessions: Vec<SessionSummary>,

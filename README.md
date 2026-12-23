@@ -28,7 +28,7 @@ npm i -g @loyeruio/amem
 
 Run `amem open` if your browser does not open. If PowerShell blocks scripts, use `npm.cmd` and `amem.cmd open`.
 
-[What's new in 0.1.8](./CHANGELOG.md#018) · Windows x64, Linux x64 and macOS on Apple silicon and Intel. Mac support starts with 0.1.8. Check `amem --version` after installing.
+[What's new in 0.1.9](./CHANGELOG.md#019) · Windows x64, Linux x64 and macOS on Apple silicon and Intel. Mac support starts with 0.1.8. Check `amem --version` after installing.
 
 **2 · Find a conversation.** Search for a familiar project under Sessions. Check Personal settings → Agent sources if it is missing. The example constellation and example card in AI Impressions need no model and leave your library untouched.
 
@@ -164,7 +164,12 @@ An Agent that supports MCP can look up memories, save an approved decision or [s
 | --- | --- |
 | **No model configured in Amem** | Import and browse local sessions, search saved memories by keyword, add notes, read existing Wiki pages, and use MCP to read and save context. These operations run locally without a model call from Amem. |
 | **Language model configured** | Extract notes from a conversation, organize saved notes into a Wiki, or generate AI impressions and collaboration rules. Try organizing one session first. |
-| **Embedding model configured** | Search saved memories by meaning. An optional reranker can refine the results of deep recall. |
+| **Embedding model** | Match related wording in indexed memories, such as “old requests” and “call history”. |
+| **Reranker** | Sort existing deep search candidates by relevance. |
+| **Decision model** | Select evidence during deep search and flag possible conflicts or missing context. It does not write summaries or change history. |
+| **All models** | Organize sessions, retrieve related memories, rank candidates and check evidence as needed. A match is not guaranteed. |
+
+Enable any combination. See **User guide → Compare models** for a worked example. Decision checks are off by default. Enter your regional [Model Studio System One](https://help.aliyun.com/zh/model-studio/decision-model-api) workspace URL ending in /compatible-mode/v1 and a separate API key, then test and save. Observatory deep searches or MCP `deep_search: true` may send the query and short memory or chat snippets. Local-only searches skip this service. Existing search still works if it is disabled or unavailable.
 
 In **Personal settings → Models**, choose a provider preset and check the endpoint and model name, or enter your own. Enter an API key if your endpoint requires one. You can use a local OpenAI-compatible endpoint that is already running. With a hosted model, Amem sends the input needed for the operation to the provider, and the provider's usage charges apply. [Privacy details](./SECURITY.md)
 

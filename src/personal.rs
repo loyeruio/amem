@@ -31,6 +31,7 @@ use tokio::sync::Notify;
 pub(crate) mod annotations;
 mod boundaries;
 mod cost;
+pub(crate) mod dream;
 pub(crate) mod foil;
 pub(crate) mod insights;
 mod model_test;
@@ -51,6 +52,7 @@ pub(crate) struct Runtime {
     pub(crate) reload: Arc<Notify>,
     pub(crate) annotations: annotations::Jobs,
     pub(crate) insights: insights::Jobs,
+    pub(crate) dream: dream::DreamState,
     pub(crate) prompts: PromptSource,
     pub(crate) keyword_origins: KeywordOrigins,
     pub(crate) personal_context: Arc<RwLock<PersonalContext>>,
@@ -125,6 +127,7 @@ pub async fn start(config_path: Option<PathBuf>, port: Option<u16>) -> Result<()
                 reload: Arc::new(Notify::new()),
                 annotations: annotations::Jobs::default(),
                 insights: insights::Jobs::default(),
+                dream: dream::DreamState::load(settings.dream.clone(), config::data_dir()),
                 prompts: PromptSource::new(settings.prompts),
                 keyword_origins: KeywordOrigins::default(),
                 personal_context: Arc::new(RwLock::new(settings.personal_context)),
@@ -235,6 +238,8 @@ pub(crate) struct Settings {
     pub(crate) prompts: PromptInstructions,
     #[serde(default)]
     personal_context: PersonalContext,
+    #[serde(default)]
+    pub(crate) dream: dream::DreamSettings,
 }
 
 const SOURCE_CATALOG_VERSION: u32 = 6;
@@ -244,6 +249,7 @@ struct Models {
     llm: Option<Model>,
     embedding: Option<Model>,
     reranker: Option<Model>,
+    decision: Option<Model>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -285,6 +291,7 @@ impl Settings {
         configure!(llm);
         configure!(embedding);
         configure!(reranker);
+        configure!(decision);
         if let Some(embedding) = &self.models.embedding {
             cfg.embedding.dimensions = embedding.dimensions.unwrap_or(cfg.embedding.dimensions);
             cfg.embedding.request_dimensions = embedding
@@ -342,19 +349,22 @@ pub(crate) fn load_settings() -> Result<Settings> {
 }
 
 fn save_settings(settings: &Settings) -> Result<()> {
-    let root = config::data_dir();
-    let temporary = root.join(format!(".settings-{}.tmp", ulid::Ulid::new()));
+    write_local_json(&config::data_dir().join(SETTINGS), settings)
+}
+
+fn write_local_json(path: &std::path::Path, value: &impl Serialize) -> Result<()> {
+    let temporary = path.with_file_name(format!(".settings-{}.tmp", ulid::Ulid::new()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
     options.mode(0o600);
     let result = (|| {
         let mut file = options.open(&temporary)?;
-        serde_json::to_writer(&mut file, settings)?;
+        serde_json::to_writer(&mut file, value)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, root.join(SETTINGS))?;
+        fs::rename(&temporary, path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -620,7 +630,8 @@ async fn settings(State(runtime): State<Runtime>) -> (HeaderMap, Json<Value>) {
             "mcp_config": crate::cli::mcp_install::snippet(runtime.explicit_config_path.as_deref(), Some(&config::data_dir()), Some(cfg.daemon.port), false).ok(),
             "prompts":prompts, "prompt_defaults":PromptInstructions::defaults(prompts.language), "prompt_limit":MAX_PROMPT_CHARS,
             "personal_context":context, "personal_context_limit":MAX_PERSONAL_CONTEXT_CHARS,
-            "llm":model!(llm), "embedding":embedding, "reranker":model!(reranker)
+            "dream": runtime.dream.settings(),
+            "llm":model!(llm), "embedding":embedding, "reranker":model!(reranker), "decision":model!(decision)
         })),
     )
 }
@@ -687,6 +698,14 @@ async fn read_prompts(State(runtime): State<Runtime>) -> impl IntoResponse {
     )
 }
 
+pub(crate) async fn save_dream_settings(runtime: &Runtime, dream: dream::DreamSettings) -> Api<()> {
+    let _edit = runtime.begin_edit().await?;
+    let mut stored = load_settings().map_err(|_| failed())?;
+    stored.dream = dream;
+    save_settings(&stored).map_err(|_| failed())?;
+    Ok(())
+}
+
 async fn save_prompts(
     State(runtime): State<Runtime>,
     Json(update): Json<PromptUpdate>,
@@ -714,6 +733,11 @@ async fn models(State(runtime): State<Runtime>, Json(input): Json<Models>) -> Ap
             &mut stored.models.embedding,
             input.embedding,
             &runtime.cfg.embedding.base_url,
+        ),
+        (
+            &mut stored.models.decision,
+            input.decision,
+            &runtime.cfg.decision.base_url,
         ),
         (
             &mut stored.models.reranker,
@@ -757,6 +781,15 @@ async fn models(State(runtime): State<Runtime>, Json(input): Json<Models>) -> Ap
             "Invalid model URL, name, timeout, or embedding dimensions",
         )
     })?;
+    if cfg.decision.enabled
+        && !config::resolve_credentials(cfg.decision.api_key.as_ref(), &cfg.decision.api_key_env)
+            .is_configured()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter the API key for this endpoint.",
+        ));
+    }
     save_settings(&stored).map_err(|_| failed())?;
     runtime.schedule(Change::Reload)?;
     Ok(StatusCode::ACCEPTED)

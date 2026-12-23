@@ -394,6 +394,17 @@ pub(crate) fn open_codex_rollout(path: &Path) -> std::io::Result<Box<dyn Read>> 
     Ok(Box::new(file))
 }
 
+/// A compressed log can be small on disk but huge after decoding. Refuse a
+/// truncated record set rather than attaching an unverifiable adjacent turn.
+pub(crate) fn small_codex_archive(path: &Path, id: &str, max: u64) -> Option<Vec<TranscriptTurn>> {
+    if id.strip_prefix("codex:")? != codex_rollout_stem(path)? {
+        return None;
+    }
+    let mut input = open_codex_rollout(path).ok()?.take(max + 1);
+    let turns = readable_messages(BufReader::new(&mut input), path, id, true).ok()?;
+    (input.limit() > 0).then_some(turns)
+}
+
 struct CodexPrefix<R> {
     reader: Take<R>,
     last_byte: Option<u8>,
