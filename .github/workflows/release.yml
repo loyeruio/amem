@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    strategy:
+    strategy: &native-platforms
       fail-fast: false
       matrix:
         include:
@@ -24,7 +24,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows_x86_64
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             platform: macos_aarch64
           - os: macos-15-intel
@@ -43,6 +43,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - &check-mac-architecture
+        name: Check native Mac runner and Node architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) machine=arm64; node_arch=arm64 ;;
+            x86_64-apple-darwin) machine=x86_64; node_arch=x64 ;;
+            *) exit 1 ;;
+          esac
+          echo "Host $(uname -m), Node $(node -p 'process.arch')"
+          test "$(uname -m)" = "$machine"
+          test "$(node -p 'process.arch')" = "$node_arch"
       - name: Check release version
         shell: python
         run: |
@@ -78,6 +91,10 @@ jobs:
           platform="${{ matrix.platform }}"
           binary="target/$target/release/amem"
           if [[ "$platform" == windows_* ]]; then binary="$binary.exe"; fi
+          if [[ "$platform" == macos_* ]]; then
+            lipo -info "$binary"
+            test "$(lipo -archs "$binary")" = "$(uname -m)"
+          fi
           version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
           test "$("$binary" --version)" = "amem $version"
           python scripts/check-workspace.py "$binary"
@@ -169,10 +186,7 @@ jobs:
 
   verify-npm:
     needs: npm-package
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+    strategy: *native-platforms
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -188,6 +202,7 @@ jobs:
         with:
           name: amem-npm-tarball
           path: dist-npm/
+      - *check-mac-architecture
       - name: Install the candidate offline and check CLI and MCP
         shell: python
         env:
@@ -230,6 +245,11 @@ jobs:
                   "darwin": "amem-macos-arm64" if platform.machine() == "arm64" else "amem-macos-x64",
               }[sys.platform]
               binary = modules / "@loyeruio/amem/vendor" / native
+              if sys.platform == "darwin":
+                  arch = subprocess.check_output(["lipo", "-archs", binary], text=True).strip()
+                  if arch != platform.machine():
+                      raise SystemExit(f"Unexpected architecture for {native}: {arch}")
+                  print(f"Verified {native}: {arch}")
               subprocess.run([sys.executable, "scripts/check-workspace.py", str(binary), str(cli)],
                              check=True, timeout=120)
               print(f"Amem {version}: offline install, CLI and MCP verified ({len(tools)} tools)")
