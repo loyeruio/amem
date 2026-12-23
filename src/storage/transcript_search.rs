@@ -573,13 +573,13 @@ impl SqliteStore {
             row.rolling_digest = format!("[turn {turn}] {}", row.rolling_digest);
             passages.push(((reported, score), tier, row, turn));
         }
-        // Within a project, a short exchange often contains the search terms
-        // across two turns. Compare only a bounded set of already relevant
-        // anchors, before dropping other turns from the same conversation.
+        // Explicit progress notes and their results may split the search
+        // terms. Ordinary questions can start a new topic: attach local
+        // context after selection, without letting it change the ranking.
         passages.sort_by_key(|(key, ..)| std::cmp::Reverse(*key));
         if scope.is_some() && probes.is_some() {
             let mut checked = std::collections::HashSet::new();
-            for ((_, score), _, row, turn) in &mut passages {
+            for ((_, score), tier, row, turn) in &mut passages {
                 if checked.len() == 12 {
                     break;
                 }
@@ -587,21 +587,23 @@ impl SqliteStore {
                     continue;
                 };
                 if !(4..100).contains(score)
-                    || !plan.dialogue_anchor(text)
+                    || !crate::quality::is_lookup_progress(text)
                     || !checked.insert((row.session_id.clone(), *turn))
                 {
                     continue;
                 }
                 if let Some((_, next)) = self.indexed_followup(&row.session_id, *turn, text)? {
                     let pair = format!("{text} {next}").replace(['?', '？', '。', '\n'], " ");
-                    // Reward complementary context by at most one independent term.
-                    *score = plan.score(&pair).clamp(*score, (*score + 2).min(99));
+                    // Overlapping fragments and the length of the response must
+                    // not displace another, more recent answer from this thread.
+                    let concepts = plan.concept_tier(&pair);
+                    if concepts > *tier {
+                        *score = plan.score(&pair).clamp(*score, (*score + 2).min(99));
+                        *tier = concepts;
+                    }
                 }
             }
-            passages.sort_by_key(|(key, _, row, _)| {
-                let focused = key.1 < 100 && row.rolling_digest.chars().take(181).count() <= 180;
-                std::cmp::Reverse((*key, focused))
-            });
+            passages.sort_by_key(|(key, ..)| std::cmp::Reverse(*key));
         }
         let mut matches = Vec::new();
         let mut clients = std::collections::HashSet::new();
@@ -1080,6 +1082,34 @@ mod tests {
                 assert!(next.is_none(), "{id}");
             }
         }
+    }
+
+    #[test]
+    fn an_older_question_cannot_borrow_evidence_to_displace_the_newer_result() {
+        let db = SqliteStore::open(Path::new(":memory:")).unwrap();
+        db.upsert_session("updates", "codex", Some("D:/Export"), None, None, "idle")
+            .unwrap();
+        let long = format!("导出工具已升级。{}", "详情见说明。".repeat(40));
+        let turns = [
+            "导出工具有新版本吗？",
+            "共享目录的访问方式另行通知。",
+            &long,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| TranscriptTurn {
+            turn_index: i + 1,
+            role: if i == 0 { "user" } else { "assistant" }.into(),
+            timestamp: None,
+            text: text.into(),
+        })
+        .collect::<Vec<_>>();
+        db.index_transcript("updates", "test.jsonl", "1", &turns)
+            .unwrap();
+        let hits = db
+            .raw_session_matches("导出工具能不能放到共享目录", Some("D:/Export"), None)
+            .unwrap();
+        assert!(hits[0].rolling_digest.starts_with("[turn 3]"));
     }
 
     #[test]
