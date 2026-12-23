@@ -280,17 +280,20 @@ mod tests {
         use crate::embedding::test_support::{MockResponse, MockServer};
         use std::time::{Duration, Instant};
 
+        // Leave enough time for a loopback connection under parallel test load.
+        // The response must still arrive after the deadline for two attempts.
+        const TIMEOUT_MS: u64 = 200;
         let server = MockServer::start(vec![MockResponse::delayed_json(
             200,
             "{\"results\":[]}",
-            Duration::from_millis(150),
+            Duration::from_millis(3 * TIMEOUT_MS),
         )])
         .await;
         let cfg = RerankerConfig {
             enabled: true,
             base_url: server.base_url.clone(),
             api_key: Some(crate::config::ApiKey::from("rerank-secret")),
-            timeout_ms: 20,
+            timeout_ms: TIMEOUT_MS,
             ..Default::default()
         };
         let client = RerankerClient::new(cfg);
@@ -300,7 +303,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("RERANK_TIMEOUT"));
-        assert!(started.elapsed() < Duration::from_millis(120));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2 * TIMEOUT_MS),
+            "{elapsed:?}"
+        );
         assert_eq!(server.requests().len(), 1);
         server.finish().await;
     }
