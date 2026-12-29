@@ -57,7 +57,9 @@ export default function ObservatoryDock({
     <span className="obs-help">
       <button type="button" aria-label={t("Graph controls")} aria-describedby="observatory-controls-hint">?</button>
       <span id="observatory-controls-hint" role="tooltip">{hint}<br />
-        {en ? "Hover to preview a source. Click to pin, then click again or press Esc to clear." : "悬停图例预览，点击固定。再点一次或按 Esc 解除。"}
+        {en ? "Hover to preview a source. Click to pin, then click again or press Esc to clear." : "悬停图例预览，点击固定。再点一次或按 Esc 解除。"}<br />
+        {en ? "Select a keyword to see which memories mention it. Links between keywords show that they occurred together."
+          : "点关键词可查看提及它的记忆。两个关键词之间的共现线表示它们曾一起出现。"}
       </span>
     </span>
   </div>;

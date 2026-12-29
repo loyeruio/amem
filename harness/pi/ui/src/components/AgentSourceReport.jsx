@@ -137,6 +137,15 @@ export function McpSetup({ installCommand, setup, inDialog = false }) {
     <div className="mcp-line mcp-example" data-deck-native-scroll><span>{messages.request}</span>
       <CopyAction label={messages.copyRequest} text={messages.request} messages={messages} />
     </div>
+    <details className="mcp-diagnosis">
+      <summary>{zh ? "新对话还是找不到原话？" : "Still missing the original message?"}</summary>
+      <p><strong>{zh ? "没有 Amem 工具" : "No Amem tools"}</strong>
+        {zh ? "确认重连的是刚配置的客户端。写入配置后，已有对话可能仍在使用旧连接。" :
+          "Reconnect the client you configured. Existing chats may still be using the previous connection."}</p>
+      <p><strong>{zh ? "有工具，但没有历史" : "Tools available, history missing"}</strong>
+        {zh ? "在「个人设置 → Agent 来源」检查旧工具的日志路径和索引状态。只有摘要时无法核对原话。" :
+          "Check the old Agent’s log path and index under Personal settings → Agent sources. Summaries alone cannot verify a quote."}</p>
+    </details>
   </div>;
 }
 

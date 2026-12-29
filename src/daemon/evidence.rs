@@ -1,5 +1,7 @@
 use super::server::AppState;
-use super::transcript::{is_dialogue, load_visible, local_source, readable_dialogue};
+use super::transcript::{
+    excerpt_position, is_dialogue, load_visible, local_source, readable_dialogue, saved_excerpt,
+};
 use crate::config::sha256_hex;
 use crate::storage::sqlite::evidence::Evidence;
 use axum::extract::{Path, State};
@@ -80,7 +82,7 @@ async fn lookup(state: AppState, input: Lookup, owner: bool) -> Reply {
                 item.data["turn_index"] = Value::Null;
                 item.data["source_status"] = json!("outside_scope");
             } else if item.data["source_status"] != "offline" {
-                item.data["source_status"] = json!(check(&state, &mut item));
+                item.data["source_status"] = json!(check(&state, &mut item, owner));
             }
         }
         if owner {
@@ -105,7 +107,7 @@ async fn lookup(state: AppState, input: Lookup, owner: bool) -> Reply {
     .map_err(|_| FAILURE)?
 }
 
-fn check(state: &AppState, item: &mut Evidence) -> &'static str {
+fn check(state: &AppState, item: &mut Evidence, owner: bool) -> &'static str {
     let Some(id) = item.session.as_deref() else {
         return "unrecorded";
     };
@@ -128,6 +130,38 @@ fn check(state: &AppState, item: &mut Evidence) -> &'static str {
         };
     };
     let Some(note) = &item.note else {
+        // Only the local workbench gets inferred navigation. Never mint a
+        // verified cursor, saved turn or signature for an extracted passage.
+        if owner {
+            let Some(memory_id) = item.data["memory_id"].as_str() else {
+                return "session_only";
+            };
+            let Ok(history) = state.store.history_text(memory_id) else {
+                return "offline";
+            };
+            let Some(text) = history
+                .as_ref()
+                .and_then(|entry| saved_excerpt(&entry.text))
+            else {
+                item.data["recovery"] = json!("no_excerpt");
+                return "session_only";
+            };
+            let Ok(turns) = load_visible(&adapter, &path, id) else {
+                return "offline";
+            };
+            match excerpt_position(&turns, text) {
+                Ok((index, _)) => {
+                    let turn = &turns[index];
+                    item.data["recovery"] = json!("unique");
+                    item.data["recovered_turn"] = json!(turn.turn_index);
+                    item.data["role"] = json!(turn.role);
+                    let quote = crate::quality::redact(text);
+                    item.data["quote"] = json!(quote.chars().take(900).collect::<String>());
+                    item.data["quote_truncated"] = json!(quote.chars().nth(900).is_some());
+                }
+                Err(reason) => item.data["recovery"] = json!(reason),
+            }
+        }
         return "session_only";
     };
     let Ok(turns) = load_visible(&adapter, &path, id) else {

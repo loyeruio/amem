@@ -235,6 +235,30 @@ fn adjacent_reply(turns: &[TranscriptTurn], index: usize, excerpt: &str) -> Opti
     Some(answer)
 }
 
+pub(crate) fn saved_excerpt(history: &str) -> Option<&str> {
+    let (_, text) = history.split_once(crate::engine::memory_scope::EXTRACTED_EVIDENCE_MARKER)?;
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+// Positions belong to one source segment. Repeated text in a single turn is
+// still one turn, but a second matching turn makes attribution ambiguous.
+pub(crate) fn excerpt_position(
+    turns: &[TranscriptTurn],
+    text: &str,
+) -> Result<(usize, usize), &'static str> {
+    let mut matches = turns
+        .iter()
+        .enumerate()
+        .filter(|(_, turn)| is_dialogue(turn))
+        .filter_map(|(index, turn)| turn.text.find(text).map(|offset| (index, offset)));
+    let first = matches.next().ok_or("not_found")?;
+    if matches.next().is_some() {
+        return Err("ambiguous");
+    }
+    Ok(first)
+}
+
 pub(crate) fn is_dialogue(turn: &TranscriptTurn) -> bool {
     matches!(turn.role.as_str(), "user" | "assistant" | "agent_handoff")
         && !turn.text.trim().is_empty()

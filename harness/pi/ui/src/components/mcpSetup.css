@@ -129,6 +129,10 @@
 }
 .mcp-direct .mcp-command { display: grid; gap: 3px; }
 .mcp-direct .mcp-command code { color: var(--muted); font-size: 11px; }
+.mcp-diagnosis { font-size: 12px; color: var(--muted); }
+.mcp-diagnosis summary { color: var(--accent); cursor: pointer; }
+.mcp-diagnosis p { margin: 8px 0 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--line); }
+.mcp-diagnosis p strong { display: block; color: var(--ink); }
 .mcp-setup .mcp-reconnect { border-top: 1px solid var(--line); padding-top: 12px; }
 .model-test-hint summary { cursor: pointer; color: var(--accent); font-size: 13px; }
 .model-test-hint p { margin-block-start: 6px; }

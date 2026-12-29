@@ -2,7 +2,9 @@ use crate::collector::adapters;
 use crate::config::{self, ApiKey, AppConfig, CollectorSource};
 use crate::daemon::keyword_origins::KeywordOrigins;
 use crate::daemon::server::{self, AppState};
-use crate::daemon::transcript::{is_dialogue, load_visible, local_source};
+use crate::daemon::transcript::{
+    excerpt_position, is_dialogue, load_visible, local_source, saved_excerpt,
+};
 use crate::hub::edge;
 use crate::prompts::{PromptInstructions, PromptSource, PromptUpdate, MAX_PROMPT_CHARS};
 use crate::protocol::types::{
@@ -1108,18 +1110,10 @@ fn transcript_scene(
                 && !turn.text.is_empty()
         })
         .collect();
-    let evidence = history
-        .and_then(|text| text.split_once("\n\n来源摘录\n"))
-        .map(|(_, quote)| quote.trim())
-        .filter(|text| !text.is_empty());
-    let evidence_match = evidence.and_then(|text| {
-        let mut matches = visible
-            .iter()
-            .enumerate()
-            .filter_map(|(index, turn)| turn.text.find(text).map(|offset| (index, offset)));
-        let first = matches.next()?;
-        matches.next().is_none().then_some((first, "evidence"))
-    });
+    let evidence_match = history
+        .and_then(saved_excerpt)
+        .and_then(|text| excerpt_position(&visible, text).ok())
+        .map(|position| (position, "evidence"));
     let query = query.trim().to_lowercase();
     let historical =
         history.filter(|text| text.starts_with("用户\n") || text.starts_with("助手\n"));
@@ -1485,9 +1479,18 @@ pub(crate) async fn overview(
             query.agent.as_deref(),
         );
         let index = crate::daemon::desk::search_overview(&state, &query, &native)?;
+        let term = query.q.as_deref().unwrap_or_default().trim();
+        let previews = (!query.names_only && !term.is_empty())
+            .then(|| state.store.transcript_previews(&index.sessions, term));
         let mut value = serde_json::to_value(index).map_err(|_| failed())?;
         if let Some(sessions) = value["sessions"].as_array_mut() {
             for session in sessions {
+                if let Some(result) = &previews {
+                    session["transcript_preview"] = json!(result
+                        .as_ref()
+                        .ok()
+                        .and_then(|page| page.get(session["session_id"].as_str()?)));
+                }
                 boundaries::Boundaries::annotate(&state.store.projects, session);
                 if session["agent_product"] == "codex" {
                     if let Some(thread) = session["session_id"].as_str().and_then(codex_thread_id) {

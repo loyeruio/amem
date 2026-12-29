@@ -3,6 +3,8 @@ use crate::config::{now_ts, workspace_hash};
 use crate::protocol::types::SessionSummary;
 use anyhow::Result;
 use rusqlite::{params, TransactionBehavior};
+use serde::Serialize;
+use std::collections::HashMap;
 
 use super::project_identity::missing_directory_key;
 use super::sqlite::SqliteStore;
@@ -17,7 +19,98 @@ pub(super) fn search_phrase(text: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
+#[derive(Serialize)]
+pub(crate) struct TranscriptHit {
+    turn_index: i64,
+    text: String,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct TranscriptPreview {
+    hits: Vec<TranscriptHit>,
+    more: bool,
+}
+
+fn hit_text(body: &str, term: &str) -> Option<String> {
+    // Redact before clipping, so the edge of the window can't split a secret.
+    let body = crate::quality::redact(body);
+    let lower = body.to_lowercase();
+    let at = lower.find(term).or_else(|| {
+        term.split_whitespace()
+            .filter(|token| token.chars().count() >= 3)
+            .filter_map(|token| lower.find(token))
+            .min()
+    })?;
+    let start = lower[..at].chars().count().saturating_sub(35);
+    Some(
+        body.chars()
+            .skip(start)
+            .take(112.max(term.chars().count() + 45))
+            .collect(),
+    )
+}
+
 impl SqliteStore {
+    // Only inspect sessions already selected by the filtered catalog page.
+    // A bounded window keeps broad searches independent of transcript length.
+    pub(crate) fn transcript_previews(
+        &self,
+        sessions: &[super::chain::IndexedSession],
+        term: &str,
+    ) -> Result<HashMap<String, TranscriptPreview>> {
+        const MAX_HITS: usize = 4;
+        let mut previews: HashMap<_, _> = sessions
+            .iter()
+            .map(|s| (s.session.session_id.clone(), TranscriptPreview::default()))
+            .collect();
+        if sessions.is_empty() || term.is_empty() {
+            return Ok(previews);
+        }
+        let phrase = search_phrase(term);
+        let lower = term.to_lowercase();
+        let page = serde_json::to_string(&previews.keys().collect::<Vec<_>>())?;
+        // Run MATCH once per page. For one/two-character queries use only the
+        // page's registered rowids. Rank identifiers before loading any bodies.
+        let predicate = if phrase.is_some() {
+            "body MATCH ?2 AND session_id IN (SELECT value FROM json_each(?1))"
+        } else {
+            "rowid IN (SELECT rowid FROM transcript_search_rows
+                WHERE session_id IN (SELECT value FROM json_each(?1)))
+             AND instr(lower(body), lower(?2)) > 0"
+        };
+        let db = self.conn.lock().expect("sqlite lock poisoned");
+        let mut statement = db.prepare(&format!(
+            "WITH hits AS (
+                SELECT rowid AS rid, session_id, turn_index,
+                       row_number() OVER (PARTITION BY session_id ORDER BY turn_index DESC) AS n
+                FROM session_turns_fts WHERE {predicate}
+             )
+             SELECT h.session_id,h.turn_index,f.body FROM hits h
+             CROSS JOIN session_turns_fts f ON f.rowid=h.rid
+             WHERE h.n<=?3 ORDER BY h.session_id,h.n"
+        ))?;
+        let mut rows = statement.query(params![
+            page,
+            phrase.as_deref().unwrap_or(term),
+            MAX_HITS + 1
+        ])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let Some(preview) = previews.get_mut(&id) else {
+                continue;
+            };
+            if preview.hits.len() == MAX_HITS {
+                preview.more = true;
+            } else if let Some(text) = hit_text(&row.get::<_, String>(2)?, &lower) {
+                preview.hits.push(TranscriptHit {
+                    turn_index: row.get(1)?,
+                    text,
+                });
+            }
+        }
+        Ok(previews)
+    }
+
     // The session_names_update trigger refreshes project search. No source
     // timestamps, chat bodies, existing assignments or memory scopes change.
     pub(crate) fn fill_session_workspace(

@@ -633,6 +633,20 @@ svg { flex-shrink: 0; vertical-align: middle; }
 .session-group-row { display: grid; grid-template-columns: minmax(0, 1fr) 24px; align-items: center; gap: 2px; }
 .session-group-row .session-segments { width: 24px; height: 26px; padding: 0; }
 .session-item-title { font-size: 14px; line-height: 1.25; }
+.session-match-summary, .session-match-kind { display: block; grid-column: 1 / -1; padding: 0 7px 7px; font-size: 11px; color: var(--muted); }
+.session-match-summary small { display: block; font-size: inherit; margin-top: 3px; }
+.session-match { grid-column: 1 / -1; min-width: 0; margin: 2px 4px 12px 8px; padding-left: 9px; border-left: 2px solid var(--line); }
+.session-match:focus-within, .session-match:hover { border-color: var(--accent); }
+.session-match-bar { display: flex; align-items: center; gap: 3px; min-height: 22px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.session-match-bar span:first-child { margin-right: auto; }
+.session-match-bar button { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 6px; }
+.session-match-bar button:first-of-type svg { rotate: 90deg; }
+.session-match-bar button:last-of-type svg { rotate: -90deg; }
+.session-match-bar button:hover { background: var(--accent-pale); color: var(--accent); }
+.session-match-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; text-align: left; color: var(--body-ink); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; padding: 0; width: 100%; }
+.session-match-text:hover { color: var(--accent); }
+.session-match mark { background: var(--accent-pale); color: var(--accent); font-weight: 700; border-radius: 3px; }
+::highlight(amem-source) { color: var(--ink); background-color: color-mix(in srgb, var(--reference-line) 32%, transparent); }
 .desk-sessions .session-item-meta { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: 2px 5px; color: var(--muted); font-size: 12px; }
 .session-item .session-item-meta > span { flex: none; max-width: 100%; }
 .session-item .session-harness .harness-icon { flex: none; }

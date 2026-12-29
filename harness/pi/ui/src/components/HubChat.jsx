@@ -1,5 +1,6 @@
 import { displayPath, sidebarGroups } from "./sessionGroups.js";
 import Evidence from "./Evidence.jsx";
+import { MatchSummary, TranscriptMatches } from "./TranscriptMatches.jsx";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -13,7 +14,8 @@ import AnnotationActions from "./AnnotationActions.jsx";
 import SessionWikiActions from "./SessionWikiActions.jsx";
 import TurnNote from "./TurnNote.jsx";
 import { WikiDocument, WikiPages, useWikiLibrary } from "./WikiBrowser.jsx";
-import { cleanText, displayUserQuery, memoryLabel } from "./memoryText.js";
+import { cleanText, displayUserQuery, memoryLabel, previewText } from "./memoryText.js";
+import { followPassage, passageRange } from "./sourcePassage.js";
 import HarnessIcon from "./HarnessIcon.jsx";
 import { harnessBrand } from "./harnessBrands.js";
 import HarnessRotaryTuner from "./HarnessRotaryTuner.jsx";
@@ -316,7 +318,8 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
   const detailToggle = useRef(null);
   const positionedTranscript = useRef(null);
   const earlierAnchor = useRef(null);
-  const requestedSource = useRef(null);
+  const [requestedSource, setRequestedSource] = useState(null);
+  const [locationState, setLocationState] = useState(null);
   const [handoffNotice, setHandoffNotice] = useState(null);
   const timeFormat = useMemo(() => new Intl.DateTimeFormat(language, {
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
@@ -354,7 +357,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
       try {
         const result = await daemonRequest("/v1/memory/chain?" + indexKey, { signal: controller.signal });
         if (controller.signal.aborted) return;
-        setOverview(result);
+        setOverview({ ...result, indexKey });
         const direction = harnessDirection.current;
         setAppliedHarness((previous) => (previous?.value ?? "") === harness ? previous : { value: harness, direction });
         setIndexError(false);
@@ -520,6 +523,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
     earlierAnchor.current = null;
     setHighlighted(null);
     setVisibleTurns(44);
+    setLocationState(null);
     setPendingJump(null);
     setAwayFromLatest(false);
   }, [sessionId]);
@@ -532,7 +536,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
       scroll.scrollTop = top + scroll.scrollHeight - height;
       earlierAnchor.current = null;
     } else if (positionedTranscript.current !== sessionId) {
-      scroll.scrollTop = scroll.scrollHeight;
+      if (!requestedSource && !pendingJump) scroll.scrollTop = scroll.scrollHeight;
       positionedTranscript.current = sessionId;
     }
   }, [active, transcript, sessionId, from, wikiReader]);
@@ -543,39 +547,52 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
     }
   }, [active, transcript, sessionId, from, wikiReader]);
 
-  function revealSource(target, smooth = false) {
+  function revealSource(target, smooth = false, source = null) {
     if (!target) return;
+    const index = transcript?.findIndex(turn => turnTarget(turn.turn_index) === target) ?? -1;
+    if (index >= 0 && index < from) setVisibleTurns(transcript.length - index + 12);
+    earlierAnchor.current = null;
+    setPendingJump({ target, smooth, source, sessionId });
+    setHighlighted(target);
+    setLocationState("locating");
+    setPulse(count => count + 1);
+    if (notesModal) setNotesDrawerOpen(false);
+  }
+
+  useLayoutEffect(() => {
+    const scroll = transcriptView.current;
+    if (!active || wikiReader || !scroll || pendingJump?.sessionId !== sessionId || !pendingJump) return;
+    const { target, source, smooth } = pendingJump;
     const element = document.getElementById(target);
-    if (!element) {
-      const index = transcript?.findIndex((turn) => turnTarget(turn.turn_index) === target) ?? -1;
-      if (index >= 0 && index < from) {
-        setVisibleTurns(transcript.length - index + 12);
-        setPendingJump({ target, smooth });
-      }
+    if (!scroll.contains(element)) {
+      setLocationState("missing");
       return;
     }
     const excerpt = element.closest(".transcript-evidence");
     if (excerpt) excerpt.open = true;
-    const scroll = transcriptView.current;
-    if (!scroll) return;
+    const range = source?.passage && passageRange(element, previewText(source.passage));
+    if (source?.passage && !range) {
+      setLocationState("missing");
+      setHighlighted(null);
+      return;
+    }
+    if (source) {
+      return followPassage(scroll, element, range, visible => setLocationState(visible ? "visible" : "away"));
+    }
     const top = element.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
     scrollTranscript(scroll, top - Math.min(scroll.clientHeight * 0.16, 72), smooth);
-    setHighlighted(target);
-    setPulse((previous) => previous + 1);
-    requestAnimationFrame(() => element.focus({ preventScroll: true }));
-    if (notesModal) setNotesDrawerOpen(false);
-  }
-  useLayoutEffect(() => {
-    if (pendingJump && document.getElementById(pendingJump.target)) {
-      revealSource(pendingJump.target, pendingJump.smooth);
-      setPendingJump(null);
-    }
-  }, [pendingJump, from]);
+    setLocationState("visible");
+    const frame = requestAnimationFrame(() => element.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(frame);
+  }, [active, pendingJump, sessionId, wikiReader, transcript]);
 
   function backToLatest() {
     const scroll = transcriptView.current;
     const excerpt = scroll.querySelector(".transcript-evidence");
     if (excerpt && transcript?.length) excerpt.open = false;
+    setRequestedSource(null);
+    setPendingJump(null);
+    setLocationState(null);
     setHighlighted(null);
     scrollTranscript(scroll, scroll.scrollHeight);
   }
@@ -588,6 +605,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
     ? session.origin_machine_id.slice(0, 12)
     : t("Local");
   const projects = useMemo(() => sidebarGroups(listed, personal), [listed, personal]);
+  const showMatches = personal && searchTranscript && query.trim() && overview.indexKey === indexKey;
   const folderFor = (session) => personal ? displayPath(session) : session.workspace_path;
   const labels = new Map();
   const duplicates = new Set();
@@ -612,6 +630,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
   if (harness && !harnessOptions.some((option) => option.value === harness)) harnessOptions.push({ value: harness, label: harnessLabel(harness) });
 
   const selectSession = (id, outsideList = false) => {
+    setRequestedSource(null);
     setSelectedId(id);
     setExternalSessionId(outsideList ? id : null);
     setWikiReader(null);
@@ -620,7 +639,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
     setNotesDrawerOpen(false);
   };
   const openWiki = (slug, scope = "session") => {
-    requestedSource.current = null;
+    setRequestedSource(null);
     setWikiReader({ scope, anchor: scope === "project" ? slug : sessionId, slug });
     if (scope === "session") setFilter("wiki");
     sidebar.closeOverlay();
@@ -629,7 +648,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
   const openWikiSource = (source) => {
     selectSession(source.session_id, true);
     setFilter("wiki");
-    if (source.turn_index != null) requestedSource.current = { sessionId: source.session_id, turnIndex: source.turn_index };
+    if (source.turn_index != null) setRequestedSource({ sessionId: source.session_id, turnIndex: source.turn_index, passage: source.quote });
   };
   const onContentChange = (change) => {
     setContentChange(change);
@@ -641,28 +660,39 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
   };
   useEffect(() => {
     if (!sourceFocus) return;
-    requestedSource.current = null;
     if (sourceFocus.wikiSlug) {
       openWiki(sourceFocus.wikiSlug, "project");
       return;
     }
     if (!sourceFocus.sessionId) return;
-    requestedSource.current = sourceFocus;
     if (!(sourceFocus.sessionId === sessionId || loadedSegments?.includes(sourceFocus.sessionId)) || wikiReader) {
       selectSession(sourceFocus.sessionId, true);
     }
+    setRequestedSource(sourceFocus);
   }, [sourceFocus]);
-  useEffect(() => {
-    const source = requestedSource.current;
-    if (!active || wikiReader || !source || (source.sessionId !== sessionId && !loadedSegments?.includes(source.sessionId))
-        || (Number.isInteger(source.turnIndex) && pendingTranscript)) return;
-    const turn = transcript?.find((entry) => originalSession(entry, sessionId) === source.sessionId && originalTurn(entry) === source.turnIndex);
-    const target = turn ? turnTarget(turn.turn_index) : references.get(source.memoryId);
-    if (!target) return;
-    requestedSource.current = null;
-    revealSource(target);
-  }, [active, references, transcript, sessionId, sourceFocus, pendingTranscript, wikiReader, loadedSegments]);
 
+  useEffect(() => {
+    const source = requestedSource;
+    if (!active || wikiReader || !source || (source.sessionId !== sessionId && !loadedSegments?.includes(source.sessionId))
+        || (!currentChain && !chainFailed) || pendingTranscript) return;
+    const numbered = Number.isInteger(source.turnIndex);
+    const turn = numbered && transcript?.find(entry =>
+      originalSession(entry, sessionId) === source.sessionId && originalTurn(entry) === source.turnIndex);
+    const target = numbered ? (turn && turnTarget(turn.turn_index)) : references.get(source.memoryId);
+    if (!numbered && source.memoryId && !target && morePages) return;
+    setRequestedSource(null);
+    if (target) revealSource(target, false, source);
+    else if (numbered) {
+      setHighlighted(null);
+      setPendingJump(null);
+      setLocationState("missing");
+    }
+  }, [active, references, transcript, sessionId, requestedSource, pendingTranscript, wikiReader,
+    loadedSegments, currentChain, chainFailed, morePages]);
+
+  const pageTurn = highlighted?.startsWith("session-turn-") ? Number(highlighted.slice("session-turn-".length)) : null;
+  const sourceTurn = pendingJump?.source?.turnIndex;
+  const mapped = Number.isInteger(sourceTurn) && pageTurn !== null && pageTurn !== sourceTurn;
   const status = { compacted: "Compacted", consolidated: "In Wiki", archived: "Archived" };
   const listOverlay = sidebar.narrow && sidebar.open;
   const overlay = listOverlay || (notesModal && rightOpen);
@@ -686,7 +716,10 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
     params.set("offset", overview.next_offset);
     try {
       const result = await daemonRequest("/v1/memory/chain?" + params);
-      setOverview((previous) => ({ ...result, sessions: [...new Map([...previous.sessions, ...result.sessions].map((entry) => [entry.session_id, entry])).values()] }));
+      setOverview(previous => previous !== overview ? previous : {
+        ...result, indexKey,
+        sessions: [...new Map([...previous.sessions, ...result.sessions].map(entry => [entry.session_id, entry])).values()],
+      });
     } catch { setIndexError(true); }
   }
 
@@ -735,6 +768,7 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
       </div>
       <div className="session-list desk-sessions" ref={sessionList}>
         <div className="desk-session-entries">
+          {showMatches && <MatchSummary projects={projects} />}
           {[...projects].map(([project, entries]) => <details className="project-group" key={project} open>
             <summary><Folder size={15} /><span title={folderFor(entries[0][0]) || projectCaption(project, entries[0][0])}>{projectCaption(project, entries[0][0])}</span><ChevronDown size={13} /></summary>
             <div>{entries.map((segments) => {
@@ -768,11 +802,16 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
                     </Menu.Content>
                   </Menu.Portal>
                 </Menu.Root>}
+                {showMatches && <TranscriptMatches key={indexKey} segments={segments}
+                  title={titleFor(session)} query={query.trim()} onVisit={source => {
+                    selectSession(source.sessionId);
+                    setRequestedSource(source);
+                  }} />}
               </div>;
             })}</div>
           </details>)}
           {!listed.length && <p className="panel-empty">{t(loading ? "Loading conversations…" : indexError ? "Conversations are temporarily unavailable" : "No matching conversations")}</p>}
-          {overview.next_offset != null && <button type="button" className="text-button" onClick={loadMoreSessions}>{t("Load earlier conversations")}</button>}
+          {overview.next_offset != null && overview.indexKey === indexKey && <button type="button" className="text-button" onClick={loadMoreSessions}>{t("Load earlier conversations")}</button>}
         </div>
       </div>
       <HarnessRotaryTuner options={harnessOptions} value={harness} available={active && sidebar.open}
@@ -838,9 +877,16 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
       {!wikiReader && raw?.historyIncomplete && raw.id === sessionId && <div className="transcript-location">
         {t("Part of the earlier Codex history is unavailable.")}
       </div>}
-      {!wikiReader && highlighted && <div className="transcript-location">
-        <span role="status"><Crosshair size={16} />{highlighted.startsWith("session-turn-")
-          ? t("Viewing turn #{0}", [highlighted.slice("session-turn-".length)]) : t("Viewing saved excerpt")}</span>
+      {!wikiReader && (highlighted || locationState === "missing") && <div className="transcript-location">
+        <span role="status"><Crosshair size={16} />
+          {locationState === "missing" ? t("Could not verify the passage in this conversation.")
+            : locationState === "locating" ? t("Locating passage…")
+            : mapped ? t("Original turn {0} · merged turn {1}", [sourceTurn, pageTurn])
+            : pageTurn !== null ? t(locationState === "away" ? "Turn {0}" : "Viewing turn #{0}", [pageTurn])
+            : t("Viewing saved excerpt")}
+        </span>
+        {locationState === "away" && <button type="button" className="text-button"
+          onClick={() => revealSource(highlighted, false, pendingJump.source)}>{t("Return to passage")}</button>}
         <button className="text-button" type="button" onClick={backToLatest}>{t("Back to latest")}<ArrowDown size={14} /></button>
       </div>}
       <div className="transcript-scroll" hidden={!!wikiReader} ref={transcriptView} onScroll={(event) => {
@@ -902,13 +948,14 @@ export default function HubChat({ active, personal, tokenRevision, onOpenGraph, 
                   sourceText={cleanText(quotes[memory.id] ?? memory.source_evidence)} />
                 <footer>
                   {personal && <Evidence memoryId={memory.id} onOpenSource={source => {
-                    if (source.session_id === sessionId) revealSource(turnTarget(source.turn_index));
+                    if (source.session_id === sessionId && source.turn_index != null)
+                      setRequestedSource({ sessionId, turnIndex: source.turn_index, passage: source.quote });
                     else openWikiSource(source);
                   }}/>}
                   {memory.wiki_slug && <button type="button" className="text-button" onClick={() => openWiki(memory.wiki_slug)}><BookOpen size={14} />{t("Open Wiki")}</button>}
                   {memory.replacement_session && <button type="button" className="text-button" onClick={() => {
-                    requestedSource.current = { sessionId: memory.replacement_session, memoryId: memory.replaced_by };
                     selectSession(memory.replacement_session, true);
+                    setRequestedSource({ sessionId: memory.replacement_session, memoryId: memory.replaced_by });
                   }}>{t("View replacement")}</button>}
                   <button type="button" className="icon-button" aria-label={t("Show in graph")} title={t("Show in graph")} onClick={() => onOpenGraph({ nodeId: "memory:" + memory.id })}><Network size={15} /></button>
                 </footer>

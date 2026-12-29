@@ -86,7 +86,11 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
   const anchor = scene.selectedExcerpt ? Number(session?.rolling_digest?.match(/^\[turn (\d+)\]/)?.[1]) : context?.anchor_turn;
   const hasAnchor = Number.isInteger(anchor);
   const turns = hasAnchor && !scene.selectedExcerpt ? context.turns : [];
-  const sourceDate = turns.find((turn) => turn.turn_index === anchor)?.timestamp;
+  const sourceTurn = turns.find((turn) => turn.turn_index === anchor);
+  const sourceDate = sourceTurn?.timestamp;
+  const passage = scene.selectedExcerpt
+    ? session?.rolling_digest?.split(/\n(?=\[turn \d+\])/)[0].replace(/^\[turn \d+\]\s*(?:(assistant|user):\s*)?/, "")
+    : sourceTurn?.text;
   const date = sourceDate || session?.last_active_at;
   return <article className="recall-scene" data-open={open}>
     <button type="button" className="recall-scene-heading" onClick={onToggle} aria-expanded={open}>
@@ -125,7 +129,7 @@ function RecallScene({ scene, query, open, onToggle, onOpenSource, showNotes = t
         <ul>{evidence.slice(0, 3).map((line) => <li key={line}>{line}</li>)}</ul>
       </section>}
       <button type="button" className="recall-scene-link" onClick={() => onOpenSource({
-        sessionId: scene.id, memoryId, turnIndex: hasAnchor ? anchor : undefined,
+        sessionId: scene.id, memoryId, turnIndex: hasAnchor ? anchor : undefined, passage,
       })}>{t(hasAnchor ? "Open at this message" : "View conversation")}<ArrowUpRight size={14} /></button>
     </div>}
   </article>;
@@ -189,6 +193,9 @@ export function StarContext({ node, graph, onClose, onOpenSource, onContentChang
           id={memory ? actual.id.slice("memory:".length) : actual.slug} title={title} onChange={onContentChange} />}
       </div>
       <h2>{title}</h2>
+      {cue && related.length > 0 && <small className="star-context-links">
+        {t("Memories linked to this keyword · {0}", [related.length])}
+      </small>}
     </header>
     {scenes.length > 0 && <h2>{t(memory ? "Where it came from" : "Conversations behind this star")}</h2>}
     {scenes.slice(0, 6).map((scene) => <RecallScene key={scene.id} scene={scene} query={cue ? title : ""} open={active === scene.id}

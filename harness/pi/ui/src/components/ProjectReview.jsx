@@ -187,7 +187,7 @@ function Topics({ page, onOpenSource }) {
               <strong>{t(wikiStates[source.state] || "Historical source")}</strong>
               {source.changed && <small>{t("Updated since inclusion")}</small>}
               <Evidence memoryId={source.memory_id}
-                onOpenSource={r => onOpenSource({sessionId:r.session_id, turnIndex:r.turn_index})}/>
+                onOpenSource={r => onOpenSource({sessionId:r.session_id, turnIndex:r.turn_index, passage:r.quote})}/>
             </div>
             <p>{noteText(source.text)}</p>
           </div>)}
@@ -219,7 +219,7 @@ function DecisionChanges({ page, onOpenSource }) {
         {[c.from, c.to].map((n,i) => <div className="pr-step" key={n.memory_id}>
           <div className="pr-row"><b>{t(i ? "Later" : "Earlier")}</b>
             {inferred ? t(origins[n.origin]) : !disputed && t(wikiStates[n.state] || "Historical source")}
-            <Evidence memoryId={n.memory_id} onOpenSource={r => onOpenSource({ sessionId:r.session_id, turnIndex:r.turn_index })}/>
+            <Evidence memoryId={n.memory_id} onOpenSource={r => onOpenSource({ sessionId:r.session_id, turnIndex:r.turn_index, passage:r.quote })}/>
           </div>
           <p>{noteText(n.text)}</p>
         </div>)}
@@ -256,7 +256,7 @@ function Notes({ page, onOpenSource, offset, onChoose }) {
     </div>
     {notes.map(note => <section key={note.id} className="pr-note">
       <div className="pr-row"><strong>{t(kinds[note.kind])}</strong>{origins[note.origin] && <small>{t(origins[note.origin])}</small>}<Stamp at={note.at}/>
-        <Evidence memoryId={note.id} onOpenSource={r => onOpenSource({ sessionId: r.session_id, turnIndex: r.turn_index })}/></div>
+        <Evidence memoryId={note.id} onOpenSource={r => onOpenSource({ sessionId: r.session_id, turnIndex: r.turn_index, passage: r.quote })}/></div>
       <p>{noteText(note.text)}</p>
       {note.wiki_slug && <button className="pr-note-wiki" onClick={() => onOpenSource({ wikiSlug: note.wiki_slug })}>
         <BookOpen size={15}/>{page.wikis?.find(w => w.slug === note.wiki_slug)?.title || t("Open Wiki")}<ArrowUpRight size={13}/>

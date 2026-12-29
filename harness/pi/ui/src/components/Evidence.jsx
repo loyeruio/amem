@@ -66,8 +66,19 @@ const resolutions = {
   conflict: "The versions disagree. Check both sources before deciding.",
 };
 
+const recovery = {
+  unique: "Located by a unique saved excerpt. The original turn was not recorded.",
+  ambiguous: "The excerpt matches several messages. Choose the source in the conversation.",
+  not_found: "The saved excerpt no longer matches this conversation.",
+  no_excerpt: "No excerpt or turn was saved. Open the conversation to check.",
+};
+
 function Record({ record: r, follow, visit }) {
   const { t, language } = useT();
+  const recovered = r.source_status === "session_only" && r.recovery === "unique";
+  const turn = recovered ? r.recovered_turn : r.turn_index;
+  const canJump = (recovered || r.source_status === "matched") && Number.isInteger(turn);
+  const statusText = r.source_status === "session_only" && recovery[r.recovery];
   return <div className="evidence-body">
     <div className="evidence-facts"><strong data-current={r.state === "current"}>{t(status[r.state] || r.state)}</strong>
       <span>{t(status[r.basis] || r.basis)}</span>
@@ -80,12 +91,14 @@ function Record({ record: r, follow, visit }) {
       <h3>{t("Original source")}</h3>
       <div className="evidence-facts">{r.agent}
         {r.role && <span>{t(status[r.role] || r.role)}</span>}
-        {r.turn_index != null && <span>{t("Turn {0}", [r.turn_index])}</span>}
+        {turn != null && <span>{t("Turn {0}", [turn])}</span>}
+        {recovered && <strong>{t("Found by excerpt")}</strong>}
       </div>
       {r.quote && <blockquote>{r.quote}{r.quote_truncated && "…"}</blockquote>}
-      <p className="evidence-muted" role="status">{t(sources[r.source_status] || sources.unrecorded)}</p>
-      {visit && r.session_id && r.source_status === "matched" &&
-        <button type="button" className="text-button" onClick={() => visit(r)}>{t("Jump to the original message")} <ArrowUpRight size={14}/></button>}
+      <p className="evidence-muted" role="status">{t(statusText || sources[r.source_status] || sources.unrecorded)}</p>
+      {visit && r.session_id && (canJump || r.source_status === "session_only") &&
+        <button type="button" className="text-button" onClick={() => visit({ ...r, turn_index: canJump ? turn : null })}>
+          {t(canJump ? "Jump to the original message" : "View conversation")} <ArrowUpRight size={14}/></button>}
     </section>
     {r.last_triggers?.length > 0 && <section><h3>{t("Last recall matched")}</h3><p>{r.last_triggers.join(" · ")}</p></section>}
     <Related items={r.previous} title="Earlier decisions" follow={follow}/>
