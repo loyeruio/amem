@@ -605,6 +605,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_passage_requires_one_matching_dialogue_turn() {
+        let marker = crate::engine::memory_scope::EXTRACTED_EVIDENCE_MARKER;
+        assert_eq!(saved_excerpt("only a summary"), None);
+        assert_eq!(saved_excerpt(&format!("note{marker}  ")), None);
+        let note = format!("note{marker}  改用蓝色  ");
+        let text = saved_excerpt(&note).unwrap();
+        let mut turns = dialogue(&["改用蓝色", "请改用蓝色，改用蓝色"]);
+        assert_eq!(excerpt_position(&turns, text), Err("ambiguous"));
+        turns[0].role = "tool".into();
+        assert_eq!(excerpt_position(&turns, text), Ok((1, "请".len())));
+        assert_eq!(excerpt_position(&turns, "改用红色"), Err("not_found"));
+    }
+
+    #[test]
     fn paging_resumes_inside_a_long_unicode_turn() {
         let long = "录屏🔎".repeat(4_000);
         let mut cursor = None;

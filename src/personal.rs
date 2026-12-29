@@ -871,149 +871,6 @@ async fn move_data(State(runtime): State<Runtime>, Json(input): Json<Move>) -> A
     Ok(StatusCode::ACCEPTED)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{guard, source_key, Access, Settings, SOURCE_CATALOG_VERSION};
-    use crate::config::{AppConfig, CollectorSource};
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-        middleware,
-        routing::get,
-        Router,
-    };
-    use tower::ServiceExt;
-
-    #[test]
-    fn existing_overrides_inherit_new_harnesses_once_and_can_remove_them() {
-        let custom = CollectorSource {
-            adapter: "codex".into(),
-            path: "~/personal-sessions".into(),
-        };
-        let mut old = Settings {
-            sources: Some(vec![custom.clone()]),
-            ..Settings::default()
-        };
-        let mut cfg = AppConfig::default();
-        old.apply(&mut cfg);
-        for name in [
-            "codex",
-            "qoder",
-            "gemini-cli",
-            "opencode",
-            "antigravity",
-            "kiro",
-        ] {
-            assert!(cfg
-                .collector
-                .sources
-                .iter()
-                .any(|entry| entry.adapter == name));
-        }
-        assert!(cfg
-            .collector
-            .sources
-            .iter()
-            .any(|entry| source_key(entry) == source_key(&custom)));
-        old.source_catalog_version = 1;
-        old.apply(&mut cfg);
-        assert!(cfg
-            .collector
-            .sources
-            .iter()
-            .any(|entry| entry.adapter == "antigravity"));
-        assert!(!cfg
-            .collector
-            .sources
-            .iter()
-            .any(|entry| entry.adapter == "qoder"));
-        old.source_catalog_version = 2;
-        old.apply(&mut cfg);
-        assert!(cfg
-            .collector
-            .sources
-            .iter()
-            .any(|entry| entry.adapter == "kiro"));
-        assert!(!cfg
-            .collector
-            .sources
-            .iter()
-            .any(|entry| entry.adapter == "antigravity"));
-        old.source_catalog_version = 5;
-        old.apply(&mut cfg);
-        for name in [
-            "qwen-code",
-            "kimi-code",
-            "iflow",
-            "costrict",
-            "qclaw",
-            "qwen-work",
-            "kimi-work",
-        ] {
-            assert!(cfg
-                .collector
-                .sources
-                .iter()
-                .any(|entry| entry.adapter == name));
-        }
-        assert!(!cfg
-            .collector
-            .sources
-            .iter()
-            .any(|entry| entry.adapter == "openclaw"));
-        old.source_catalog_version = SOURCE_CATALOG_VERSION;
-        old.apply(&mut cfg);
-        assert_eq!(cfg.collector.sources.len(), 1);
-        assert_eq!(source_key(&cfg.collector.sources[0]), source_key(&custom));
-    }
-
-    #[tokio::test]
-    async fn local_api_requires_a_same_origin_browser_or_a_bearer() {
-        let app = Router::new().route("/v1/check", get(|| async {})).layer(
-            middleware::from_fn_with_state(
-                Access::new("127.0.0.1:47319".parse().unwrap(), "test-token".into()),
-                guard,
-            ),
-        );
-        for (host, site, token, expected) in [
-            ("127.0.0.1:47319", Some("same-origin"), None, StatusCode::OK),
-            (
-                "127.0.0.1:47319",
-                None,
-                Some("Bearer test-token"),
-                StatusCode::OK,
-            ),
-            ("127.0.0.1:47319", None, None, StatusCode::UNAUTHORIZED),
-            (
-                "127.0.0.1:47319",
-                Some("cross-site"),
-                None,
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                "example.invalid:47319",
-                Some("same-origin"),
-                None,
-                StatusCode::FORBIDDEN,
-            ),
-        ] {
-            let mut request = Request::builder().uri("/v1/check").header("host", host);
-            if let Some(site) = site {
-                request = request.header("sec-fetch-site", site);
-            }
-            if let Some(token) = token {
-                request = request.header("authorization", token);
-            }
-            let response = app
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-        }
-    }
-}
-
 #[derive(Deserialize)]
 pub(crate) struct TranscriptQuery {
     q: Option<String>,
@@ -1579,4 +1436,147 @@ pub(crate) async fn session(
     .await
     .map_err(|_| failed())?;
     Ok(Json(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{guard, source_key, Access, Settings, SOURCE_CATALOG_VERSION};
+    use crate::config::{AppConfig, CollectorSource};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        middleware,
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    #[test]
+    fn existing_overrides_inherit_new_harnesses_once_and_can_remove_them() {
+        let custom = CollectorSource {
+            adapter: "codex".into(),
+            path: "~/personal-sessions".into(),
+        };
+        let mut old = Settings {
+            sources: Some(vec![custom.clone()]),
+            ..Settings::default()
+        };
+        let mut cfg = AppConfig::default();
+        old.apply(&mut cfg);
+        for name in [
+            "codex",
+            "qoder",
+            "gemini-cli",
+            "opencode",
+            "antigravity",
+            "kiro",
+        ] {
+            assert!(cfg
+                .collector
+                .sources
+                .iter()
+                .any(|entry| entry.adapter == name));
+        }
+        assert!(cfg
+            .collector
+            .sources
+            .iter()
+            .any(|entry| source_key(entry) == source_key(&custom)));
+        old.source_catalog_version = 1;
+        old.apply(&mut cfg);
+        assert!(cfg
+            .collector
+            .sources
+            .iter()
+            .any(|entry| entry.adapter == "antigravity"));
+        assert!(!cfg
+            .collector
+            .sources
+            .iter()
+            .any(|entry| entry.adapter == "qoder"));
+        old.source_catalog_version = 2;
+        old.apply(&mut cfg);
+        assert!(cfg
+            .collector
+            .sources
+            .iter()
+            .any(|entry| entry.adapter == "kiro"));
+        assert!(!cfg
+            .collector
+            .sources
+            .iter()
+            .any(|entry| entry.adapter == "antigravity"));
+        old.source_catalog_version = 5;
+        old.apply(&mut cfg);
+        for name in [
+            "qwen-code",
+            "kimi-code",
+            "iflow",
+            "costrict",
+            "qclaw",
+            "qwen-work",
+            "kimi-work",
+        ] {
+            assert!(cfg
+                .collector
+                .sources
+                .iter()
+                .any(|entry| entry.adapter == name));
+        }
+        assert!(!cfg
+            .collector
+            .sources
+            .iter()
+            .any(|entry| entry.adapter == "openclaw"));
+        old.source_catalog_version = SOURCE_CATALOG_VERSION;
+        old.apply(&mut cfg);
+        assert_eq!(cfg.collector.sources.len(), 1);
+        assert_eq!(source_key(&cfg.collector.sources[0]), source_key(&custom));
+    }
+
+    #[tokio::test]
+    async fn local_api_requires_a_same_origin_browser_or_a_bearer() {
+        let app = Router::new().route("/v1/check", get(|| async {})).layer(
+            middleware::from_fn_with_state(
+                Access::new("127.0.0.1:47319".parse().unwrap(), "test-token".into()),
+                guard,
+            ),
+        );
+        for (host, site, token, expected) in [
+            ("127.0.0.1:47319", Some("same-origin"), None, StatusCode::OK),
+            (
+                "127.0.0.1:47319",
+                None,
+                Some("Bearer test-token"),
+                StatusCode::OK,
+            ),
+            ("127.0.0.1:47319", None, None, StatusCode::UNAUTHORIZED),
+            (
+                "127.0.0.1:47319",
+                Some("cross-site"),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "example.invalid:47319",
+                Some("same-origin"),
+                None,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut request = Request::builder().uri("/v1/check").header("host", host);
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            if let Some(token) = token {
+                request = request.header("authorization", token);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
 }

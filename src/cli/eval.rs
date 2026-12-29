@@ -232,5 +232,8 @@ fn rate(outcomes: impl Iterator<Item = bool>) -> Option<f64> {
     let (count, hit) = outcomes.fold((0, 0), |(count, hit), yes| {
         (count + 1, hit + usize::from(yes))
     });
-    (count > 0).then(|| hit as f64 / count as f64)
+    if count == 0 {
+        return None;
+    }
+    Some(hit as f64 / count as f64)
 }

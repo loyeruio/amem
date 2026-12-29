@@ -945,6 +945,47 @@ mod tests {
     }
 
     #[test]
+    fn transcript_previews_keep_only_recent_matches_from_the_current_page() {
+        let store = SqliteStore::open(Path::new(":memory:")).unwrap();
+        for id in ["qoder:left", "qoder:right"] {
+            store
+                .upsert_session(id, "qoder", None, Some("Shared"), None, "idle")
+                .unwrap();
+            let turns: Vec<_> = (1..=6)
+                .map(|turn_index| TranscriptTurn {
+                    turn_index,
+                    role: "user".into(),
+                    timestamp: None,
+                    text: format!("{id} 记录回滚条件 {turn_index}"),
+                })
+                .collect();
+            store
+                .index_transcript(id, "source.jsonl", id, &turns)
+                .unwrap();
+        }
+        let page = store.chain_overview(None, "回滚条件", 0).unwrap();
+        assert_eq!(page.sessions.len(), 2);
+        for term in ["回滚", "回滚条件"] {
+            let previews = store
+                .transcript_previews(&page.sessions[..1], term)
+                .unwrap();
+            assert_eq!(previews.len(), 1);
+            let id = &page.sessions[0].session.session_id;
+            let preview = &previews[id];
+            assert!(preview.more);
+            assert_eq!(
+                preview
+                    .hits
+                    .iter()
+                    .map(|hit| hit.turn_index)
+                    .collect::<Vec<_>>(),
+                [6, 5, 4, 3]
+            );
+            assert!(preview.hits.iter().all(|hit| hit.text.contains(id)));
+        }
+    }
+
+    #[test]
     fn raw_turns_are_searchable_with_no_memory_and_respect_project_scope() {
         let store = SqliteStore::open(Path::new(":memory:")).unwrap();
         for (id, workspace) in [("claude-code:one", "D:/One"), ("qoder:other", "D:/Other")] {

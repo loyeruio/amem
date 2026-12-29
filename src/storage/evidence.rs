@@ -302,7 +302,7 @@ impl SqliteStore {
     ) -> Result<Option<Evidence>> {
         let db = self.conn.lock().expect("sqlite lock poisoned");
         let visible = |r: &Row| viewer.is_none_or(|(scope, session)| r.visible(scope, session));
-        let Some(item) = fetch(&db, id)?.filter(&visible) else {
+        let Some(item) = fetch(&db, id)?.filter(visible) else {
             return Ok(None);
         };
         let now = now_ts();
@@ -370,7 +370,7 @@ impl SqliteStore {
             if seen.contains(&target) {
                 break;
             }
-            let Some(row) = fetch(&db, &target)?.filter(&visible) else {
+            let Some(row) = fetch(&db, &target)?.filter(visible) else {
                 break;
             };
             let mut link = linked_summary(&db, &row, now)?;
@@ -390,7 +390,7 @@ impl SqliteStore {
                 "superseded"
             });
         } else if let Some(parent) = &item.parent {
-            if let Some(row) = fetch(&db, parent)?.filter(&visible) {
+            if let Some(row) = fetch(&db, parent)?.filter(visible) {
                 let mut link = linked_summary(&db, &row, now)?;
                 link["relation"] = json!("compacted");
                 next.push(link);
@@ -415,7 +415,7 @@ impl SqliteStore {
         while let Some(r) = cursor.next()? {
             scanned += 1;
             let old: String = r.get(0)?;
-            if let Some(row) = fetch(&db, &old)?.filter(&visible) {
+            if let Some(row) = fetch(&db, &old)?.filter(visible) {
                 let mut link = linked_summary(&db, &row, now)?;
                 link["at"] = json!(r.get::<_, i64>(3)?);
                 link["relation"] = json!(r.get::<_, String>(1)?);
