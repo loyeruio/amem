@@ -83,6 +83,11 @@ async fn lookup(state: AppState, input: Lookup, owner: bool) -> Reply {
                 item.data["source_status"] = json!("outside_scope");
             } else if item.data["source_status"] != "offline" {
                 item.data["source_status"] = json!(check(&state, &mut item, owner));
+            } else if owner && item.note.is_none() && has_local_dialogue(&state, session) {
+                // A synced summary can be linked to a readable local log.
+                // Offer the conversation only. No inferred quotation or cursor.
+                item.data["source_status"] = json!("session_only");
+                item.data["recovery"] = json!("local_session");
             }
         }
         if owner {
@@ -105,6 +110,12 @@ async fn lookup(state: AppState, input: Lookup, owner: bool) -> Reply {
     })
     .await
     .map_err(|_| FAILURE)?
+}
+
+fn has_local_dialogue(state: &AppState, id: &str) -> bool {
+    local_source(state, id).is_some_and(|(adapter, path)| {
+        load_visible(&adapter, &path, id).is_ok_and(|turns| turns.iter().any(is_dialogue))
+    })
 }
 
 fn check(state: &AppState, item: &mut Evidence, owner: bool) -> &'static str {

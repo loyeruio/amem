@@ -67,6 +67,7 @@ const resolutions = {
 };
 
 const recovery = {
+  local_session: "This synced note has no verified turn. Open the linked local conversation to check.",
   unique: "Located by a unique saved excerpt. The original turn was not recorded.",
   ambiguous: "The excerpt matches several messages. Choose the source in the conversation.",
   not_found: "The saved excerpt no longer matches this conversation.",

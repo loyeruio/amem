@@ -581,6 +581,7 @@ export default {
   "Located by a unique saved excerpt. The original turn was not recorded.": "原记录没有轮次。这段摘录只在一条消息中出现。",
   "The excerpt matches several messages. Choose the source in the conversation.": "多条消息都包含这段摘录，请打开会话核对。",
   "The saved excerpt no longer matches this conversation.": "在当前会话中没有找到已存摘录。",
+  "This synced note has no verified turn. Open the linked local conversation to check.": "这条同步记忆没有可核实的轮次，可打开关联的本机会话核对。",
   "No excerpt or turn was saved. Open the conversation to check.": "没有保存摘录和轮次，可打开会话核对。",
   "Original turn {0} · merged turn {1}": "原会话第 {0} 轮 · 合并后第 {1} 轮",
   "Return to passage": "回到原话",
