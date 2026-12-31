@@ -29,7 +29,7 @@ function DeviceSync({ settings, busy, save }) {
       <dl>{[[t("Destination"), status.hub], [t("Account"), status.account], [t("Device ID"), status.machine],
         [t("Pending events"), status.pending + (status.more ? "+" : "")]].map(([label, value]) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-      <p>{t("Sync covers this library, including session titles and summaries, folder names, memory text, keywords and updates. Original logs, project groups and personal impressions stay local.")}</p>
+      <p>{t("Sync sends session metadata, folder names, repository fingerprints, memory text, keywords and changes across projects. Memories can contain private details. Session titles, conversation summaries, raw logs, project groups and personal impressions stay local.")}</p>
       {!status.enabled && <p>{t("Enabling sync sends queued and future events and can load account model defaults.")}</p>}
       <div className="personal-settings-actions">
         {status.enabled || confirm ? <button type="button" className={status.enabled ? "secondary-button" : "primary-button"} disabled={busy}
