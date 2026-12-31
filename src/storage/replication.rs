@@ -93,6 +93,33 @@ impl Payload {
     }
 }
 
+/// A user may edit an older local memory whose creation predates pairing.
+/// The update trigger queues a patch. Follow it in the same transaction with
+/// the current value so peers missing the row can insert it. Existing peers
+/// ignore the insert by origin ID. Never backfill old text or source logs.
+pub(crate) fn enqueue_edited_memory(tx: &Transaction<'_>, id: &str, line: &str) -> Result<()> {
+    let capturing: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='edge_memory_updated')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !capturing {
+        return Ok(());
+    }
+    let keywords = crate::engine::compressor::extract_fallback_keywords(line, 5);
+    tx.execute(
+        "INSERT INTO sync_outbox(payload, workspace_path)
+         SELECT json_object('kind','memory','id',id,'code',substr(compact_code,1,128),
+             'line',substr(compact_line,1,12000),'scope',scope,
+             'agent',substr(source_agent,1,200),'session',NULL,'created_at',updated_at,
+             'valid_from',valid_from,'valid_to',valid_to,'keywords',json(?2)), workspace_path
+         FROM memories WHERE id=?1 AND status='active' AND scope IN ('global','project','session')
+           AND NOT EXISTS (SELECT 1 FROM sync_origins WHERE entity_type='memory' AND entity_id=?1)",
+        params![id, serde_json::to_string(&keywords)?],
+    )?;
+    Ok(())
+}
+
 impl Replication {
     pub fn open(path: &Path) -> Result<Self> {
         let replication = Self(path.to_owned());

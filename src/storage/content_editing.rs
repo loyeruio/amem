@@ -126,6 +126,7 @@ impl SqliteStore {
             ],
         )?;
         if line != old_line {
+            crate::storage::replication::enqueue_edited_memory(&tx, id, &line)?;
             tx.execute("DELETE FROM memory_embeddings WHERE memory_id=?1", [id])?;
             tx.execute(
                 "UPDATE cues SET degree=MAX(0,degree-1) WHERE id IN (SELECT src_id FROM synapses

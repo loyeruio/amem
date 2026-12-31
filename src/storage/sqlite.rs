@@ -1791,6 +1791,7 @@ impl SqliteStore {
             )?;
         }
         if new_line != old_line {
+            crate::storage::replication::enqueue_edited_memory(&conn, id, &new_line)?;
             let raw: Option<String> =
                 conn.query_row("SELECT raw_content FROM memories WHERE id=?1", [id], |r| {
                     r.get(0)
