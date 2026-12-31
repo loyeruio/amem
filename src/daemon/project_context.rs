@@ -107,7 +107,7 @@ impl Search {
                 "可以|需要|记得|帮我|有没有|一下|请问|麻烦|能不能|能否|请帮忙"
             )).unwrap()
         });
-        let focused = crate::engine::lexical::focus_question(query);
+        let focused = crate::engine::lexical::dialogue_question(query);
         let query = FRAME.replace_all(&focused, " ");
         let (keys, anchors) = lookup_plan(&focused);
         let concepts: Vec<_> = anchors
@@ -575,6 +575,10 @@ fn records(
         }
         let mut record = json!({"changes":changes,"wiki_slugs":wikis,"memory_id":note.id,"kind":kind,"text":excerpt(&text,hit.offset),
             "basis":e["basis"],"history_partial":e["partial"],"agent":e["agent"],"state":status,"valid_from":e["valid_from"],"valid_to":e["valid_to"]});
+        if let Some(machine) = e.get("source_machine_id") {
+            record["source_machine_id"] = machine.clone();
+            record["source_status"] = e["source_status"].clone();
+        }
         if truncated {
             record["history_partial"] = json!(true);
         }
@@ -653,14 +657,33 @@ pub(super) async fn context(State(state): State<AppState>, Json(input): Json<Que
 }
 
 fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
-    let scope = scope(state, &input.workspace_path)?;
+    // Match synchronized notes by the same Git identity used by recall and
+    // evidence. Only local paths can authorize a transcript read below.
+    let local = scope(state, &input.workspace_path)?;
+    let scope = local.clone().with_remotes();
     let mut search = Search::new(input.query.trim());
     let exact = input.query.trim().to_lowercase();
     if exact.chars().count() <= 48 && !search.note_probes.contains(&exact) {
         search.note_probes.insert(0, exact.clone());
     }
     project_rank::add_probes(&input.query, &mut search.note_probes);
-    let hints = DialogueHints::from_question(&crate::engine::lexical::focus_question(&input.query));
+    let hints =
+        DialogueHints::from_question(&crate::engine::lexical::dialogue_question(&input.query));
+    use crate::storage::overview::PassageQuery;
+    // Named work items and versions rely on exact reference matching.
+    // Do not compress their scores into conversational relevance bands.
+    let reference = input
+        .query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            word.bytes().any(|b| b.is_ascii_alphabetic())
+                && word.bytes().any(|b| b.is_ascii_digit())
+        });
+    let handoff = (!reference && crate::engine::lexical::handoff_question(&input.query))
+        .then(|| PassageQuery::new(&input.query));
+    let latest = handoff
+        .as_ref()
+        .filter(|_| crate::engine::lexical::asks_latest(&input.query));
     if search.terms.is_empty() {
         return Err(INVALID);
     }
@@ -738,12 +761,12 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
         total += 1;
         hits.push(hit);
         hits.sort_by_key(|(score, at, _)| Reverse((*score, *at)));
-        hits.truncate(limit);
+        hits.truncate(if latest.is_some() { limit * 4 } else { limit });
     };
     for id in found.sessions.into_iter().take(MAX_LOGS) {
         let Some(agent) = state
             .store
-            .context_member(&scope, &id)
+            .context_member(&local, &id)
             .map_err(|_| FAILED)?
         else {
             unavailable += 1;
@@ -804,9 +827,30 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
                 continue;
             };
             let passage = excerpt(&safe, offset);
-            let score = hints
+            let mut score = hints
                 .passage_score(&safe, offset, &passage, score)
                 .saturating_mul(exchange);
+            // In a handoff, the user's own correction is often phrased as a
+            // question. Score its independent support before selecting the
+            // best turn of the exchange, even if a report repeats more words.
+            if let Some(plan) = &handoff {
+                if exchange == 1 {
+                    // Long reports accrue many overlapping n-gram bonuses.
+                    // Keep those as a tie-breaker after direct local support.
+                    let support = plan.score(&passage);
+                    if support < 100 {
+                        // A cropped quote from a pasted report or attachment
+                        // is not necessarily the user's own instruction.
+                        let direct = turn.role == "user"
+                            && support >= 4
+                            && turn.text.chars().take(241).count() <= 240
+                            && !turn.text.contains("<image");
+                        score = score.min(64)
+                            + score.checked_ilog2().unwrap_or(0) as usize
+                            + support * if direct { 16 } else { 8 };
+                    }
+                }
+            }
             if best.as_ref().is_some_and(|(prior, _, _)| *prior >= score) {
                 continue;
             }
@@ -825,6 +869,19 @@ fn lookup(state: &AppState, input: Question, limit: usize) -> Reply {
         }
     }
     capped |= total > limit;
+    if let (Some(plan), Some((score, _, hit))) = (latest, hits.first()) {
+        let lead = hit["excerpt"].as_str().unwrap_or_default().to_owned();
+        let best = *score;
+        for (rank, _, row) in &mut hits {
+            if *rank < best
+                && plan.revision_peer(&lead, row["excerpt"].as_str().unwrap_or_default())
+            {
+                *rank = best;
+            }
+        }
+        hits.sort_by_key(|(score, at, _)| Reverse((*score, *at)));
+        hits.truncate(limit);
+    }
     // Do not fill the remaining slots with incidental word overlaps.
     if let Some(&(score, _, _)) = hits.first() {
         hits.retain(|(s, _, _)| *s * 5 >= score);

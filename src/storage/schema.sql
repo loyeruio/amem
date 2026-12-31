@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS transcript_search_rows (
     rowid INTEGER PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(session_id),
     turn_index INTEGER NOT NULL,
+    role TEXT,
     UNIQUE(session_id, turn_index)
 );
 

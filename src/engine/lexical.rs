@@ -204,6 +204,8 @@ impl LexicalIndex {
         let average_length = (self.total_length as f32 / documents).max(1.0);
         let mut evidence = HashMap::<NodeRef, Evidence>::new();
         let mut query_weight = 0.0;
+        let mut unseen_word_weight = 0.0;
+        let mut identifiers = 0;
         let mut query_concept_weight = 0.0;
         // Stable traversal also keeps floating point ties reproducible between processes.
         let mut terms: Vec<_> = terms.into_iter().collect();
@@ -241,6 +243,10 @@ impl LexicalIndex {
             };
             if postings.is_none() && matches!(query_term.kind, TermKind::Fragment) {
                 weight *= 0.5;
+            }
+            identifiers += usize::from(matches!(query_term.kind, TermKind::Identifier));
+            if postings.is_none() && matches!(query_term.kind, TermKind::Word) {
+                unseen_word_weight += weight;
             }
             query_weight += weight;
             let is_concept = matches!(query_term.kind, TermKind::Concept);
@@ -314,11 +320,21 @@ impl LexicalIndex {
                 (in_scope || index < GLOBAL_ANCHORED_TOPIC_COUNT)
                     && item.anchor_concepts & mask == mask
             });
+            // On a small project, unmatched conversational fragments have a
+            // higher IDF than the only document mentioning the subject. Accept
+            // a scoped lead only with all identifiers and an actual Han word.
+            let named_subject = in_scope
+                && !english
+                && identifiers > 0
+                && item.han_words > 0
+                && item.words - item.han_words == identifiers
+                && item.coverage >= minimum_coverage * (query_weight - 0.5 * unseen_word_weight);
             let relevant = match exact_count {
                 Some(count) => item.words == count,
                 None => {
                     anchored_topic
                         || concept_match
+                        || named_subject
                         || independent_matches && coverage >= minimum_coverage
                 }
             };
@@ -424,6 +440,84 @@ pub(crate) fn focus_question(query: &str) -> std::borrow::Cow<'_, str> {
         Cow::Owned(result)
     } else {
         Cow::Borrowed(query)
+    }
+}
+
+pub(crate) fn asks_latest(query: &str) -> bool {
+    ["最后", "最终", "最新", "现行", "后来", "现在", "目前"]
+        .iter()
+        .any(|s| query.contains(s))
+        && !asks_original(query)
+}
+
+fn asks_original(query: &str) -> bool {
+    ["最初", "一开始", "最早", "原本", "原先", "原方案"]
+        .iter()
+        .any(|s| query.contains(s))
+}
+
+pub(crate) fn handoff_question(query: &str) -> bool {
+    !asks_original(query)
+        && (asks_latest(query)
+            || [
+                "接着",
+                "继续",
+                "原话",
+                "怎么定",
+                "之前",
+                "当时",
+                "到底",
+                "记得",
+                "还是",
+            ]
+            .iter()
+            .any(|s| query.contains(s)))
+}
+
+/// Keep the subject of a handoff separate from instructions about the answer.
+/// Only remove a delivery clause after a substantive question. A technical
+/// identifier in a follow-up can change the scope, so never discard it.
+pub(crate) fn dialogue_question(query: &str) -> Cow<'_, str> {
+    use std::sync::LazyLock;
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:请|麻烦|你)?(?:帮我|给我|接着|继续|再|先|把|按|回到|翻翻|找找|给个|写一条)",
+            r".*(?:原话|依据|用例|对话|记录|接着|继续|查一下)"
+        ))
+        .unwrap()
+    });
+    static FRAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:麻烦|请|你|咱们|我)?(?:帮我|帮忙|我记得|记得|看看|接着|继续|之前|上次)+(?:接着|继续)?(?:做|弄|改)?|",
+            r"(?:最后|最终|到底|后来)(?:是|的)?(?:怎么|如何)?(?:定的|决定的|处理的|说的)?|",
+            r"怎么(?:处理|说|定)的?|(?:之后|以后|的时候)(?:[，,]|$)|要是|还是|当时"
+        )).unwrap()
+    });
+    let focused = focus_question(query);
+    if !has_han(&focused) || focused.chars().count() < 10 || !handoff_question(&focused) {
+        return focused;
+    }
+    let mut subject = focused.as_ref();
+    for (at, ch) in focused.match_indices(['？', '?', '，', ',', '。']) {
+        let suffix = focused[at + ch.len()..].trim();
+        if focused[..at]
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count()
+            >= 4
+            && REQUEST.is_match(suffix)
+            && !suffix.contains(|c: char| c.is_ascii_alphanumeric())
+            && !suffix.contains(['？', '?'])
+        {
+            subject = &focused[..at + ch.len()];
+            break;
+        }
+    }
+    let terms = FRAME.replace_all(subject, " ");
+    if terms.chars().filter(|c| c.is_alphanumeric()).count() >= 4 {
+        Cow::Owned(terms.trim().to_owned())
+    } else {
+        focused
     }
 }
 
@@ -1571,6 +1665,22 @@ mod tests {
         analyze, keyword_terms, matches_keyword, question_body, LexicalIndex, MAX_QUERY_CHARS,
     };
     use crate::engine::graph::NodeRef;
+
+    #[test]
+    fn scoped_bilingual_subject_survives_conversation_in_a_small_library() {
+        let mut index = LexicalIndex::default();
+        let target = NodeRef::Memory(0);
+        let other = NodeRef::Memory(1);
+        index.insert(target, &["sunrise 报表实行按月结算，下载前先确认。"]);
+        index.insert(other, &["处理报表前，新同事要查看操作记录。"]);
+        let query = "sunrise 报表现在到底怎么安排的";
+        let hits = index.search(query, keyword_terms(query).as_deref(), |_, _| Some(true));
+        assert_eq!(hits.iter().map(|h| h.node).collect::<Vec<_>>(), [target]);
+        assert!(index
+            .search("sunrise 发票到底怎么开", None, |_, _| Some(true))
+            .is_empty());
+        assert!(index.search(query, None, |_, _| Some(false)).is_empty());
+    }
 
     #[test]
     fn english_questions_cover_related_forms_without_relaxing_keywords() {

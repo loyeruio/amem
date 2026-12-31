@@ -351,7 +351,23 @@ impl SqliteStore {
         data["session_id"] = json!(item.session);
         data["turn_index"] = json!(item.note.as_ref().map(|n| n.turn_index));
         data["role"] = json!(item.note.as_ref().and_then(|n| n.role.as_deref()));
-        data["source_status"] = json!(if item.remote {
+        // Synced IDs are namespaced. Resolve the actual device from its
+        // recorded origin after checking visibility, never from the caller's ID.
+        let origin: Option<String> = if id.contains(':') && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_origins')",
+            [], |r| r.get::<_, bool>(0),
+        )? {
+            db.query_row(
+                "SELECT machine_id FROM sync_origins WHERE entity_type='memory' AND entity_id=?1",
+                [id], |r| r.get(0),
+            ).optional()?
+        } else {
+            None
+        };
+        if let Some(machine) = &origin {
+            data["source_machine_id"] = json!(machine);
+        }
+        data["source_status"] = json!(if item.remote || origin.is_some() {
             "offline"
         } else if item.session.is_some() {
             "session_only"

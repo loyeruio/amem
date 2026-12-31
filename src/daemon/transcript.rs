@@ -267,6 +267,7 @@ pub(crate) fn is_dialogue(turn: &TranscriptTurn) -> bool {
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct SessionReadQuery {
     pub q: Option<String>,
+    pub match_role: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
     pub context: Option<usize>,
@@ -282,6 +283,8 @@ pub(crate) struct SessionReadPage {
     pub partial: bool,
     pub total_turns: usize,
     pub matched_turns: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_role: Option<String>,
     pub next_cursor: Option<String>,
     pub turns: Vec<TurnSlice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -350,12 +353,23 @@ fn read_window(
     }) {
         return Err((StatusCode::BAD_REQUEST, "Use tail=1..24 without query"));
     }
+    if let Some(role) = query.match_role.as_deref() {
+        if !matches!(role, "user" | "assistant")
+            || query.q.as_deref().is_none_or(|q| q.trim().is_empty())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "match_role requires user or assistant and a search term",
+            ));
+        }
+    }
     let mut turns: Vec<_> = turns.into_iter().filter(readable_dialogue).collect();
     let mut page = SessionReadPage {
         session_id: id,
         partial: false,
         total_turns: turns.len(),
         matched_turns: Vec::new(),
+        match_role: query.match_role,
         next_cursor: None,
         turns: Vec::new(),
         related_notes: Vec::new(),
@@ -427,7 +441,17 @@ fn read_window(
     let context = query.context.unwrap_or(1).min(2);
     let mut excerpts = std::collections::BTreeMap::new();
     for (index, turn) in turns.iter().enumerate().skip(start) {
-        let lower = visible_message(turn).to_lowercase();
+        // Only matching turns consume the page limit. Keep both speakers in
+        // the surrounding dialogue so a response cannot become a user quote.
+        if page
+            .match_role
+            .as_deref()
+            .is_some_and(|role| role != turn.role)
+        {
+            continue;
+        }
+        let visible = visible_message(turn);
+        let lower = visible.to_lowercase();
         let Some(offset) = terms.iter().try_fold(usize::MAX, |earliest, term| {
             lower.find(term).map(|offset| earliest.min(offset))
         }) else {
@@ -441,7 +465,8 @@ fn read_window(
         for nearby in index.saturating_sub(context)..=(index + context).min(turns.len() - 1) {
             excerpts.entry(nearby).or_insert(0);
         }
-        excerpts.insert(index, lower[..offset].chars().count().saturating_sub(100));
+        let at = crate::quality::source_char_offset(&visible, offset);
+        excerpts.insert(index, at.saturating_sub(100));
     }
     page.turns = excerpts
         .into_iter()
@@ -605,6 +630,37 @@ mod tests {
     }
 
     #[test]
+    fn search_positions_follow_visible_characters_even_when_case_expands() {
+        let prefix = "İ界".repeat(240);
+        let body = format!("<user_query>{prefix} PASSWORD=example 检查范围</user_query>");
+        let source = dialogue(&[&body]);
+        let page = read_window(
+            "one".into(),
+            source.clone(),
+            SessionReadQuery {
+                q: Some("检查范围".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hit = &page.turns[0];
+        assert!(hit.text.ends_with("检查范围"));
+        assert!(!hit.text.contains("example"));
+        assert_eq!(hit.text.chars().count(), 104);
+        let by_cursor = read_window(
+            "one".into(),
+            source,
+            SessionReadQuery {
+                cursor: Some(format!("1:{}", hit.start_char)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_cursor.turns[0].text, hit.text);
+        assert_eq!(by_cursor.turns[0].source_signature, hit.source_signature);
+    }
+
+    #[test]
     fn saved_passage_requires_one_matching_dialogue_turn() {
         let marker = crate::engine::memory_scope::EXTRACTED_EVIDENCE_MARKER;
         assert_eq!(saved_excerpt("only a summary"), None);
@@ -649,6 +705,56 @@ mod tests {
             cursor = page.next_cursor;
         }
         assert_eq!(reassembled, format!("{long}next"));
+    }
+
+    #[test]
+    fn speaker_match_pages_over_real_positions_and_keeps_adjacent_replies() {
+        let turns = || {
+            let mut turns = dialogue(&["初次选纸", "选纸回复", "重新选纸", "选纸结果"]);
+            turns[1].role = "assistant".into();
+            turns[3].role = "assistant".into();
+            turns
+        };
+        let search = |role: &str, cursor| {
+            read_window(
+                "s".into(),
+                turns(),
+                SessionReadQuery {
+                    q: Some("选纸".into()),
+                    match_role: Some(role.into()),
+                    limit: Some(1),
+                    order: Some("desc".into()),
+                    cursor,
+                    ..Default::default()
+                },
+            )
+        };
+        let first = search("user", None).unwrap();
+        assert_eq!(first.match_role.as_deref(), Some("user"));
+        assert_eq!(first.matched_turns, [3]);
+        assert_eq!(
+            first.turns.iter().map(|t| t.turn_index).collect::<Vec<_>>(),
+            [4, 3, 2]
+        );
+        assert_eq!(first.turns[0].role, "assistant");
+        assert_eq!(first.turns[1].role, "user");
+        let last = search("user", first.next_cursor).unwrap();
+        assert_eq!(last.matched_turns, [1]);
+        assert!(last.next_cursor.is_none());
+        assert_eq!(search("assistant", None).unwrap().matched_turns, [4]);
+        assert_eq!(
+            search("system", None).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(read_window(
+            "s".into(),
+            turns(),
+            SessionReadQuery {
+                match_role: Some("user".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
     }
 
     #[test]

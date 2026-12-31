@@ -398,6 +398,18 @@ impl SqliteStore {
             }
         }
         migration.execute_batch(include_str!("schema.sql"))?;
+        // Keep existing hits searchable without guessing who wrote them.
+        let has_role: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('transcript_search_rows') WHERE name='role')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_role {
+            migration.execute(
+                "ALTER TABLE transcript_search_rows ADD COLUMN role TEXT",
+                [],
+            )?;
+        }
         memory_quality::migrate(&migration)?;
         migration.execute(
             "UPDATE memories SET valid_from = created_at WHERE valid_from IS NULL",

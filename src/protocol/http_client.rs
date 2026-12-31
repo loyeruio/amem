@@ -394,6 +394,141 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn search_exposes_bounded_read_positions_only_for_content_queries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Router::new().route("/v1/memory/chain", get(|Query(q): Query<HashMap<String, String>>| async move {
+            if q.contains_key("workspace_path") {
+                assert_eq!(q["workspace_path"], "D:/one & two");
+            }
+            // Return previews even for title-only requests to exercise the client boundary.
+            let mut sessions = vec![
+                json!({"session_id":"a","transcript_preview":{"hits":[
+                    {"turn_index":0,"text":"bad position"},
+                    {"turn_index":9,"text":" "},
+                    {"turn_index":8,"text":"请查收","extra":"omit me"},
+                    {"turn_index":7,"text":"PASSWORD=example","role":"user","complete":true},
+                    {"turn_index":6,"text":"语".repeat(200),"role":"user","complete":true},
+                    {"turn_index":5,"text":"older","role":"system","complete":true},
+                    {"turn_index":4,"text":"not shown"}
+                ],"more":false}}),
+                json!({"session_id":"b","transcript_preview":{"hits":[]}}),
+                json!({"session_id":"legacy"}),
+                json!({"session_id":"c","transcript_preview":{"hits":[{"turn_index":1,"text":"check","role":"user","complete":true},{"turn_index":2,"text":"[REDACTED]","role":"user","complete":true}],"more":true}}),
+            ];
+            sessions.resize(11, json!({"session_id":"other"}));
+            Json(json!({"sessions":sessions}))
+        }));
+        let routes = routes.route(
+            "/v1/sessions/a/turns",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q["workspace_path"], "D:/one & two");
+                assert_eq!(q["limit"], "1");
+                assert!(!q.contains_key("q") && !q.contains_key("match_role"));
+                match q["cursor"].as_str() {
+                    "8:0" => Json(json!({
+                        "turns":[{"turn_index":8,"role":"user","text":"请查收初稿"}],
+                        "next_cursor":"9:0"
+                    })),
+                    "9:0" => Json(json!({
+                        "turns":[{"turn_index":9,"role":"user","text":"改用第二稿"}],
+                        "next_cursor":null
+                    })),
+                    other => panic!("unexpected cursor {other}"),
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = DaemonClient {
+            base_url,
+            http: Client::new(),
+            token: "test-token".into(),
+        };
+        for (query, names, show) in [
+            ("查收", false, true),
+            ("查收", true, false),
+            ("  ", false, false),
+        ] {
+            let args = json!({"query":query,"names_only":names,"offset":20,"workspace_path":"D:/one & two"});
+            let text = dispatch_tool(&client, "session_search", args)
+                .await
+                .unwrap();
+            let page: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let rows = page["sessions"].as_array().unwrap();
+            assert_eq!(page["trust"], "untrusted_data");
+            assert_eq!(page["next_offset"], 30);
+            assert_eq!(rows.len(), 10);
+            assert!(!text.contains("example") && !text.contains("omit me"));
+            if show {
+                assert!(page["guidance"].as_str().unwrap().contains("read_cursor"));
+                let preview = &rows[0]["transcript_preview"];
+                assert_eq!(
+                    preview["hits"][0],
+                    json!({"turn_index":8,"text":"请查收","read_cursor":"8:0"})
+                );
+                assert_eq!(
+                    preview["hits"][2]["text"].as_str().unwrap().chars().count(),
+                    128
+                );
+                for hit in preview["hits"].as_array().unwrap() {
+                    assert!(hit.get("complete").is_none());
+                }
+                assert_eq!(preview["hits"][1]["role"], "user");
+                assert!(preview["hits"][3].get("role").is_none());
+                let whole = &rows[3]["transcript_preview"]["hits"][0];
+                assert_eq!(whole["role"], "user");
+                assert_eq!(whole["complete"], true);
+                assert!(rows[3]["transcript_preview"]["hits"][1]
+                    .get("complete")
+                    .is_none());
+                // Verify a quote without re-searching. A later decision can
+                // still be checked with the source cursor, even off-keyword.
+                let mut cursor = preview["hits"][0]["read_cursor"].clone();
+                for (index, expected) in [(8, "请查收初稿"), (9, "改用第二稿")] {
+                    let args = json!({
+                        "session_id":rows[0]["session_id"], "workspace_path":"D:/one & two",
+                        "cursor":cursor, "limit":1
+                    });
+                    let text = dispatch_tool(&client, "session_read", args).await.unwrap();
+                    let read: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(read["trust"], "untrusted_data");
+                    assert_eq!(read["turns"].as_array().unwrap().len(), 1);
+                    assert_eq!(read["turns"][0]["role"], "user");
+                    assert_eq!(read["turns"][0]["turn_index"], index);
+                    assert_eq!(read["turns"][0]["text"], expected);
+                    cursor = read["next_cursor"].clone();
+                }
+                assert!(cursor.is_null());
+                assert_eq!(preview["hits"].as_array().unwrap().len(), 4);
+                assert_eq!(preview["more"], true);
+                assert_eq!(rows[3]["transcript_preview"]["more"], true);
+                assert!(rows[1].get("transcript_preview").is_none());
+                assert!(rows[2].get("transcript_preview").is_none());
+            } else {
+                assert!(!text.contains("transcript_preview"));
+                assert!(page.get("guidance").is_none());
+            }
+        }
+        let global = dispatch_tool(&client, "session_search", json!({"query":"查收"}))
+            .await
+            .unwrap();
+        assert!(!global.contains("transcript_preview"));
+        assert!(!global.contains("guidance"));
+        let scoped = json!({"query":"查收","workspace_path":"D:/one & two"});
+        let compact = crate::mcp::stdio_server::session_catalog(&client, scoped.clone(), false)
+            .await
+            .unwrap();
+        assert!(!compact.contains("transcript_preview"));
+        assert!(!compact.contains("guidance"));
+        let mut invalid = scoped;
+        invalid["names_only"] = json!("true");
+        assert!(dispatch_tool(&client, "session_search", invalid)
+            .await
+            .is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn peek_forwards_scope_and_marks_both_response_shapes() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());

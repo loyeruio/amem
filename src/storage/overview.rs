@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     config::workspace_hash,
-    engine::lexical::{focus_question, has_han, lookup_plan},
+    engine::lexical::{dialogue_question, has_han, lookup_plan},
     protocol::types::SessionSummary,
     quality,
 };
@@ -320,10 +320,11 @@ pub(crate) struct PassageQuery {
     pub(crate) identifier: Option<String>,
     words: Vec<(usize, String)>,
     labels: Vec<String>,
+    handoff: bool,
 }
 impl PassageQuery {
     pub(crate) fn new(query: &str) -> Self {
-        let literal = focus_question(query.trim()).to_ascii_lowercase();
+        let literal = dialogue_question(query.trim()).to_ascii_lowercase();
         let identifier = literal
             .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.".contains(c))
             .map(|s| s.trim_matches(['-', '_', '.']))
@@ -401,7 +402,74 @@ impl PassageQuery {
             identifier,
             words,
             labels,
+            handoff: crate::engine::lexical::handoff_question(query),
         }
+    }
+
+    fn correction(text: &str) -> bool {
+        static REVISION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"改为|改成|改用|调整为|不再|改回|换成|取消了|纠正|更正|别再|不要|不用|而不是|",
+                r"(?:^|[，。；：、\s])只[^是]"
+            ))
+            .unwrap()
+        });
+        REVISION.is_match(text)
+    }
+
+    /// A correction can omit a qualifier, but it still has to share the
+    /// subject and an independent action with the leading result.
+    pub(crate) fn revision_peer(&self, lead: &str, candidate: &str) -> bool {
+        if self.identifier.is_some() || self.words.len() < 2 {
+            return false;
+        }
+        let lead = lead.to_ascii_lowercase();
+        let candidate = candidate.to_ascii_lowercase();
+        if lead.contains(&self.literal)
+            || self
+                .labels
+                .iter()
+                .any(|s| lead.contains(s) && !candidate.contains(s))
+            || candidate.contains(['?', '？', '|'])
+            || crate::quality::is_lookup_progress(&candidate)
+        {
+            return false;
+        }
+        // Do not let a long response pool matches from unrelated sentences.
+        let required = self.independent_count(&lead);
+        candidate.split(['。', '！', '\n', '；']).any(|sentence| {
+            let mut end = 0;
+            let mut shared = 0;
+            for (start, word) in &self.words {
+                if *start >= end && sentence.contains(word) && lead.contains(word) {
+                    end = start + word.len();
+                    shared += 1;
+                }
+            }
+            if shared < 2 || shared * 2 < required || !Self::correction(sentence) {
+                return false;
+            }
+            // If the entire old outcome was rephrased, require a direct
+            // replacement of the shared subject, not a change elsewhere.
+            shared + 1 >= required
+                || ["改为", "改成", "调整为", "改用", "换成", "改回"]
+                    .iter()
+                    .any(|marker| {
+                        let Some((before, _)) = sentence.split_once(marker) else {
+                            return false;
+                        };
+                        let subject = before
+                            .rsplit(['，', ',', '：', ':'])
+                            .next()
+                            .unwrap_or_default()
+                            .trim();
+                        self.independent_count(subject) >= 2
+                            && self
+                                .words
+                                .iter()
+                                .any(|(_, word)| subject.ends_with(word) && lead.contains(word))
+                    })
+        })
     }
 
     /// A pair of short Han words cannot be sought with trigram MATCH.
@@ -409,7 +477,15 @@ impl PassageQuery {
     pub(crate) fn probes(&self) -> Option<(&str, &str)> {
         let mut pairs = self.words.iter();
         let (i, first) = pairs.next()?;
-        let (_, second) = pairs.find(|(pos, _)| *pos >= i + first.len())?;
+        // Cover a second clause when the first sentence is just task context.
+        let boundary = self
+            .literal
+            .find(['。', '！', '？', '\n'])
+            .unwrap_or(usize::MAX);
+        let (_, second) = pairs
+            .clone()
+            .find(|(pos, _)| *pos > boundary)
+            .or_else(|| pairs.find(|(pos, _)| *pos >= i + first.len()))?;
         Some((first, second))
     }
 
@@ -449,17 +525,20 @@ impl PassageQuery {
             .filter(|w| w.len() >= 3)
             .map(|w| format!("\"{w}\""))
             .collect();
+        let mut fragments = Vec::new();
         for (pos, word) in &self.words {
             let tail = &self.literal[pos + word.len()..];
             let Some(next) = tail.chars().next() else {
                 continue;
             };
             if has_han(&tail[..next.len_utf8()]) {
-                terms.push(format!("\"{}{next}\"", word.replace('"', "\"\"")));
-                if terms.len() == 12 {
-                    break;
-                }
+                fragments.push(format!("\"{}{next}\"", word.replace('"', "\"\"")));
             }
+        }
+        let take = fragments.len().min(12 - terms.len());
+        for i in 0..take {
+            let position = i * (fragments.len() - 1) / take.saturating_sub(1).max(1);
+            terms.push(fragments[position].clone());
         }
         terms
     }
@@ -480,7 +559,12 @@ impl PassageQuery {
         }
         // Overlapping pairs only break ties after independent terms matched.
         if count >= 2 {
-            2 * count + adjacent
+            2 * count
+                + if self.handoff {
+                    adjacent.min(1)
+                } else {
+                    adjacent
+                }
         } else {
             2 * count
         }
@@ -535,7 +619,21 @@ impl PassageQuery {
             }
             return 0;
         }
-        best + 2 * labels + usize::from(self.coverage(&lower) >= best + 4)
+        let score = best + 2 * labels + usize::from(self.coverage(&lower) >= best + 4);
+        // Do not reward a long report just for quoting the terms. A direct
+        // correction still needs a local match before it can earn this bonus.
+        if self.handoff && lower.chars().take(201).count() <= 200 {
+            // One correction can span two short sentences. Never join
+            // separate turns or use the extra terms to pass the threshold.
+            let support = self.coverage(&lower).saturating_sub(best).min(2);
+            let correction = lower.split(['。', '！', '？', '\n', '；']).any(|sentence| {
+                Self::correction(sentence)
+                    && (self.coverage(sentence) >= 4
+                        || self.labels.iter().any(|name| sentence.contains(name)))
+            });
+            return best + support + 2 * labels + 2 * usize::from(correction);
+        }
+        score
     }
 
     fn independent_count(&self, text: &str) -> usize {

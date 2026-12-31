@@ -1337,8 +1337,11 @@ pub(crate) async fn overview(
         );
         let index = crate::daemon::desk::search_overview(&state, &query, &native)?;
         let term = query.q.as_deref().unwrap_or_default().trim();
-        let previews = (!query.names_only && !term.is_empty())
-            .then(|| state.store.transcript_previews(&index.sessions, term));
+        let previews = (!query.names_only && !term.is_empty()).then(|| {
+            state
+                .store
+                .transcript_previews(&index.sessions, term, query.workspace_path.is_some())
+        });
         let mut value = serde_json::to_value(index).map_err(|_| failed())?;
         if let Some(sessions) = value["sessions"].as_array_mut() {
             for session in sessions {

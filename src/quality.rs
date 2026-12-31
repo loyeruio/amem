@@ -150,6 +150,18 @@ pub(crate) fn is_topic_keyword(term: &str) -> bool {
         && redact(term) == term
 }
 
+/// Map a byte position in `text.to_lowercase()` to the original visible character.
+/// A single source character can lowercase to several characters (e.g. İ).
+pub(crate) fn source_char_offset(text: &str, lowercase_byte: usize) -> usize {
+    let mut end = 0;
+    text.chars()
+        .take_while(|c| {
+            end += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            end <= lowercase_byte
+        })
+        .count()
+}
+
 /// Both inputs are case-folded. Latin words must stand on their own in the source.
 pub(crate) fn contains_keyword(text: &str, keyword: &str) -> bool {
     let is_identifier = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';

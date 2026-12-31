@@ -271,6 +271,10 @@ impl Research {
                 );
             }
         }
+        // Pi budgets source excerpts separately and records quotes only from session_read.
+        if name == "session_search" {
+            return crate::mcp::stdio_server::session_catalog(&self.client, args, false).await;
+        }
         dispatch_tool(&self.client, name, args).await
     }
 

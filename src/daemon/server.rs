@@ -512,7 +512,7 @@ pub(crate) async fn observed_recall(
                 .map(|s| Some(s.as_str()))
                 .chain(workspace.is_none().then_some(None))
             {
-                for (entry, turn) in
+                for (entry, turn, weight) in
                     state
                         .store
                         .source_passages(&req.query, &plan, path, exact_session)?
@@ -524,9 +524,11 @@ pub(crate) async fn observed_recall(
                     else {
                         continue;
                     };
-                    sources.push((plan.score(&entry.rolling_digest), entry, turn, source));
+                    sources.push((weight, entry, turn, source));
                 }
             }
+            // The per-scope result already accounts for revisions and adjacent
+            // turns. Do not undo that ordering by re-scoring a shorter excerpt.
             sources.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
             if let Some(&(best, ..)) = sources.first() {
                 let excerpts = &mut outcome.response.session_excerpts;
