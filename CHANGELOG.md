@@ -2,6 +2,19 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.2.0
+
+When you switch agents, an early proposal can look like the final decision. Open a search result at the original message to check who said it and what changed later.
+
+- **Transcript search.** Preview highlighted passages in the conversation list, step through matches and open a message in context. Counts cover loaded results, with up to four matching messages per conversation segment.
+- **Source checks.** If a saved excerpt lacks a turn number, Amem looks for it in the original local conversation. It links to a specific turn only when the match is unique and explains ambiguous matches, missing excerpts and unavailable sources.
+- **Long conversations.** Jumps from search or the graph bring the matched sentence into view. Merged conversations show both turn numbers when they differ. After reading earlier messages, return to the passage in one click.
+- **Revised decisions.** Recall separates the subject of a question from requests such as “include the original quote.” An agent can compare corrections with earlier proposals or look up the initial plan on its own.
+- **Cross-agent handoff.** Project-scoped MCP searches let agents compare snippets before reading source turns. They can match only your messages and still read the surrounding replies. Settings and the guide explain how to check the MCP connection and the conversation index.
+- **Optional device sync.** With a self-hosted Hub, pair each device and confirm sync on each. Checkouts of the same Git remote can find synced decisions and identify the source device even when local paths differ. Pairing leaves older records in place. Editing an active memory created before pairing can sync its revised text. Raw conversations stay on the source device.
+
+Local search and source checks work with your existing data without additional model credentials. After upgrading, reconnect Amem MCP in your agents to load the updated tools.
+
 ## 0.1.9
 
 Amem can now organize idle conversations on a schedule and point back to the exchange behind a remembered decision.

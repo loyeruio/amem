@@ -28,7 +28,7 @@ npm i -g @loyeruio/amem
 
 没有自动打开浏览器就运行 `amem open`。Windows 的 PowerShell 如果拦截脚本，请用 `npm.cmd` 和 `amem.cmd open`。
 
-[0.1.9 更新说明](./CHANGELOG.zh-CN.md#019) · 支持 Windows x64、Linux x64 和 macOS 双架构（Apple Silicon、Intel）。Mac 支持从 0.1.8 开始，安装后用 `amem --version` 核对版本。
+[0.2.0 更新说明](https://github.com/loyeruio/amem/blob/v0.2.0/CHANGELOG.zh-CN.md#020) · 支持 Windows x64、Linux x64 和 macOS（Apple 芯片、Intel）。安装后用 `amem --version` 核对版本。
 
 **2 · 找到一句熟悉的话**　在「会话」中搜项目名，打开一段对话。没有记录就到「个人设置 → Agent 来源」检查日志。想先看看效果，打开「记忆观测台」拖动演示星图，或去「AI 印象」看示例卡。预览无需模型，也不会改动你的资料。
 

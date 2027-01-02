@@ -28,7 +28,7 @@ npm i -g @loyeruio/amem
 
 Run `amem open` if your browser does not open. If PowerShell blocks scripts, use `npm.cmd` and `amem.cmd open`.
 
-[What's new in 0.1.9](./CHANGELOG.md#019) · Windows x64, Linux x64 and macOS on Apple silicon and Intel. Mac support starts with 0.1.8. Check `amem --version` after installing.
+[What's new in 0.2.0](https://github.com/loyeruio/amem/blob/v0.2.0/CHANGELOG.md#020) · Windows x64, Linux x64 and macOS on Apple silicon and Intel. Check `amem --version` after installing.
 
 **2 · Find a conversation.** Search for a familiar project under Sessions. Check Personal settings → Agent sources if it is missing. The example constellation and example card in AI Impressions need no model and leave your library untouched.
 
